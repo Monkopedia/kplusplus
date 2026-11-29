@@ -137,7 +137,7 @@ jobs:
         run: |
           # shellcheck disable=SC2046,SC2086 # one task per module
           ./gradlew --no-daemon $(printf ':%s:nativeTest ' $TEST_MODULES) ktlintCheck \
-            :clangwalk:runDebugExecutableKlinker :verifyWorkflowPaths
+            :clangwalk:runDebugExecutableKlinker :krapper:linkDebugExecutableKlinker :verifyWorkflowPaths
 
       # #276: konan-cache's init script fails the build on a KGP version it did not key on.
       # This catches the rest: KGP provisioning that version somewhere other than the home the
