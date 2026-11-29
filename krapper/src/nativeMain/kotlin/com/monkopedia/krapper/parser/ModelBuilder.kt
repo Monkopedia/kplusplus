@@ -311,8 +311,7 @@ private class ModelBuilder(
     // (memo only) and their members walked; functions and typedefs — which have no
     // deeper attachment — produce nothing.
     fun addContextDecls(context: DeclContext, parent: WrappedElement, attach: Boolean = true) {
-        for (decl in with(memScope) { context.decls() }) {
-            if (decl == null) continue
+        for (decl in context.declList()) {
             // Skip implicit decls (the builtin TU members like __int128_t,
             // __builtin_va_list) — libclang's cursor walk never surfaces them.
             if (decl.isImplicit()) continue
@@ -548,8 +547,8 @@ private class ModelBuilder(
     // nested anonymous records — so a parse error inside it is not the ledger's only trace.
     private fun ledgerUnbound(record: CXXRecordDecl) {
         if (skippedAsInvalid(record.asDecl())) return
-        for (member in with(memScope) { record.asDeclContext().decls() }) {
-            if (member == null || member.isImplicit()) continue
+        for (member in record.asDeclContext().declList()) {
+            if (member.isImplicit()) continue
             member.asCXXRecordDecl()?.let(::ledgerUnbound) ?: skippedAsInvalid(member)
         }
     }
@@ -562,8 +561,7 @@ private class ModelBuilder(
         parent: WrappedElement,
         metadata: ClassMetadata
     ) = with(memScope) {
-        for (base in record.bases()) {
-            if (base == null) continue
+        for (base in record.baseList()) {
             // ModelFactories.map's TOP access filter applies to base specifiers too: a
             // protected/private base (std::vector : protected _Vector_base) never becomes
             // a WrappedBase on the libclang path. Load-bearing for forcing (#45 brick 3):
@@ -584,8 +582,7 @@ private class ModelBuilder(
                 }
             )
         }
-        for (decl in record.asDeclContext().decls()) {
-            if (decl == null) continue
+        for (decl in record.asDeclContext().declList()) {
             // Implicit members (the injected class name, Sema-injected copy ctor/
             // assignment) are never visited by libclang's cursor walk; mirror that.
             if (decl.isImplicit()) continue
@@ -617,9 +614,8 @@ private class ModelBuilder(
     // Keep-on-doubt: returns true ONLY on a positive proof of deletion; every ambiguous
     // case leaves the existing behaviour (a false KEEP is at worst an unchanged error, a
     // false DROP would lose a valid `_new`).
-    private fun defaultCtorIsDeleted(record: CXXRecordDecl): Boolean = with(memScope) {
-        for (decl in record.asDeclContext().decls()) {
-            if (decl == null) continue
+    private fun defaultCtorIsDeleted(record: CXXRecordDecl): Boolean {
+        for (decl in record.asDeclContext().declList()) {
             val ctor = decl.asCXXConstructorDecl() ?: continue
             if (ctor.isDefaultConstructor() &&
                 ctor.asFunctionDecl().isDeleted()
@@ -632,7 +628,7 @@ private class ModelBuilder(
         // default ctor decl exists, needsImplicitDefaultConstructor() is false and we
         // correctly keep the `_new`.
         if (!record.needsImplicitDefaultConstructor()) return false
-        structuralDefaultCtorDeleted(record)
+        return structuralDefaultCtorDeleted(record)
     }
 
     // `[class.default.ctor]` structural deletion over the AST: the implicit default ctor is
@@ -648,12 +644,10 @@ private class ModelBuilder(
         if (!seen.add(record.asNamedDecl().getNameAsString().orEmpty().ifEmpty { return false })) {
             return false
         }
-        for (base in record.bases()) {
-            if (base == null) continue
+        for (base in record.baseList()) {
             if (baseOrFieldTypeDeletesDefaultCtor(base.getType(), seen)) return true
         }
-        for (decl in record.asDeclContext().decls()) {
-            if (decl == null) continue
+        for (decl in record.asDeclContext().declList()) {
             val field = decl.asFieldDecl() ?: continue
             // A field with an in-class initializer (`int n = 0;`) is default-initialized by
             // that initializer, so it never deletes the default ctor.
@@ -688,14 +682,13 @@ private class ModelBuilder(
     private fun defaultCtorIsDeletedForNested(
         record: CXXRecordDecl,
         seen: MutableSet<String>
-    ): Boolean = with(memScope) {
-        for (decl in record.asDeclContext().decls()) {
-            if (decl == null) continue
+    ): Boolean {
+        for (decl in record.asDeclContext().declList()) {
             val ctor = decl.asCXXConstructorDecl() ?: continue
             if (ctor.isDefaultConstructor() && ctor.asFunctionDecl().isDeleted()) return true
         }
         if (!record.needsImplicitDefaultConstructor()) return false
-        structuralDefaultCtorDeleted(record, seen)
+        return structuralDefaultCtorDeleted(record, seen)
     }
 
     // #10 GATE 1 predicate — does [record] have an accessible `operator==` usable for value
@@ -705,20 +698,19 @@ private class ModelBuilder(
     // value-equality would be a false DROP. Keep-on-doubt everywhere else: an unresolvable or
     // undefined record returns... nothing here (the caller only ACTS on a positive hit at the
     // element side, so a missing flag simply keeps the container member).
-    private fun recordHasEqualityOperator(record: CXXRecordDecl): Boolean = with(memScope) {
+    private fun recordHasEqualityOperator(record: CXXRecordDecl): Boolean {
         if (recordDeclaresEqualityMember(record, mutableSetOf())) return true
         // Enclosing-namespace free `operator==`. getEnclosingNamespaceContext walks past the
         // record's own context to the nearest namespace (`clang` for `clang::Module::Header`).
         val enclosing = record.asDecl().getDeclContext()?.getEnclosingNamespaceContext()
             ?: return false
         if (!enclosing.isNamespace()) return false
-        for (decl in enclosing.decls()) {
-            if (decl == null) continue
+        for (decl in enclosing.declList()) {
             if (decl.asCXXMethodDecl() != null) continue
             val fn = decl.asFunctionDecl() ?: continue
             if (fn.asNamedDecl().getNameAsString() == "operator==") return true
         }
-        false
+        return false
     }
 
     // A member `operator==` on [record] or any of its public bases (recurse, depth-bounded).
@@ -729,13 +721,11 @@ private class ModelBuilder(
         if (!seen.add(record.asNamedDecl().getNameAsString().orEmpty().ifEmpty { return false })) {
             return false
         }
-        for (decl in record.asDeclContext().decls()) {
-            if (decl == null) continue
+        for (decl in record.asDeclContext().declList()) {
             val method = decl.asCXXMethodDecl() ?: continue
             if (method.asNamedDecl().getNameAsString() == "operator==") return true
         }
-        for (base in record.bases()) {
-            if (base == null) continue
+        for (base in record.baseList()) {
             if (base.getAccessSpecifier() != AccessSpecifier.AS_public) continue
             val baseRecord = base.getType().typePtr()?.asRecord() ?: continue
             val defn = baseRecord.definitionOrNull() ?: continue
