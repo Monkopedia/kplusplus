@@ -46,11 +46,10 @@ kotlin {
     linuxX64("native") {
         binaries {
             klinkedExecutable {
-                // Same wiring as :clangwalk (see its build.gradle.kts for the full
-                // rationale): system clang++ link for modern glibc/libstdc++ symbol
-                // versions, --gc-sections so DEBUG dead-strips the stale platform.linux
-                // cinterop cache, and libclang-cpp + LLVM for the Clang C++ AST API.
-                linkerOpts("--gc-sections")
+                // System clang++ link for modern glibc/libstdc++ symbol versions, and
+                // libclang-cpp + LLVM for the Clang C++ AST API. No --gc-sections: with the
+                // native cache disabled (below) no platform.linux cache enters the link, so
+                // there is nothing stale to dead-strip (#303, as #301 found for :clangwalk).
                 // libdir + LLVM major are DISCOVERED by settings.gradle.kts's #11(b) probe
                 // (llvm-config --libdir / --version) and threaded via rootProject extras;
                 // the literal fallbacks match this host and only apply if the probe didn't
@@ -113,11 +112,10 @@ kotlin {
 //     would stay undefined; an absolute path can't be shadowed by search order). Discovered
 //     from `clang++ -print-file-name=libstdc++.so` and canonicalized — host-portable;
 //   * libclang-cpp + libLLVM from the probed LLVM libdir;
-//   * --gc-sections to dead-strip the stale platform.linux cinterop cache (the same trick the
-//     klinked consumers use), and --allow-shlib-undefined because those shared libraries in
-//     turn reference newer glibc symbols konan's old sysroot stub doesn't define (they resolve
-//     at RUNTIME against the host glibc). Only SHARED-library undefined refs are relaxed — a
-//     genuinely missing symbol in our own objects still fails the link;
+//   * --allow-shlib-undefined because those shared libraries in turn reference newer glibc
+//     symbols konan's old sysroot stub doesn't define (they resolve at RUNTIME against the
+//     host glibc). Only SHARED-library undefined refs are relaxed — a genuinely missing symbol
+//     in our own objects still fails the link;
 //   * -rpath so the test binary finds both at runtime.
 // Resolve a host shared library by absolute, canonical path (a GNU-ld linker script or symlink
 // is followed to the real .so) — host-portable, nothing hardcoded.
@@ -157,7 +155,6 @@ kotlin {
             "-L$llvmLibDir",
             "-lclang-cpp",
             "-lLLVM-$llvmMajor",
-            "--gc-sections",
             "--allow-shlib-undefined",
             "-rpath",
             systemStdcxxSo.parentFile.absolutePath,
