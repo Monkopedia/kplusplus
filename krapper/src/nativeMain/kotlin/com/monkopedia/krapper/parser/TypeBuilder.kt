@@ -16,9 +16,11 @@
 package com.monkopedia.krapper.parser
 
 import clang.AccessSpecifier
+import clang.CXXBaseSpecifier
 import clang.CXXRecordDecl
 import clang.ClassTemplateSpecializationDecl
 import clang.Decl
+import clang.DeclContext
 import clang.EnumDecl
 import clang.NamedDecl
 import clang.QualType
@@ -41,6 +43,7 @@ import com.monkopedia.krapper.generator.model.type.WrappedType.Companion.pointer
 import com.monkopedia.krapper.generator.model.type.WrappedType.Companion.referenceTo
 import com.monkopedia.krapper.generator.model.type.WrappedTypeReference
 import kotlinx.cinterop.MemScope
+import kotlinx.cinterop.memScoped
 import kppbridge.numTemplateArgs
 import kppbridge.qualifiedName
 import kppbridge.templateArgAsType
@@ -60,6 +63,17 @@ internal fun QualType.typePtr(): Type? = getTypePtrOrNull()?.let { Type(it.ptr) 
 // Type::getAsCXXRecordDecl() likewise returns the Api interface; re-wrap so the
 // dyn-cast helpers + NamedDecl upcasts resolve.
 internal fun Type.asRecord(): CXXRecordDecl? = getAsCXXRecordDecl()?.let { CXXRecordDecl(it.ptr) }
+
+// #336: `decls()` and `bases()` return a std::vector by value, and its destructor is deferred
+// on the MemScope it was allocated in. Kotlin/Native runs a scope's defers as a CHAIN (each
+// one calls the one registered before it), so a scope holding N of them unwinds N frames deep
+// when it closes. The parse used to keep every vector the walk asked for in its one scope
+// until the walk ended, and on clang_slice.h that chain outgrew the 8 MB stack in a debug
+// build. These copy the elements, which are pointers into the AST, and free the vector at once.
+internal fun DeclContext.declList(): List<Decl> = memScoped { decls().filterNotNull() }
+
+internal fun CXXRecordDecl.baseList(): List<CXXBaseSpecifier> =
+    memScoped { bases().filterNotNull() }
 
 // BRIDGE: the generated down-cast helper `Type.asTypedefType()` is missing — TypedefType's
 // base list doesn't survive resolution (TypeBase.h: `class TypedefType final : public
@@ -588,8 +602,7 @@ private fun siblingTypedef(
     allowAlias: Boolean = false
 ): TypedefNameDecl? {
     val context = typedef.asDecl().getDeclContext() ?: return null
-    for (decl in context.decls()) {
-        if (decl == null) continue
+    for (decl in context.declList()) {
         val kind = decl.getKind()
         if (kind != Kind.Typedef && !(allowAlias && kind == Kind.TypeAlias)) continue
         val sibling = decl.asTypedefNameDecl() ?: continue
@@ -648,8 +661,8 @@ private fun buildEnumType(enumDecl: EnumDecl): WrappedType {
         ?.takeIf { it.isNotEmpty() && !it.spellsUnnamedDecl() } ?: return UNRESOLVABLE
     // Constants: the decl's EnumConstantDecl children as (spelling, value) pairs, a
     // missing name dropping just that constant (TypeFactories' mapNotNull).
-    val constants = enumDecl.asDeclContext().decls()
-        .mapNotNull { it?.asEnumConstantDecl() }
+    val constants = enumDecl.asDeclContext().declList()
+        .mapNotNull { it.asEnumConstantDecl() }
         .mapNotNull { constant ->
             val name = constant.getNameAsString() ?: return@mapNotNull null
             // VALUE BRIDGE (the documented extraction choice): libclang's
@@ -747,8 +760,7 @@ private fun elementOfIterator(iterator: QualType): String? {
         return stripDecoration(element.getAsString())
     }
     ty.asRecord()?.let { record ->
-        for (decl in record.asDeclContext().decls()) {
-            if (decl == null) continue
+        for (decl in record.asDeclContext().declList()) {
             val kind = decl.getKind()
             if (kind != Kind.Typedef && kind != Kind.TypeAlias) continue
             val alias = decl.asTypedefNameDecl() ?: continue
