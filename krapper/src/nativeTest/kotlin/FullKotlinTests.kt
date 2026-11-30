@@ -42,7 +42,7 @@ class FullKotlinTests {
             "?: error(\"Allocation failed\"))\n" +
             "    val obj: COpaquePointer = (std_vector_std_string_new(memory) ?: " +
             "error(\"Creation failed\"))\n" +
-            "    scope.defer {\n" +
+            "    scope.deferDispose {\n" +
             "        std_vector_std_string_dispose(obj)\n" +
             "    }\n" +
             "    return Vector__String(obj)\n" +
@@ -61,7 +61,7 @@ class FullKotlinTests {
             "?: error(\"Allocation failed\"))\n" +
             "    val obj: COpaquePointer = (TestLib_OtherClass_new(memory) ?: " +
             "error(\"Creation failed\"))\n" +
-            "    scope.defer {\n" +
+            "    scope.deferDispose {\n" +
             "        TestLib_OtherClass_dispose(obj)\n" +
             "    }\n" +
             "    return OtherClass(obj)\n" +
@@ -375,7 +375,7 @@ class FullKotlinTests {
         "?: error(\"Allocation failed\"))\n" +
         "    val obj: COpaquePointer = " +
         "(TestLib_TestClass_new(memory) ?: error(\"Creation failed\"))\n" +
-        "    scope.defer {\n" +
+        "    scope.deferDispose {\n" +
         "        TestLib_TestClass_dispose(obj)\n" +
         "    }\n" +
         "    return TestClass(obj)\n" +
@@ -389,7 +389,7 @@ class FullKotlinTests {
             "    val obj: COpaquePointer = " +
             "(TestLib_TestClass_new__const_TestLib_TestClass_and(memory, other.ptr) ?: " +
             "error(\"Creation failed\"))\n" +
-            "    scope.defer {\n" +
+            "    scope.deferDispose {\n" +
             "        TestLib_TestClass_dispose(obj)\n" +
             "    }\n" +
             "    return TestClass(obj)\n" +
@@ -401,7 +401,7 @@ class FullKotlinTests {
             "?: error(\"Allocation failed\"))\n" +
             "    val obj: COpaquePointer = (TestLib_TestClass_new__int(memory, a) ?: " +
             "error(\"Creation failed\"))\n" +
-            "    scope.defer {\n" +
+            "    scope.deferDispose {\n" +
             "        TestLib_TestClass_dispose(obj)\n" +
             "    }\n" +
             "    return TestClass(obj)\n" +
@@ -413,7 +413,7 @@ class FullKotlinTests {
             "?: error(\"Allocation failed\"))\n" +
             "    val obj: COpaquePointer = (TestLib_TestClass_new__int_double(memory, a, b) ?: " +
             "error(\"Creation failed\"))\n" +
-            "    scope.defer {\n" +
+            "    scope.deferDispose {\n" +
             "        TestLib_TestClass_dispose(obj)\n" +
             "    }\n" +
             "    return TestClass(obj)\n" +
