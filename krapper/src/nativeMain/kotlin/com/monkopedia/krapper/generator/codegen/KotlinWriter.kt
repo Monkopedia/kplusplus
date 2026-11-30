@@ -42,9 +42,9 @@ import com.monkopedia.krapper.generator.builders.KotlinLocalVar
 import com.monkopedia.krapper.generator.builders.LocalVar
 import com.monkopedia.krapper.generator.builders.Raw
 import com.monkopedia.krapper.generator.builders.Return
-import com.monkopedia.krapper.generator.builders.TrailingLambda
 import com.monkopedia.krapper.generator.builders.Symbol
 import com.monkopedia.krapper.generator.builders.ThrowPolicy
+import com.monkopedia.krapper.generator.builders.TrailingLambda
 import com.monkopedia.krapper.generator.builders.appendLine
 import com.monkopedia.krapper.generator.builders.asserting
 import com.monkopedia.krapper.generator.builders.block
@@ -330,8 +330,6 @@ class KotlinWriter(private val pkg: String, policy: CodeGenerationPolicy = Throw
         return enums.values
     }
 
-    // A plain string builder rather than KotlinCodeBuilder: the enum-class body is
-    // fixed boilerplate with no AST nodes to model.
     /**
      * The `deferDispose` every generated binding registers its C++ deletes with, in [pkg] (#355).
      *
@@ -370,6 +368,8 @@ class KotlinWriter(private val pkg: String, policy: CodeGenerationPolicy = Throw
         |
     """.trimMargin()
 
+    // A plain string builder rather than KotlinCodeBuilder: the enum-class body is
+    // fixed boilerplate with no AST nodes to model.
     private fun renderEnum(enum: ResolvedKotlinType): String {
         val underlying = enum.enumUnderlying?.name ?: "Int"
         // The enum's DECLARATION name must be the bare CANONICAL class name
@@ -562,17 +562,12 @@ class KotlinWriter(private val pkg: String, policy: CodeGenerationPolicy = Throw
         // nothing to call, so don't surface dispose()/owned(). (Mirrors "skip if no dispose
         // C fn exists".)
         val disposeName = destructor.uniqueCName ?: return
-
-        // A fresh Call each time: a Symbol instance may appear only once in the emitted
-        // symbol tree (the FQ-import walker rejects a re-used node), so dispose() and owned()
-        // each get their own `Type_dispose(ptr)` call.
-        fun disposeCall() = Call(extensionMethod(pkg, disposeName), ptr)
         inline {
             function {
                 name = "dispose"
                 retType = type(ResolvedType.UNIT.copy())
                 body {
-                    +disposeCall()
+                    +Call(extensionMethod(pkg, disposeName), ptr)
                 }
             }
         }
@@ -586,7 +581,7 @@ class KotlinWriter(private val pkg: String, policy: CodeGenerationPolicy = Throw
                 body {
                     // Same mechanism as the _Holder factory, but deferred onto the ambient
                     // scope at the caller's request rather than at construction.
-                    deferDispose(disposeCall())
+                    deferDispose(disposeName, ptr)
                     +Return(Raw("this"))
                 }
             }
@@ -898,14 +893,8 @@ class KotlinWriter(private val pkg: String, policy: CodeGenerationPolicy = Throw
                     obj.isVal = true
                     if (destructor != null) {
                         deferDispose(
-                            Call(
-                                extensionMethod(
-                                    pkg,
-                                    destructor.uniqueCName
-                                        ?: error("Unnamed destructor in $cls")
-                                ),
-                                obj.reference
-                            )
+                            destructor.uniqueCName ?: error("Unnamed destructor in $cls"),
+                            obj.reference
                         )
                     }
                     +Return(
@@ -1538,12 +1527,12 @@ class KotlinWriter(private val pkg: String, policy: CodeGenerationPolicy = Throw
     private fun KotlinCodeBuilder.scopeContext(): List<ContextParam> =
         listOf(ContextParam("scope", fqType(MEM_SCOPE)))
 
-    // `scope.deferDispose { <dispose> }`: queue a C++ object's delete on the ambient scope (see
-    // [renderDisposals]).
-    private fun KotlinCodeBuilder.deferDispose(dispose: Symbol) {
+    // `scope.deferDispose { <disposeName>(obj) }`: queue [obj]'s delete on the ambient scope
+    // (see [renderDisposals]).
+    private fun KotlinCodeBuilder.deferDispose(disposeName: String, obj: Symbol) {
         needsDisposals = true
         block(Dot(scopeArg, TrailingLambda(extensionMethod(pkg, "deferDispose"))), EndClass) {
-            +dispose
+            +Call(extensionMethod(pkg, disposeName), obj)
         }
     }
 
@@ -1838,14 +1827,8 @@ class KotlinWriter(private val pkg: String, policy: CodeGenerationPolicy = Throw
                 obj.isVal = true
                 if (destructor != null) {
                     deferDispose(
-                        Call(
-                            extensionMethod(
-                                pkg,
-                                destructor.uniqueCName
-                                    ?: error("Unnamed destructor in $cls")
-                            ),
-                            obj.reference
-                        )
+                        destructor.uniqueCName ?: error("Unnamed destructor in $cls"),
+                        obj.reference
                     )
                 }
                 +Return(
