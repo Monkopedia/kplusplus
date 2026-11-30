@@ -470,7 +470,9 @@ inline bool instantiateSpecialization(clang::ASTUnit *unit,
 // chain complete and valid. The wrapper's compile instantiates the chain unsuppressed and
 // fails on the limit. The cut is the one place clang's recorded pattern contradicts its own
 // rules -- an implicit instantiation from the primary template that a partial specialization
-// matches -- so it is found by rerunning clang's partial-specialization deduction at depth 0.
+// declared before its point of instantiation matches -- so it is found by rerunning clang's
+// partial-specialization deduction at depth 0. A partial declared later never took part
+// (`L<int*>` used by value above `L<T*>` keeps the primary, in the wrapper's compile too).
 inline const clang::ClassTemplateSpecializationDecl *
 truncatedInstantiation(clang::ASTUnit *unit, const clang::ClassTemplateSpecializationDecl *spec) {
     if (!spec || !unit || !unit->hasSema()) return nullptr;
@@ -489,8 +491,12 @@ truncatedInstantiation(clang::ASTUnit *unit, const clang::ClassTemplateSpecializ
             !partialPattern(instance)) {
             llvm::SmallVector<clang::ClassTemplatePartialSpecializationDecl *, 4> partials;
             instance->getSpecializedTemplate()->getPartialSpecializations(partials);
+            clang::SourceLocation point = instance->getPointOfInstantiation();
             for (clang::ClassTemplatePartialSpecializationDecl *partial : partials) {
-                clang::sema::TemplateDeductionInfo info(instance->getPointOfInstantiation());
+                if (!unit->getSourceManager().isBeforeInTranslationUnit(partial->getLocation(),
+                                                                        point))
+                    continue;
+                clang::sema::TemplateDeductionInfo info(point);
                 if (sema.DeduceTemplateArguments(partial, instance->getTemplateArgs().asArray(),
                                                  info) == clang::TemplateDeductionResult::Success)
                     cut = instance;
