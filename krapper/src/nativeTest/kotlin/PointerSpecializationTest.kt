@@ -294,6 +294,7 @@ class PointerSpecializationTest {
         assertTrue("var k: Int" in w && "fun held(): L__Int_P?" in w, w)
         val user = out.bindingOf("p::User")
         assertTrue("var lp" in user && "var wp" in user, user)
-        assertFalse(out.drops.any { it.symbol in setOf("p::L<int*>", "p::W<int*>") }, "${out.drops}")
+        val bound = setOf("p::L<int*>", "p::W<int*>")
+        assertFalse(out.drops.any { it.symbol in bound }, "${out.drops}")
     }
 }
