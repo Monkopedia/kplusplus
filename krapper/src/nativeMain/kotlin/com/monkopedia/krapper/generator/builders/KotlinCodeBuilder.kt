@@ -202,7 +202,6 @@ inline fun KotlinCodeBuilder.setter(builder: KotlinCodeBuilder.(LocalVar) -> Uni
 inline fun KotlinCodeBuilder.companion(builder: KotlinCodeBuilder.() -> Unit) =
     block(CompanionStart, EndClass, builder)
 
-
 fun KotlinCodeBuilder.define(
     desiredName: String,
     type: ResolvedKotlinType? = null,
