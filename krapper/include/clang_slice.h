@@ -16,6 +16,7 @@
 #include <clang/Lex/Lexer.h>
 #include <clang/Basic/Diagnostic.h>
 #include <clang/Basic/SourceManager.h>
+#include <clang/Sema/TemplateDeduction.h>
 #include <llvm/ADT/STLExtras.h>
 #include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/ADT/SmallString.h>
@@ -458,6 +459,70 @@ inline bool instantiateSpecialization(clang::ASTUnit *unit,
         return !spec->isInvalidDecl();
     }
     return !spec->isInvalidDecl() && bindableState(type) == 0;
+}
+
+// #345 BRIDGE: a specialization clang cut off at its template recursion depth limit within
+// [spec]'s completion -- [spec], its bases and its by-value fields, transitively -- or null.
+// A partial specialization naming its own template with growing arguments (`R<T*> : R<T**>`,
+// or a `R<T**>` field) instantiates without end. With diagnostics suppressed
+// (instantiateSpecialization) clang stops at the limit without marking anything: the partial
+// match it can no longer deduce falls back to the primary, leaving every specialization of the
+// chain complete and valid. The wrapper's compile instantiates the chain unsuppressed and
+// fails on the limit. The cut is the one place clang's recorded pattern contradicts its own
+// rules -- an implicit instantiation from the primary template that a partial specialization
+// clang had in play matches -- so it is found by rerunning clang's partial-specialization
+// deduction at depth 0. A partial was in play when the walk already met a specialization of
+// the same template instantiated from a partial: the chain leading to this one selected
+// partials for that template (the cut of `MA<T*> : MB<T**>`, `MB<T*> : MA<T**>` records the
+// base specifier inside MA's partial as its point of instantiation, above MB's partial).
+// Otherwise only a partial declared before the point of instantiation was: one declared later
+// never took part (`L<int*>` used by value above `L<T*>` keeps the primary, in the wrapper's
+// compile too).
+inline const clang::ClassTemplateSpecializationDecl *
+truncatedInstantiation(clang::ASTUnit *unit, const clang::ClassTemplateSpecializationDecl *spec) {
+    if (!spec || !unit || !unit->hasSema()) return nullptr;
+    clang::Sema &sema = unit->getSema();
+    clang::DiagnosticsEngine &diags = unit->getDiagnostics();
+    bool suppressed = diags.getSuppressAllDiagnostics();
+    diags.setSuppressAllDiagnostics(true);
+    const clang::ClassTemplateSpecializationDecl *cut = nullptr;
+    llvm::SmallPtrSet<const clang::CXXRecordDecl *, 16> seen;
+    // Templates the walk met a specialization of instantiated from a partial.
+    llvm::SmallPtrSet<const clang::Decl *, 8> live;
+    llvm::SmallVector<const clang::CXXRecordDecl *, 16> pending{spec};
+    while (!cut && !pending.empty()) {
+        const clang::CXXRecordDecl *record = pending.pop_back_val()->getDefinition();
+        if (!record || !seen.insert(record).second) continue;
+        const auto *instance = llvm::dyn_cast<clang::ClassTemplateSpecializationDecl>(record);
+        const clang::Decl *primary =
+            instance ? instance->getSpecializedTemplate()->getCanonicalDecl() : nullptr;
+        if (instance && partialPattern(instance)) {
+            live.insert(primary);
+        } else if (instance &&
+                   instance->getSpecializationKind() == clang::TSK_ImplicitInstantiation) {
+            llvm::SmallVector<clang::ClassTemplatePartialSpecializationDecl *, 4> partials;
+            instance->getSpecializedTemplate()->getPartialSpecializations(partials);
+            clang::SourceLocation point = instance->getPointOfInstantiation();
+            bool chained = live.contains(primary);
+            for (clang::ClassTemplatePartialSpecializationDecl *partial : partials) {
+                if (!chained && !unit->getSourceManager().isBeforeInTranslationUnit(
+                                    partial->getLocation(), point))
+                    continue;
+                clang::sema::TemplateDeductionInfo info(point);
+                if (sema.DeduceTemplateArguments(partial, instance->getTemplateArgs().asArray(),
+                                                 info) == clang::TemplateDeductionResult::Success)
+                    cut = instance;
+            }
+        }
+        for (const clang::CXXBaseSpecifier &base : record->bases())
+            if (const auto *next = base.getType()->getAsCXXRecordDecl()) pending.push_back(next);
+        for (const clang::FieldDecl *field : record->fields())
+            if (const auto *next =
+                    field->getType()->getBaseElementTypeUnsafe()->getAsCXXRecordDecl())
+                pending.push_back(next);
+    }
+    diags.setSuppressAllDiagnostics(suppressed);
+    return cut;
 }
 
 // #340 BRIDGE: whether the type a forcing translation unit's `struct [forceName] { T value; }`

@@ -312,6 +312,9 @@ kplusplus {
         // #341: have clang instantiate a specialization the parse only named through a
         // pointer or reference (Sema is unbound).
         "kppbridge::instantiateSpecialization",
+        // #345: the specialization clang cut off at its recursion depth limit (Sema's
+        // partial-specialization deduction is unbound).
+        "kppbridge::truncatedInstantiation",
         // #340: whether a forcing parse's forced type can be bound, before its forcing
         // struct reaches the wrapper (Sema's completion state is unbound).
         "kppbridge::forcedTypeState",
