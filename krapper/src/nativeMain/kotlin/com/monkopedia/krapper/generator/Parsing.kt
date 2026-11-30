@@ -97,6 +97,11 @@ typealias ElementFilter = WrappedElement.() -> Boolean
 // verbatim so the merge is provably byte-identical.
 private const val BASE_TU_FILENAME = "parity_base.cc"
 
+// The drop reason for an InvalidDecl that carries none: a declaration clang error-recovered.
+private const val RECOVERED_DECLARATION = "invalid declaration: clang could not parse all of " +
+    "it, or a declaration its type uses (see the parse error ledgered beside it), and " +
+    "recovered a substitute, which is not bound"
+
 /**
  * Prefix [this] header text with a `#line` directive naming [path], so every position clang
  * reports for it — parse diagnostics and declaration locations, hence every drop-ledger row —
@@ -145,12 +150,7 @@ private suspend fun parseTu(
     val tu = CppParser.parse(code, filename, args, inspect) {
         run.drops.record(
             symbol = it.symbol,
-            reason = it.reason
-                ?: (
-                    "invalid declaration: clang could not parse all of it, or a declaration " +
-                        "its type uses (see the parse error ledgered beside it), and recovered " +
-                        "a substitute, which is not bound"
-                    ),
+            reason = it.reason ?: RECOVERED_DECLARATION,
             phase = DropPhase.PARSE,
             location = it.location
         )
