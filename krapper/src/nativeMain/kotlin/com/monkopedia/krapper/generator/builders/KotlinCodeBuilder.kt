@@ -138,12 +138,19 @@ object Internal : Symbol {
     override fun toString(): String = "internal"
 }
 
-object Defer : Symbol {
+// Opens `<callee> {` for a call whose only argument is a trailing lambda; close it with EndClass.
+class TrailingLambda(private val callee: Symbol) :
+    Symbol,
+    SymbolContainer {
+    override val symbols: List<Symbol>
+        get() = listOf(callee)
+
     override fun build(builder: CodeStringBuilder) {
-        builder.append("defer {\n")
+        callee.build(builder)
+        builder.append(" {\n")
     }
 
-    override fun toString(): String = "defer"
+    override fun toString(): String = "$callee {"
 }
 
 object CompanionStart : Symbol {
@@ -195,8 +202,6 @@ inline fun KotlinCodeBuilder.setter(builder: KotlinCodeBuilder.(LocalVar) -> Uni
 inline fun KotlinCodeBuilder.companion(builder: KotlinCodeBuilder.() -> Unit) =
     block(CompanionStart, EndClass, builder)
 
-inline fun KotlinCodeBuilder.defer(builder: KotlinCodeBuilder.() -> Unit) =
-    block(Defer, EndClass, builder)
 
 fun KotlinCodeBuilder.define(
     desiredName: String,

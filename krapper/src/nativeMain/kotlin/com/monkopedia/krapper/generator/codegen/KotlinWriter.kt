@@ -27,7 +27,6 @@ import com.monkopedia.krapper.generator.builders.CodeGenerationPolicy
 import com.monkopedia.krapper.generator.builders.CodeGeneratorBase
 import com.monkopedia.krapper.generator.builders.Concat
 import com.monkopedia.krapper.generator.builders.ContextParam
-import com.monkopedia.krapper.generator.builders.Defer
 import com.monkopedia.krapper.generator.builders.Dot
 import com.monkopedia.krapper.generator.builders.EndClass
 import com.monkopedia.krapper.generator.builders.FunctionBuilder
@@ -43,6 +42,7 @@ import com.monkopedia.krapper.generator.builders.KotlinLocalVar
 import com.monkopedia.krapper.generator.builders.LocalVar
 import com.monkopedia.krapper.generator.builders.Raw
 import com.monkopedia.krapper.generator.builders.Return
+import com.monkopedia.krapper.generator.builders.TrailingLambda
 import com.monkopedia.krapper.generator.builders.Symbol
 import com.monkopedia.krapper.generator.builders.ThrowPolicy
 import com.monkopedia.krapper.generator.builders.appendLine
@@ -51,7 +51,6 @@ import com.monkopedia.krapper.generator.builders.block
 import com.monkopedia.krapper.generator.builders.cls
 import com.monkopedia.krapper.generator.builders.comment
 import com.monkopedia.krapper.generator.builders.companion
-import com.monkopedia.krapper.generator.builders.defer
 import com.monkopedia.krapper.generator.builders.define
 import com.monkopedia.krapper.generator.builders.dot
 import com.monkopedia.krapper.generator.builders.elvis
@@ -160,6 +159,9 @@ class KotlinWriter(private val pkg: String, policy: CodeGenerationPolicy = Throw
     // The FQ stem of every classifier this generate() has declared -> its FQ name; see [declare].
     private var declaredStems = mutableMapOf<String, String>()
     private var needsCCaller = false
+
+    // Whether a binding queued a delete with `deferDispose`, so the file declaring it is needed.
+    private var needsDisposals = false
     private val staticRouterPkg = "krapper.static"
     private val staticRouterName = "router"
     private val staticRouter = "$staticRouterPkg.$staticRouterName"
@@ -172,6 +174,7 @@ class KotlinWriter(private val pkg: String, policy: CodeGenerationPolicy = Throw
             file.delete()
         }
         needsCCaller = false
+        needsDisposals = false
         currentClasses =
             classes.filterIsInstance<ResolvedClass>().associateBy { it.type.toString() }
         currentKotlinFqTypes =
@@ -219,6 +222,9 @@ class KotlinWriter(private val pkg: String, policy: CodeGenerationPolicy = Throw
         generateTemplateFacades(outputDir)
         generateBaseInterfaces(outputDir)
         generateAnnotations(outputDir)
+        if (needsDisposals) {
+            sourceFile(outputDir, claimStem("_Krapper_Disposals")).writeText(renderDisposals())
+        }
         if (needsCCaller) {
             // kotlinx.cinterop.asStableRef
             // kotlinx.cinterop.staticCFunction
@@ -338,6 +344,44 @@ class KotlinWriter(private val pkg: String, policy: CodeGenerationPolicy = Throw
 
     // A plain string builder rather than KotlinCodeBuilder: the enum-class body is
     // fixed boilerplate with no AST nodes to model.
+    /**
+     * The `deferDispose` every generated binding registers its C++ deletes with, in [pkg] (#355).
+     *
+     * Kotlin/Native runs a scope's defers as a chain: each one calls the one registered before
+     * it, so closing a scope that holds N of them recurses N deep. One defer per object made a
+     * loop over by-value returns in one `memScoped` overflow the stack. Instead, each scope's
+     * deletes go on one list, which a single defer, registered with the first, runs in a loop
+     * when the scope closes. They still run in reverse order of registration, at scope close.
+     * They run together, at the point the scope's first delete was registered: a plain `defer`
+     * registered between two generated objects now runs before both are deleted, not between.
+     *
+     * The list is per thread, so a scope used from two threads gets one list on each.
+     */
+    private fun renderDisposals(): String = """
+        |package $pkg
+        |
+        |import kotlin.native.concurrent.ThreadLocal
+        |import kotlinx.cinterop.MemScope
+        |
+        |// BEGIN KRAPPER GEN for scope disposals
+        |@ThreadLocal
+        |private val pendingDisposals = HashMap<MemScope, MutableList<() -> Unit>>()
+        |
+        |@PublishedApi
+        |internal fun MemScope.deferDispose(dispose: () -> Unit) {
+        |    pendingDisposals.getOrPut(this) {
+        |        mutableListOf<() -> Unit>().also { disposals ->
+        |            defer {
+        |                pendingDisposals.remove(this)
+        |                for (i in disposals.indices.reversed()) disposals[i]()
+        |            }
+        |        }
+        |    }.add(dispose)
+        |}
+        |// END KRAPPER GEN for scope disposals
+        |
+    """.trimMargin()
+
     private fun renderEnum(enum: ResolvedKotlinType): String {
         val underlying = enum.enumUnderlying?.name ?: "Int"
         // The enum's DECLARATION name must be the bare CANONICAL class name
@@ -508,8 +552,8 @@ class KotlinWriter(private val pkg: String, policy: CodeGenerationPolicy = Throw
     // same one the `_Holder` factory's `defer` calls) as two members:
     //   * `dispose()` — delete now, explicitly.
     //   * `owned()`   — `context(scope: MemScope) fun owned()` that registers
-    //                   `scope.defer { Type_dispose(ptr) }` so the object is deleted at scope
-    //                   end, and returns `this` for chaining (`makeFoo().owned()`).
+    //                   `scope.deferDispose { Type_dispose(ptr) }` so the object is deleted at
+    //                   scope end, and returns `this` for chaining (`makeFoo().owned()`).
     // Emitted for abstract classes too: `Type_dispose` runs `~Type()`, which is virtual-aware,
     // so disposing a base wrapper over a derived correctly runs the derived destructor.
     private fun KotlinCodeBuilder.generateDisposeMethods(cls: ResolvedClass) {
@@ -552,12 +596,9 @@ class KotlinWriter(private val pkg: String, policy: CodeGenerationPolicy = Throw
                 name = "owned"
                 retType = type(cls.type)
                 body {
-                    // `scope.defer { Type_dispose(ptr) }` — same mechanism as the _Holder
-                    // factory, but deferred onto the ambient scope at the caller's request
-                    // rather than at construction.
-                    block(Dot(scopeArg, Defer), EndClass) {
-                        +disposeCall()
-                    }
+                    // Same mechanism as the _Holder factory, but deferred onto the ambient
+                    // scope at the caller's request rather than at construction.
+                    deferDispose(disposeCall())
                     +Return(Raw("this"))
                 }
             }
@@ -868,8 +909,8 @@ class KotlinWriter(private val pkg: String, policy: CodeGenerationPolicy = Throw
                     )
                     obj.isVal = true
                     if (destructor != null) {
-                        block(Dot(scopeArg, Defer), EndClass) {
-                            +Call(
+                        deferDispose(
+                            Call(
                                 extensionMethod(
                                     pkg,
                                     destructor.uniqueCName
@@ -877,7 +918,7 @@ class KotlinWriter(private val pkg: String, policy: CodeGenerationPolicy = Throw
                                 ),
                                 obj.reference
                             )
-                        }
+                        )
                     }
                     +Return(
                         generateConstructorCall(
@@ -1542,6 +1583,15 @@ class KotlinWriter(private val pkg: String, policy: CodeGenerationPolicy = Throw
     private fun KotlinCodeBuilder.scopeContext(): List<ContextParam> =
         listOf(ContextParam("scope", fqType(MEM_SCOPE)))
 
+    // `scope.deferDispose { <dispose> }`: queue a C++ object's delete on the ambient scope (see
+    // [renderDisposals]).
+    private fun KotlinCodeBuilder.deferDispose(dispose: Symbol) {
+        needsDisposals = true
+        block(Dot(scopeArg, TrailingLambda(extensionMethod(pkg, "deferDispose"))), EndClass) {
+            +dispose
+        }
+    }
+
     override fun KotlinCodeBuilder.onGenerate(cls: ResolvedClass, method: ResolvedMethod) {
         onGenerate(cls, method, null, null)
     }
@@ -1832,8 +1882,8 @@ class KotlinWriter(private val pkg: String, policy: CodeGenerationPolicy = Throw
                 )
                 obj.isVal = true
                 if (destructor != null) {
-                    block(Dot(scopeArg, Defer), EndClass) {
-                        +Call(
+                    deferDispose(
+                        Call(
                             extensionMethod(
                                 pkg,
                                 destructor.uniqueCName
@@ -1841,7 +1891,7 @@ class KotlinWriter(private val pkg: String, policy: CodeGenerationPolicy = Throw
                             ),
                             obj.reference
                         )
-                    }
+                    )
                 }
                 +Return(
                     generateConstructorCall(cls.type.kotlinType, obj.reference)
