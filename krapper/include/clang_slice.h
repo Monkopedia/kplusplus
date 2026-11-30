@@ -470,9 +470,14 @@ inline bool instantiateSpecialization(clang::ASTUnit *unit,
 // chain complete and valid. The wrapper's compile instantiates the chain unsuppressed and
 // fails on the limit. The cut is the one place clang's recorded pattern contradicts its own
 // rules -- an implicit instantiation from the primary template that a partial specialization
-// declared before its point of instantiation matches -- so it is found by rerunning clang's
-// partial-specialization deduction at depth 0. A partial declared later never took part
-// (`L<int*>` used by value above `L<T*>` keeps the primary, in the wrapper's compile too).
+// clang had in play matches -- so it is found by rerunning clang's partial-specialization
+// deduction at depth 0. A partial was in play when the walk already met a specialization of
+// the same template instantiated from a partial: the chain leading to this one selected
+// partials for that template (the cut of `MA<T*> : MB<T**>`, `MB<T*> : MA<T**>` records the
+// base specifier inside MA's partial as its point of instantiation, above MB's partial).
+// Otherwise only a partial declared before the point of instantiation was: one declared later
+// never took part (`L<int*>` used by value above `L<T*>` keeps the primary, in the wrapper's
+// compile too).
 inline const clang::ClassTemplateSpecializationDecl *
 truncatedInstantiation(clang::ASTUnit *unit, const clang::ClassTemplateSpecializationDecl *spec) {
     if (!spec || !unit || !unit->hasSema()) return nullptr;
@@ -482,19 +487,26 @@ truncatedInstantiation(clang::ASTUnit *unit, const clang::ClassTemplateSpecializ
     diags.setSuppressAllDiagnostics(true);
     const clang::ClassTemplateSpecializationDecl *cut = nullptr;
     llvm::SmallPtrSet<const clang::CXXRecordDecl *, 16> seen;
+    // Templates the walk met a specialization of instantiated from a partial.
+    llvm::SmallPtrSet<const clang::Decl *, 8> live;
     llvm::SmallVector<const clang::CXXRecordDecl *, 16> pending{spec};
     while (!cut && !pending.empty()) {
         const clang::CXXRecordDecl *record = pending.pop_back_val()->getDefinition();
         if (!record || !seen.insert(record).second) continue;
         const auto *instance = llvm::dyn_cast<clang::ClassTemplateSpecializationDecl>(record);
-        if (instance && instance->getSpecializationKind() == clang::TSK_ImplicitInstantiation &&
-            !partialPattern(instance)) {
+        const clang::Decl *primary =
+            instance ? instance->getSpecializedTemplate()->getCanonicalDecl() : nullptr;
+        if (instance && partialPattern(instance)) {
+            live.insert(primary);
+        } else if (instance &&
+                   instance->getSpecializationKind() == clang::TSK_ImplicitInstantiation) {
             llvm::SmallVector<clang::ClassTemplatePartialSpecializationDecl *, 4> partials;
             instance->getSpecializedTemplate()->getPartialSpecializations(partials);
             clang::SourceLocation point = instance->getPointOfInstantiation();
+            bool chained = live.contains(primary);
             for (clang::ClassTemplatePartialSpecializationDecl *partial : partials) {
-                if (!unit->getSourceManager().isBeforeInTranslationUnit(partial->getLocation(),
-                                                                        point))
+                if (!chained && !unit->getSourceManager().isBeforeInTranslationUnit(
+                                    partial->getLocation(), point))
                     continue;
                 clang::sema::TemplateDeductionInfo info(point);
                 if (sema.DeduceTemplateArguments(partial, instance->getTemplateArgs().asArray(),
