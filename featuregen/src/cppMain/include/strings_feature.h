@@ -300,16 +300,21 @@ struct PassObj {
 // `Tracked`'s destructor has an OBSERVABLE side effect (it bumps a static counter)
 // so a test can prove the destructor actually ran. `makeTracked()` heap-`new`s a
 // raw `Tracked*` returned non-owning — the caller decides its fate.
+// `byValue()` returns one by value, which the binding deletes at scope end (#355), and
+// `lastDestroyedId()` shows which of them went last.
 struct Tracked {
     inline static int destroyed = 0;
+    inline static int lastDestroyed = -1;
     int id;
     Tracked() : id(0) {}
     Tracked(int id_) : id(id_) {}
-    ~Tracked() { destroyed++; }
+    ~Tracked() { destroyed++; lastDestroyed = id; }
     int getId() const { return id; }
     static int destroyedCount() { return destroyed; }
+    static int lastDestroyedId() { return lastDestroyed; }
     static void resetDestroyed() { destroyed = 0; }
     static Tracked* makeTracked(int id_) { return new Tracked(id_); }
+    static Tracked byValue(int id_) { return Tracked(id_); }
 };
 
 // DA-* : default arguments & overloading (static methods of a probe struct).

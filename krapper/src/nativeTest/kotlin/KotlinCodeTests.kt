@@ -229,7 +229,7 @@ class KotlinCodeTests {
             |context(scope: MemScope) fun Constructable(): Constructable {
             |    val memory: COpaquePointer = (interpretCPointer(scope.alloc(size, size).rawPtr) ?: error("Allocation failed"))
             |    val obj: COpaquePointer = (TestLib_Constructable_new(memory) ?: error("Creation failed"))
-            |    scope.defer {
+            |    scope.deferDispose {
             |        TestLib_Constructable_dispose(obj)
             |    }
             |    return Constructable(obj)
