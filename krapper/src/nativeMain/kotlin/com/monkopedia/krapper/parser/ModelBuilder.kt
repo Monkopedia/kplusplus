@@ -68,6 +68,7 @@ import kppbridge.partialParameters
 import kppbridge.partialPattern
 import kppbridge.qualifiedName
 import kppbridge.reachesRecoveredDecl
+import kppbridge.truncatedInstantiation
 
 // The C++-AST front-end's model construction (#44 bricks 2-5): walk a parsed Clang AST on
 // the kplusplus-generated libclang-cpp bindings and build :krapper_model's parse-output
@@ -131,8 +132,13 @@ private val NEW_DELETE_OPERATORS = listOf(
  *
  * @param symbol the declaration's qualified name (`p::W::set`)
  * @param location where it is declared, when clang has a position for it
+ * @param reason why it cannot be bound, when that is not a parse error clang recovered from
  */
-data class InvalidDecl(val symbol: String, val location: SourceLocation?)
+data class InvalidDecl(
+    val symbol: String,
+    val location: SourceLocation?,
+    val reason: String? = null
+)
 
 /**
  * Construct a WrappedTU from the parsed translation unit. Top-level shape matches the
@@ -216,10 +222,20 @@ private class ModelBuilder(
         // after the walk, changes no declaration the walk read. One clang cannot complete
         // (invalid, ambiguous, or undefined) does not resolve, so its users drop rather than
         // bind the primary's members.
-        if (!instantiateSpecialization(unit, spec)) {
-            onInvalid(InvalidDecl(key, declLocation(Decl(spec.ptr))?.let(SourceLocation::parse)))
-            primary.specializations[key] = TemplateSpecialization(null, emptyList())
-            return
+        if (!instantiateSpecialization(unit, spec)) return dropSpecialization(primary, key, spec)
+        // #345: nor does one whose completion runs into clang's recursion depth limit, which
+        // the wrapper's compile fails on.
+        truncatedInstantiation(unit, spec)?.let { cut ->
+            val template = qualifiedName(cut.asNamedDecl())
+            return dropSpecialization(
+                primary,
+                key,
+                spec,
+                "template recursion too deep: completing $key instantiates $template " +
+                    "specializations past clang's recursion depth limit, so the wrapper " +
+                    "cannot compile it (look for a partial specialization of $template that " +
+                    "derives from or holds $template with arguments that grow without end)"
+            )
         }
         val partial = partialPattern(spec)?.let { CXXRecordDecl(it.ptr) }
         val body = if (spec.isExplicitSpecialization()) {
@@ -242,6 +258,19 @@ private class ModelBuilder(
         }
         val args = params?.let { deducedTypeArgs(spec, it) }.orEmpty()
         primary.specializations[key] = TemplateSpecialization(pattern, args)
+    }
+
+    // Ledger [spec] (for [reason], or as an invalid declaration) and record it with no
+    // pattern, so it does not resolve.
+    private fun dropSpecialization(
+        primary: WrappedTemplate,
+        key: String,
+        spec: ClassTemplateSpecializationDecl,
+        reason: String? = null
+    ) {
+        val location = declLocation(Decl(spec.ptr))?.let(SourceLocation::parse)
+        onInvalid(InvalidDecl(key, location, reason))
+        primary.specializations[key] = TemplateSpecialization(null, emptyList())
     }
 
     // The arguments clang deduced for [params] (a partial specialization's) when it

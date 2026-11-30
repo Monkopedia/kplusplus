@@ -145,9 +145,12 @@ private suspend fun parseTu(
     val tu = CppParser.parse(code, filename, args, inspect) {
         run.drops.record(
             symbol = it.symbol,
-            reason = "invalid declaration: clang could not parse all of it, or a declaration " +
-                "its type uses (see the parse error ledgered beside it), and recovered a " +
-                "substitute, which is not bound",
+            reason = it.reason
+                ?: (
+                    "invalid declaration: clang could not parse all of it, or a declaration " +
+                        "its type uses (see the parse error ledgered beside it), and recovered " +
+                        "a substitute, which is not bound"
+                    ),
             phase = DropPhase.PARSE,
             location = it.location
         )

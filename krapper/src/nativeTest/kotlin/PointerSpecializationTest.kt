@@ -245,7 +245,9 @@ class PointerSpecializationTest {
     private fun assertRecursionDropped(out: Output, spec: String, field: String) {
         assertDropped(out, spec, field)
         val reason = out.drops.single { it.symbol == spec }.message
-        assertTrue("unbounded template recursion" in reason, reason)
+        val template = spec.substringBefore('<')
+        val expected = "template recursion too deep: completing $spec instantiates $template "
+        assertTrue(expected in reason, reason)
     }
 
     @Test
