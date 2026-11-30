@@ -84,6 +84,12 @@ class PointerSpecializationTest {
         // A partial that names its own template with SHRINKING arguments terminates.
         "template<class T> struct D { int d; };\n" +
         "template<class T> struct D<T*> : D<T> { int e; };\n" +
+        // `L<int*>` is instantiated from the primary before its partial is declared.
+        "template<class T> struct L { int l; };\n" +
+        "struct Early { L<int*> e; };\n" +
+        "template<class T> struct L<T*> { int m; };\n" +
+        "template<class T> struct W { int w; };\n" +
+        "template<class T> struct W<T*> { L<int*> held; int k; };\n" +
         "struct User { $user };\n" +
         "}\n"
 
@@ -276,5 +282,18 @@ class PointerSpecializationTest {
         assertTrue("var e: Int" in out.bindingOf("p::D<int**>"), out.bindingOf("p::D<int**>"))
         assertTrue("var dp" in out.bindingOf("p::User"), out.bindingOf("p::User"))
         assertFalse(out.drops.any { it.symbol?.startsWith("p::D<") == true }, "${out.drops}")
+    }
+
+    @Test
+    fun a_specialization_used_before_its_partial_is_declared_still_binds_the_primary() {
+        val out = generate("L<int*> *lp; W<int*> *wp; Tm<float*> *ptr;")
+        assertPartial(out)
+        val l = out.bindingOf("p::L<int*>")
+        assertTrue("var l: Int" in l && "var m" !in l, l)
+        val w = out.bindingOf("p::W<int*>")
+        assertTrue("var k: Int" in w && "var held" in w, w)
+        val user = out.bindingOf("p::User")
+        assertTrue("var lp" in user && "var wp" in user, user)
+        assertFalse(out.drops.any { it.symbol in setOf("p::L<int*>", "p::W<int*>") }, "${out.drops}")
     }
 }
