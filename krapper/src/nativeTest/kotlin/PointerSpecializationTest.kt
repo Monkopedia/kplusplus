@@ -75,6 +75,15 @@ class PointerSpecializationTest {
         // An undefined primary whose only partial does not match `U<int>`.
         "template<class T> struct U;\n" +
         "template<class T> struct U<T*> { int u; };\n" +
+        // #345: partials that name their own template with growing arguments never stop
+        // instantiating, through a base or through a by-value member.
+        "template<class T> struct R { int r; };\n" +
+        "template<class T> struct R<T*> : R<T**> { };\n" +
+        "template<class T> struct H { int h; };\n" +
+        "template<class T> struct H<T*> { H<T**> next; };\n" +
+        // A partial that names its own template with SHRINKING arguments terminates.
+        "template<class T> struct D { int d; };\n" +
+        "template<class T> struct D<T*> : D<T> { int e; };\n" +
         "struct User { $user };\n" +
         "}\n"
 
@@ -228,4 +237,42 @@ class PointerSpecializationTest {
     @Test
     fun a_declared_only_explicit_specialization_seen_through_a_reference_is_dropped() =
         assertDeclaredOnlyDropped("void use(Tm<short> &ref);", "fun use")
+
+    // #345: a self-recursive partial specialization is complete and valid to clang once it has
+    // given up at its recursion depth limit, but the wrapper's compile of it fails on that
+    // limit and took the whole run down. It is dropped and ledgered once, at parse, with the
+    // recursion as its reason, whichever of its chain the header names first.
+    private fun assertRecursionDropped(out: Output, spec: String, field: String) {
+        assertDropped(out, spec, field)
+        val reason = out.drops.single { it.symbol == spec }.message
+        assertTrue("unbounded template recursion" in reason, reason)
+    }
+
+    @Test
+    fun a_partial_deriving_from_its_own_growing_template_is_dropped_and_ledgered() =
+        assertRecursionDropped(generate("R<int*> *rec; Tm<float*> *ptr;"), "p::R<int*>", "rec")
+
+    @Test
+    fun a_partial_holding_its_own_growing_template_is_dropped_and_ledgered() =
+        assertRecursionDropped(generate("H<int*> *rec; Tm<float*> *ptr;"), "p::H<int*>", "rec")
+
+    @Test
+    fun every_named_specialization_of_a_recursive_chain_is_dropped_in_either_order() {
+        val shortFirst = generate("R<int*> *a; R<int***> *b; Tm<float*> *ptr;")
+        val longFirst = generate("R<int***> *b; R<int*> *a; Tm<float*> *ptr;")
+        for (out in listOf(shortFirst, longFirst)) {
+            assertRecursionDropped(out, "p::R<int*>", "a")
+            assertRecursionDropped(out, "p::R<int***>", "b")
+        }
+        assertEquals(ledger(longFirst), ledger(shortFirst))
+    }
+
+    @Test
+    fun a_partial_deriving_from_its_own_shrinking_template_still_binds() {
+        val out = generate("D<int**> *dp; Tm<float*> *ptr;")
+        assertPartial(out)
+        assertTrue("var e: Int" in out.bindingOf("p::D<int**>"), out.bindingOf("p::D<int**>"))
+        assertTrue("var dp" in out.bindingOf("p::User"), out.bindingOf("p::User"))
+        assertFalse(out.drops.any { it.symbol?.startsWith("p::D<") == true }, "${out.drops}")
+    }
 }
