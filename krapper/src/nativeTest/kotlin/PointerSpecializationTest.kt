@@ -84,6 +84,11 @@ class PointerSpecializationTest {
         // A partial that names its own template with SHRINKING arguments terminates.
         "template<class T> struct D { int d; };\n" +
         "template<class T> struct D<T*> : D<T> { int e; };\n" +
+        // Two partials recursing into each other's templates; MB's is declared second.
+        "template<class T> struct MA { int a; };\n" +
+        "template<class T> struct MB { int b; };\n" +
+        "template<class T> struct MA<T*> : MB<T**> { };\n" +
+        "template<class T> struct MB<T*> : MA<T**> { };\n" +
         // `L<int*>` is instantiated from the primary before its partial is declared.
         "template<class T> struct L { int l; };\n" +
         "struct Early { L<int*> e; };\n" +
@@ -248,11 +253,15 @@ class PointerSpecializationTest {
     // given up at its recursion depth limit, but the wrapper's compile of it fails on that
     // limit and took the whole run down. It is dropped and ledgered once, at parse, with the
     // recursion as its reason, whichever of its chain the header names first.
-    private fun assertRecursionDropped(out: Output, spec: String, field: String) {
+    private fun assertRecursionDropped(
+        out: Output,
+        spec: String,
+        field: String,
+        template: String = spec.substringBefore('<') + " "
+    ) {
         assertDropped(out, spec, field)
         val reason = out.drops.single { it.symbol == spec }.message
-        val template = spec.substringBefore('<')
-        val expected = "template recursion too deep: completing $spec instantiates $template "
+        val expected = "template recursion too deep: completing $spec instantiates $template"
         assertTrue(expected in reason, reason)
     }
 
@@ -273,6 +282,16 @@ class PointerSpecializationTest {
             assertRecursionDropped(out, "p::R<int***>", "b")
         }
         assertEquals(ledger(longFirst), ledger(shortFirst))
+    }
+
+    // The cut is a specialization of either template, instantiated inside the other's partial,
+    // so its point of instantiation lies above MB's partial whichever template is named.
+    @Test
+    fun partials_recursing_into_each_other_are_dropped_whichever_is_named() {
+        for ((spec, field) in listOf("p::MB<int*>" to "mb", "p::MA<int*>" to "ma")) {
+            val out = generate("${spec.removePrefix("p::")} *$field; Tm<float*> *ptr;")
+            assertRecursionDropped(out, spec, field, template = "p::M")
+        }
     }
 
     @Test
