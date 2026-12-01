@@ -406,7 +406,7 @@ class LossPathLedgerTest {
                 "$symbol must name $cause as its cause: ${reasons[symbol]}"
             )
         }
-        assertEquals(listOf("p_User.kt"), out.kotlin.keys.toList())
+        assertEquals(listOf("CppBinding.kt", "p_User.kt"), out.kotlin.keys.sorted())
         assertFalse("Derived" in out.all || "Base" in out.all, out.all)
     }
 }

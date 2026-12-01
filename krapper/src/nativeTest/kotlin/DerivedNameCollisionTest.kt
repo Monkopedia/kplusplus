@@ -24,6 +24,8 @@ import com.monkopedia.krapper.ReferencePolicy
 import com.monkopedia.krapper.generator.codegen.File
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 import kotlinx.coroutines.runBlocking
 
@@ -38,8 +40,21 @@ class DerivedNameCollisionTest {
     private fun generate(
         body: String,
         only: List<String>,
-        instantiations: List<InstantiationRequest> = emptyList()
-    ): Map<String, String> = runBlocking {
+        instantiations: List<InstantiationRequest> = emptyList(),
+        rootPackage: String? = null
+    ): Map<String, String> = generate(body, only, instantiations, rootPackage, ::sources)
+
+    private fun sources(out: File): Map<String, String> =
+        File(out, "src").listFiles().associate { it.name to it.readText() }
+
+    // Generates [body] (inside `namespace p`) and returns what [read] takes from the output dir.
+    private fun <T> generate(
+        body: String,
+        only: List<String>,
+        instantiations: List<InstantiationRequest>,
+        rootPackage: String?,
+        read: (File) -> T
+    ): T = runBlocking {
         val dir = File.createTempDir("krapper_derived_name")
         try {
             val headerFile = File(dir, "p.h")
@@ -53,14 +68,15 @@ class DerivedNameCollisionTest {
                     moduleName = "P",
                     errorPolicy = ErrorPolicy.LOG,
                     referencePolicy = ReferencePolicy.IGNORE_MISSING,
-                    debug = false
+                    debug = false,
+                    rootPackage = rootPackage
                 )
             )
             val indexed = service.index(IndexRequest(listOf(headerFile.path), emptyList()))
             indexed.filterAndResolve(AllowListFilter(only))
             instantiations.forEach { indexed.requestInstantiation(it) }
             indexed.writeTo(out.path)
-            File(out, "src").listFiles().associate { it.name to it.readText() }
+            read(out)
         } finally {
             dir.rmR()
         }
@@ -174,5 +190,125 @@ class DerivedNameCollisionTest {
         assertTrue("fun <T> Box_(): Box_<T> =" in facade, facade)
         val instantiation = out.file("root_Box__Int.kt")
         assertTrue("Box_<Int>" in instantiation, instantiation)
+    }
+
+    @Test
+    fun a_class_in_namespace_krapper_yields_the_annotation_classes_names() {
+        // #344: with no rootPackage, `krapper::CppBinding` binds as `krapper.CppBinding`, the
+        // annotation class every run declares in CppBinding.kt (likewise `CppTemplate`).
+        val (out, index) = generate(
+            "}\nnamespace krapper {\nstruct CppBinding { int i; };\n" +
+                "struct CppTemplate { int j; };\nstruct Keep { int k; };\n}\nnamespace p {",
+            listOf("krapper::CppBinding", "krapper::CppTemplate", "krapper::Keep"),
+            emptyList(),
+            rootPackage = null
+        ) { sources(it) to File(it, "binding-index.json").readText() }
+        out.assertNoRedeclaration()
+        assertEquals(listOf("CppBinding.kt", "krapper_Keep.kt"), out.keys.sorted())
+        val annotations = out.file("CppBinding.kt")
+        assertTrue("annotation class CppBinding(val spec: String)" in annotations, annotations)
+        assertTrue("annotation class CppTemplate(val base: String)" in annotations, annotations)
+        for (name in listOf("CppBinding", "CppTemplate")) {
+            assertTrue(
+                "Kotlin name `krapper.$name` is already bound to `@krapper.$name`" in index,
+                index
+            )
+        }
+    }
+
+    @Test
+    fun a_template_facade_yields_the_annotation_classes_names() {
+        // #344: under rootPackage `krapper`, template `CppBinding`'s facade would declare
+        // `krapper.CppBinding`, which no resolved type spells, beside the annotation class.
+        val out = generate(
+            "}\ntemplate<class T> struct CppBinding { T v; };\nnamespace p {",
+            emptyList(),
+            listOf(InstantiationRequest("CppBinding", listOf("int"))),
+            rootPackage = "krapper"
+        )
+        out.assertNoRedeclaration()
+        val facade = out.file("krapper_CppBinding__Facade.kt")
+        assertTrue("interface CppBinding_<T>" in facade, facade)
+        assertTrue("@krapper.CppTemplate(base = \"CppBinding\")" in facade, facade)
+        val annotations = out.file("CppBinding.kt")
+        assertTrue("annotation class CppBinding(val spec: String)" in annotations, annotations)
+    }
+
+    @Test
+    fun a_template_keeps_its_facade_name_whatever_order_the_classes_arrive_in() {
+        // #344: class `box` takes `root.Box`, so template `Box`'s facade yields; it must not
+        // then take `Box_` from template `Box_`'s own facade, in either arrival order.
+        val templates = listOf(
+            "template<class T> struct Box { T v; };",
+            "template<class T> struct Box_ { T w; };"
+        )
+        val requests = listOf(
+            InstantiationRequest("Box", listOf("int")),
+            InstantiationRequest("Box_", listOf("int"))
+        )
+        val outputs = listOf(templates to requests, templates.reversed() to requests.reversed())
+            .map { (declared, requested) ->
+                generate(
+                    "}\n${declared.joinToString("\n")}\nstruct box { int i; };\nnamespace p {",
+                    listOf("box"),
+                    requested
+                )
+            }
+        for (out in outputs) {
+            out.assertNoRedeclaration()
+            val own = out.file("root_Box__Facade.kt")
+            assertTrue("interface Box_<T>" in own, own)
+            assertTrue("@krapper.CppTemplate(base = \"Box_\")" in own, own)
+            val yielded = out.file("root_Box___Facade.kt")
+            assertTrue("interface Box__<T>" in yielded, yielded)
+            assertTrue("@krapper.CppTemplate(base = \"Box\")" in yielded, yielded)
+        }
+        assertEquals(outputs[0], outputs[1])
+    }
+
+    @Test
+    fun yielding_template_facades_take_their_names_in_base_order() {
+        // #344: classes `box` and `box_` push both facades off their names, so they compete
+        // for `Box__`; base order (`Box` < `Box_`) decides, whatever order the classes arrive.
+        val templates = listOf(
+            "template<class T> struct Box { T v; };",
+            "template<class T> struct Box_ { T w; };"
+        )
+        val requests = listOf(
+            InstantiationRequest("Box", listOf("int")),
+            InstantiationRequest("Box_", listOf("int"))
+        )
+        val outputs = listOf(templates to requests, templates.reversed() to requests.reversed())
+            .map { (declared, requested) ->
+                generate(
+                    "}\n${declared.joinToString("\n")}\nstruct box { int i; };\n" +
+                        "struct box_ { int j; };\nnamespace p {",
+                    listOf("box", "box_"),
+                    requested
+                )
+            }
+        for (out in outputs) {
+            out.assertNoRedeclaration()
+            for ((base, name) in listOf("Box" to "Box__", "Box_" to "Box___")) {
+                val facade = out.file("root_${name}_Facade.kt")
+                assertTrue("interface $name<T>" in facade, facade)
+                assertTrue("@krapper.CppTemplate(base = \"$base\")" in facade, facade)
+            }
+        }
+        assertEquals(outputs[0], outputs[1])
+    }
+
+    @Test
+    fun two_names_with_one_file_stem_are_reported_as_a_file_stem_collision() {
+        // #344: `p.a_B.C` and `p.a.B_C` are distinct names that share the file stem `p_a_B_C`.
+        val failure = assertFailsWith<IllegalStateException> {
+            generate(
+                "namespace a_B { struct C { int i; }; }\nnamespace a { struct B_C { int j; }; }",
+                listOf("p::a_B::C", "p::a::B_C")
+            )
+        }
+        val message = failure.message.orEmpty()
+        assertTrue("file stem `p_a_B_C`" in message, message)
+        assertFalse("already declared" in message, message)
     }
 }

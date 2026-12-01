@@ -17,6 +17,7 @@ package com.monkopedia.krapper.generator
 
 import com.monkopedia.krapper.IndexRequest
 import com.monkopedia.krapper.KrapperConfig
+import com.monkopedia.krapper.generator.codegen.ANNOTATION_CLASSES
 import com.monkopedia.krapper.generator.model.WrappedTU
 
 /**
@@ -88,9 +89,11 @@ class KrapperRun(
     /**
      * The C++ type that owns each generated Kotlin type name (#323), so a second C++ type
      * flattened to the same name is dropped instead of silently merged. See
-     * `ResolveContext.claimKotlinName`.
+     * `ResolveContext.claimKotlinName`. The annotation classes krapper declares hold theirs
+     * from the start, so a C++ `krapper::CppBinding` is dropped too (#344).
      */
-    internal val kotlinNameOwners = mutableMapOf<String, String>()
+    internal val kotlinNameOwners =
+        ANNOTATION_CLASSES.associateWithTo(mutableMapOf()) { "@$it" }
 
     /** Every file this run's parses opened, by canonical path (#297). */
     val includedFiles = mutableSetOf<String>()
