@@ -349,12 +349,12 @@ class PointerSpecializationTest {
     }
 
     // Only the specializations clang completed are attached from an instantiation's members:
-    // completing `G<int*>` because `G<int>`'s `next()` names it would name `G<int**>`, and so
-    // on without end. (`G<int>` is reached outside the allow-list: #363 is the resolver's own
+    // completing `G<int*>` because `G<int>`'s `next` names it would name `G<int**>`, and so on
+    // without end. (`G<int>` is reached outside the allow-list: #363 is the resolver's own
     // unbounded walk of the same chain.)
     @Test
-    fun a_template_whose_signature_names_its_own_growing_specialization_terminates() {
-        for (next in listOf("G<T*> *next();", "G<T*> next();")) {
+    fun a_template_whose_members_name_its_own_growing_specialization_terminates() {
+        for (next in listOf("G<T*> *next();", "G<T*> next();", "G<T*> *next;")) {
             val decls = "template<class T> struct G { $next int g; };\n" +
                 "template<class T> struct G<T&> { int r; };\n" +
                 "struct Other { G<int> *gp; int x; };\n"

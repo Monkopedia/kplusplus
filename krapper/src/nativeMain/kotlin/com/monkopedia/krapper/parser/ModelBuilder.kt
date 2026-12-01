@@ -281,12 +281,11 @@ private class ModelBuilder(
     // While set, onSpecialization records only specializations clang has already completed.
     private var completedOnly = false
 
-    // Decode the types of [record]'s bound bases and members — the ones the resolver
-    // substitutes into its pattern — so each specialization they name that clang has already
-    // completed reaches onSpecialization. Only those: attaching one instantiates nothing, so
-    // the drain stays within what clang instantiated. Completing the rest need not terminate:
-    // `G<T*> *next()` names `G<int*>`, whose `next()` names `G<int**>`, each a fresh
-    // instantiation that clang's recursion depth limit never sees.
+    // Decode the types of [record]'s bound bases and fields, so each specialization they name
+    // that clang has already completed reaches onSpecialization. Only those: attaching one
+    // instantiates nothing, so the drain stays within what clang instantiated. Completing the
+    // rest need not terminate: a `G<T*> *next` names `G<int*>`, whose `next` names `G<int**>`,
+    // each a fresh instantiation that clang's recursion depth limit never sees.
     private fun reportMemberSpecializations(record: CXXRecordDecl) = with(memScope) {
         completedOnly = true
         try {
@@ -298,13 +297,6 @@ private class ModelBuilder(
             for (decl in record.asDeclContext().declList()) {
                 if (decl.isImplicit() || decl.isFilteredMember()) continue
                 decl.asFieldDecl()?.let { buildWrappedType(it.getType()) }
-                decl.asFunctionDecl()?.let { function ->
-                    buildWrappedType(function.getReturnType())
-                    for (i in 0u until function.getNumParams()) {
-                        function.getParamDecl(i)
-                            ?.let { buildWrappedType(ParmVarDecl(it.ptr).asValueDecl().getType()) }
-                    }
-                }
             }
         } finally {
             completedOnly = false
