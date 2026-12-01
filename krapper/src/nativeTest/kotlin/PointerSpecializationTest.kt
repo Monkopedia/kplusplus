@@ -98,6 +98,7 @@ class PointerSpecializationTest {
         // #358: `M<int*>` is reached only as a member of another specialization's pattern.
         "template<class T> struct M { int m; };\n" +
         "template<class T> struct M<T*> { M<T> inner; int k; };\n" +
+        "template<class T> struct N { M<T*> held; int n; };\n" +
         "struct User { $user };\n" +
         "}\n"
 
@@ -333,5 +334,16 @@ class PointerSpecializationTest {
         assertTrue("var m: Int" in out.bindingOf("p::M<int>"), out.bindingOf("p::M<int>"))
         assertTrue("var mp" in out.bindingOf("p::User"), out.bindingOf("p::User"))
         assertFalse(out.drops.any { it.symbol?.startsWith("p::M<") == true }, "${out.drops}")
+    }
+
+    // The primary's pattern is as dependent: `N<int>`'s `held` names `M<int*>` only once
+    // substituted.
+    @Test
+    fun a_specialization_named_only_inside_a_primary_instantiation_binds_its_partial() {
+        val out = generate("N<int> nv; Tm<float*> *ptr;")
+        assertPartial(out)
+        val m = out.bindingOf("p::M<int*>")
+        assertTrue("var k: Int" in m && "var m" !in m, m)
+        assertTrue("var n: Int" in out.bindingOf("p::N<int>"), out.bindingOf("p::N<int>"))
     }
 }
