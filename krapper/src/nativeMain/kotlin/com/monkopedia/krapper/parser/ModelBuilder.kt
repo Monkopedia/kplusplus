@@ -58,6 +58,7 @@ import com.monkopedia.krapper.generator.model.WrappedTypedef
 import com.monkopedia.krapper.generator.model.type.WrappedType
 import com.monkopedia.krapper.generator.model.type.WrappedType.Companion.UNRESOLVABLE
 import com.monkopedia.krapper.generator.resolvedmodel.MethodType
+import kotlinx.cinterop.COpaquePointer
 import kotlinx.cinterop.MemScope
 import kppbridge.baseLocation
 import kppbridge.declLocation
@@ -274,22 +275,29 @@ private class ModelBuilder(
         primary.specializations[key] = TemplateSpecialization(pattern, args)
     }
 
+    // The type nodes reportMemberSpecializations has decoded. clang uniques them, so one
+    // decodes the same, reporting the same specializations, wherever it is met again.
+    private val reportedTypes = mutableSetOf<COpaquePointer>()
+
     // Decode the types of [record]'s bound bases and members — the ones the resolver
     // substitutes into its pattern — so each specialization they name reaches
     // onSpecialization.
     private fun reportMemberSpecializations(record: CXXRecordDecl) = with(memScope) {
+        fun report(type: QualType) {
+            if (type.typePtr()?.let { reportedTypes.add(it.ptr) } == true) buildWrappedType(type)
+        }
         for (base in record.baseList()) {
-            if (base.getAccessSpecifier() != AccessSpecifier.AS_public) continue
-            buildWrappedType(base.getType())
+            if (base.getAccessSpecifier() == AccessSpecifier.AS_public) report(base.getType())
         }
         for (decl in record.asDeclContext().declList()) {
             if (decl.isImplicit() || decl.isFilteredMember()) continue
-            decl.asFieldDecl()?.let { buildWrappedType(it.getType()) }
+            decl.asFieldDecl()?.let { report(it.getType()) }
             decl.asFunctionDecl()?.let { function ->
-                buildWrappedType(function.getReturnType())
+                report(function.getReturnType())
                 for (i in 0u until function.getNumParams()) {
-                    function.getParamDecl(i)
-                        ?.let { buildWrappedType(ParmVarDecl(it.ptr).asValueDecl().getType()) }
+                    function.getParamDecl(i)?.let {
+                        report(ParmVarDecl(it.ptr).asValueDecl().getType())
+                    }
                 }
             }
         }
