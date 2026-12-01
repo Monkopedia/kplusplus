@@ -95,6 +95,9 @@ class PointerSpecializationTest {
         "template<class T> struct L<T*> { int m; };\n" +
         "template<class T> struct W { int w; };\n" +
         "template<class T> struct W<T*> { L<int*> held; int k; };\n" +
+        // #358: `M<int*>` is reached only as a member of another specialization's pattern.
+        "template<class T> struct M { int m; };\n" +
+        "template<class T> struct M<T*> { M<T> inner; int k; };\n" +
         "struct User { $user };\n" +
         "}\n"
 
@@ -315,5 +318,20 @@ class PointerSpecializationTest {
         assertTrue("var lp" in user && "var wp" in user, user)
         val bound = setOf("p::L<int*>", "p::W<int*>")
         assertFalse(out.drops.any { it.symbol in bound }, "${out.drops}")
+    }
+
+    // #358: `M<int*>` matches `M<T*>`, but it is named only by `M<int**>`'s field `inner`, a
+    // dependent `M<T>` in the partial the walk read, so it bound the primary's `m`.
+    @Test
+    fun a_specialization_named_only_inside_another_specialization_binds_its_partial() {
+        val out = generate("M<int**> *mp; Tm<float*> *ptr;")
+        assertPartial(out)
+        for (spec in listOf("p::M<int**>", "p::M<int*>")) {
+            val m = out.bindingOf(spec)
+            assertTrue("var k: Int" in m && "var m" !in m, m)
+        }
+        assertTrue("var m: Int" in out.bindingOf("p::M<int>"), out.bindingOf("p::M<int>"))
+        assertTrue("var mp" in out.bindingOf("p::User"), out.bindingOf("p::User"))
+        assertFalse(out.drops.any { it.symbol?.startsWith("p::M<") == true }, "${out.drops}")
     }
 }
