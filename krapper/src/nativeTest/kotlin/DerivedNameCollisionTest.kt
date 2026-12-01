@@ -42,9 +42,10 @@ class DerivedNameCollisionTest {
         only: List<String>,
         instantiations: List<InstantiationRequest> = emptyList(),
         rootPackage: String? = null
-    ): Map<String, String> = generate(body, only, instantiations, rootPackage) { out ->
+    ): Map<String, String> = generate(body, only, instantiations, rootPackage, ::sources)
+
+    private fun sources(out: File): Map<String, String> =
         File(out, "src").listFiles().associate { it.name to it.readText() }
-    }
 
     // Generates [body] (inside `namespace p`) and returns what [read] takes from the output dir.
     private fun <T> generate(
@@ -195,16 +196,18 @@ class DerivedNameCollisionTest {
     fun a_class_in_namespace_krapper_yields_the_annotation_classes_names() {
         // #344: with no rootPackage, `krapper::CppBinding` binds as `krapper.CppBinding`, the
         // annotation class every run declares in CppBinding.kt (likewise `CppTemplate`).
-        val body = "}\nnamespace krapper {\nstruct CppBinding { int i; };\n" +
-            "struct CppTemplate { int j; };\nstruct Keep { int k; };\n}\nnamespace p {"
-        val only = listOf("krapper::CppBinding", "krapper::CppTemplate", "krapper::Keep")
-        val out = generate(body, only)
+        val (out, index) = generate(
+            "}\nnamespace krapper {\nstruct CppBinding { int i; };\n" +
+                "struct CppTemplate { int j; };\nstruct Keep { int k; };\n}\nnamespace p {",
+            listOf("krapper::CppBinding", "krapper::CppTemplate", "krapper::Keep"),
+            emptyList(),
+            rootPackage = null
+        ) { sources(it) to File(it, "binding-index.json").readText() }
         out.assertNoRedeclaration()
         assertEquals(listOf("CppBinding.kt", "krapper_Keep.kt"), out.keys.sorted())
         val annotations = out.file("CppBinding.kt")
         assertTrue("annotation class CppBinding(val spec: String)" in annotations, annotations)
         assertTrue("annotation class CppTemplate(val base: String)" in annotations, annotations)
-        val index = generate(body, only, emptyList(), null) { File(it, "binding-index.json").readText() }
         for (name in listOf("CppBinding", "CppTemplate")) {
             assertTrue(
                 "Kotlin name `krapper.$name` is already bound to `krapper's annotation class`" in
