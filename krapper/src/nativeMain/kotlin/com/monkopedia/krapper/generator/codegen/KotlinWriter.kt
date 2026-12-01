@@ -117,6 +117,12 @@ private val FLOAT_LITERAL = Regex("[+-]?([0-9]*\\.[0-9]+|[0-9]+\\.?[0-9]*)([eE][
 // final-check a normalized C++ float default before emitting it as a Kotlin default.
 private val KOTLIN_FLOAT_LITERAL = Regex("[+-]?[0-9]+(\\.[0-9]+)?([eE][+-]?[0-9]+)?")
 
+/**
+ * The annotation classes every run declares (see KotlinWriter.generateAnnotations), which the
+ * kplusplus compiler plugin finds by these names. No binding, enum or facade may take one (#344).
+ */
+internal val ANNOTATION_CLASSES = listOf("krapper.CppBinding", "krapper.CppTemplate")
+
 class KotlinWriter(private val pkg: String, policy: CodeGenerationPolicy = ThrowPolicy) :
     CodeGeneratorBase<KotlinCodeBuilder>(policy) {
     private var currentClasses = mapOf<String, ResolvedClass>()
@@ -151,8 +157,8 @@ class KotlinWriter(private val pkg: String, policy: CodeGenerationPolicy = Throw
     // The file stems and declaration names this generate() has given out; see [claimStem].
     private var claimedStems = mutableSetOf<String>()
 
-    // The FQ stem of every classifier this generate() has declared; see [declare].
-    private var declaredStems = mutableSetOf<String>()
+    // The FQ stem of every classifier this generate() has declared -> its FQ name; see [declare].
+    private var declaredStems = mutableMapOf<String, String>()
     private var needsCCaller = false
     private val staticRouterPkg = "krapper.static"
     private val staticRouterName = "router"
@@ -172,9 +178,9 @@ class KotlinWriter(private val pkg: String, policy: CodeGenerationPolicy = Throw
             currentClasses.values.mapTo(mutableSetOf()) { it.type.kotlinType.fullyQualified }
         templateInterfaces = computeTemplateInterfaces()
         val enums = collectEnums(classes)
-        claimedStems = (currentKotlinFqTypes + enums.map { it.fullyQualified })
+        claimedStems = (currentKotlinFqTypes + enums.map { it.fullyQualified } + ANNOTATION_CLASSES)
             .mapTo(mutableSetOf()) { it.replace(".", "_") }
-        declaredStems = mutableSetOf()
+        declaredStems = mutableMapOf()
         templateFacades = collectTemplateFacades()
         baseInterfaces = computeBaseInterfaces()
         baseInterfaceByFqType = baseInterfaces.values.associateBy { it.baseFqType }
@@ -212,6 +218,7 @@ class KotlinWriter(private val pkg: String, policy: CodeGenerationPolicy = Throw
         }
         generateTemplateFacades(outputDir)
         generateBaseInterfaces(outputDir)
+        generateAnnotations(outputDir)
         if (needsCCaller) {
             // kotlinx.cinterop.asStableRef
             // kotlinx.cinterop.staticCFunction
@@ -256,12 +263,13 @@ class KotlinWriter(private val pkg: String, policy: CodeGenerationPolicy = Throw
      * has (#333). A stem is a file name or the FQ name of a declaration (see [stemOf]); both
      * share the set, as a binding's file stem is its FQ name. Claims go in a fixed order, so
      * the earlier one keeps its name and the later one yields:
-     *  1. class bindings and enums, the names C++ gave (claimed together, never yielding);
-     *  2. the names template facades declare (`Box`, as written in `Box<Int>()`), in the
-     *     order the classes arrive;
+     *  1. class bindings and enums, the names C++ gave, and [ANNOTATION_CLASSES] (claimed
+     *     together, never yielding);
+     *  2. the names template facades declare (`Box`, as written in `Box<Int>()`): every free
+     *     one first, then those that yield, each in base order (see collectTemplateFacades);
      *  3. base interfaces (`FooApi`), in base order;
-     *  4. the free-function files (`p_Functions`) and facade files (`Box_Facade`), whose
-     *     stems spell no declared name.
+     *  4. the free-function files (`p_Functions`), facade files (`Box_Facade`) and the
+     *     annotations' `CppBinding`, whose stems spell no declared name.
      * So `p::FooApi` keeps its name over `Foo`'s base interface, a class `box` (Kotlin `Box`)
      * over template `Box`'s facade, and that facade over a base interface `QApi` of `Q`.
      */
@@ -281,17 +289,21 @@ class KotlinWriter(private val pkg: String, policy: CodeGenerationPolicy = Throw
      * class, enum and interface goes through here, so its FQ name must have been claimed
      * and declared by nothing else of this generate(). A second declaration is a Kotlin
      * redeclaration, which no file-name check sees when the two land in different files.
+     * Two distinct names can share a stem (`a_b.C`, `a.b_C`); that is a file collision.
      */
     private fun declare(pkg: String, name: String): String {
         checkDeclarationName(pkg, name)
         val stem = stemOf(pkg, name)
+        val fq = if (pkg.isEmpty()) name else "$pkg.$name"
+        val other = declaredStems.put(stem, fq)
         val problem = when {
-            stem !in claimedStems -> "unclaimed"
-            !declaredStems.add(stem) -> "already declared"
-            else -> return name
+            stem !in claimedStems -> "its name is unclaimed"
+            other == null -> return name
+            other == fq -> "its name is already declared"
+            else -> "its file stem `$stem` is already taken by `$other`"
         }
         error(
-            "krapper bug: refusing to declare `$name` in package `$pkg`: its name is $problem. " +
+            "krapper bug: refusing to declare `$name` in package `$pkg`: $problem. " +
                 "Please report it with the declarations that produced it."
         )
     }
@@ -962,13 +974,44 @@ class KotlinWriter(private val pkg: String, policy: CodeGenerationPolicy = Throw
         return if (segments.last().isBlank()) segments.dropLast(1) else segments
     }
 
-    // One facade per user template base, in class order, each claiming its declared name.
+    /**
+     * One facade per user template base, each claiming the name it declares (#339). Every
+     * facade whose name is free keeps it before any facade yields, so `Box`'s, pushed off
+     * `Box` by a class, can't take `Box_` from template `Box_`'s (#344). Both rounds go in
+     * base order, not class order, so no name depends on the order the classes arrive.
+     */
     private fun collectTemplateFacades(): Map<String, TemplateFacade> {
-        val byBase = LinkedHashMap<String, TemplateFacade>()
-        for (cls in currentClasses.values) {
-            templateInstantiationFacade(cls)?.let { byBase.getOrPut(it.base) { it } }
+        val facades = currentClasses.values.mapNotNull(::templateInstantiationFacade)
+            .distinctBy { it.base }
+            .sortedBy { it.base }
+        val yielding = facades.filterNot { claimedStems.add(stemOf(it.pkg, it.base)) }
+        return facades.associateBy({ it.base }) {
+            if (it in yielding) it.copy(name = claimName(it.pkg, it.base)) else it
         }
-        return byBase.mapValues { (_, f) -> f.copy(name = claimName(f.pkg, f.base)) }
+    }
+
+    /**
+     * The annotation classes every run declares in package `krapper`, in `CppBinding.kt`: each
+     * generated class carries `@krapper.CppBinding("<cppSpec>")` so the kplusplus compiler
+     * plugin can recover the C++ instantiation spec from a Kotlin element type, and each
+     * facade factory `@krapper.CppTemplate`. They are claimed with the bindings (#344).
+     */
+    private fun generateAnnotations(outputDir: File) {
+        sourceFile(outputDir, claimStem("CppBinding")).writeText(
+            """
+            |package krapper
+            |
+            |annotation class ${declare("krapper", "CppBinding")}(val spec: String)
+            |
+            |// Marks a generated scoped template factory (`fun <T> MemScope.Box(): Box<T>`)
+            |// so the kplusplus compiler plugin can derive its container mapping (the C++
+            |// base) and refine `Box<Int>()` to the concrete `Box__Int` binding, whose name
+            |// it reads from binding-index.json — the generic generalization of the hardcoded
+            |// cppVector facade recognition. (Arity comes from the factory's own type params.)
+            |annotation class ${declare("krapper", "CppTemplate")}(val base: String)
+            |
+            """.trimMargin()
+        )
     }
 
     /**

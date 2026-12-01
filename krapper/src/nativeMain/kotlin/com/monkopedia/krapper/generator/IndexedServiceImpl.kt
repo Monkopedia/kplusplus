@@ -343,7 +343,6 @@ class IndexedServiceImpl(private val config: KrapperConfig, private val request:
             // resolve only if the module's headerDirectory(...) roots are on -I.
             request.headerDirectories
         )
-        writeCppBindingAnnotation(srcDir)
         writeBindingIndex(outputBase, bindings.emitted)
         reportDrops(bindings.emitted)
         Log.i("Code generation complete")
@@ -464,31 +463,6 @@ class IndexedServiceImpl(private val config: KrapperConfig, private val request:
                     "(see the drop ledger above)"
             )
         }
-    }
-
-    /**
-     * Emit the `@krapper.CppBinding(val spec: String)` annotation alongside the
-     * generated bindings so consumer source (and the kplusplus compiler plugin)
-     * can resolve it without depending on a separate artifact. Each generated
-     * class gets `@krapper.CppBinding("<cppSpec>")` so the plugin can recover
-     * the C++ instantiation spec from a Kotlin element type.
-     */
-    private fun writeCppBindingAnnotation(srcDir: File) {
-        File(srcDir, "CppBinding.kt").writeText(
-            """
-            |package krapper
-            |
-            |annotation class CppBinding(val spec: String)
-            |
-            |// Marks a generated scoped template factory (`fun <T> MemScope.Box(): Box<T>`)
-            |// so the kplusplus compiler plugin can derive its container mapping (the C++
-            |// base) and refine `Box<Int>()` to the concrete `Box__Int` binding, whose name
-            |// it reads from binding-index.json — the generic generalization of the hardcoded
-            |// cppVector facade recognition. (Arity comes from the factory's own type params.)
-            |annotation class CppTemplate(val base: String)
-            |
-            """.trimMargin()
-        )
     }
 
     private suspend fun executeMappings() {
