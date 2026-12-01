@@ -94,6 +94,13 @@ private fun CXXRecordDecl.definitionOrNull(): CXXRecordDecl? = when {
     else -> recordDeclGetDefinition()?.let { CXXRecordDecl(it.ptr) }
 }
 
+// ModelFactories.map's top member filter: a private/protected member, or one libclang marks
+// CXAvailability_NotAvailable, which is how `= delete` surfaces (bridged here as
+// FunctionDecl::isDeleted()).
+private fun Decl.isFilteredMember(): Boolean = getAccess() == AccessSpecifier.AS_private ||
+    getAccess() == AccessSpecifier.AS_protected ||
+    asFunctionDecl()?.isDeleted() == true
+
 // Shared with TypeBuilder (the dependent-T WrappedTemplateRef must key on the SAME
 // identity string as the WrappedTemplateParam it refers to).
 internal fun Decl.cppUsr(): String = "cpp:${canonical().getID()}"
@@ -237,6 +244,13 @@ private class ModelBuilder(
                     "derives from or holds $template with arguments that grow without end)"
             )
         }
+        // #358: a pattern's member types are dependent (`M<T> inner` in `M<T*>`), so a
+        // specialization one names once substituted (`M<int*>` in `M<int**>`) never decoded in
+        // the walk and resolved from the primary. The instantiation names it concretely. (An
+        // explicit specialization's own body, walked as its pattern, already does.)
+        if (!spec.isExplicitSpecialization()) {
+            CXXRecordDecl(spec.ptr).definitionOrNull()?.let(::reportMemberSpecializations)
+        }
         val partial = partialPattern(spec)?.let { CXXRecordDecl(it.ptr) }
         val body = if (spec.isExplicitSpecialization()) {
             CXXRecordDecl(spec.ptr).definitionOrNull()
@@ -258,6 +272,27 @@ private class ModelBuilder(
         }
         val args = params?.let { deducedTypeArgs(spec, it) }.orEmpty()
         primary.specializations[key] = TemplateSpecialization(pattern, args)
+    }
+
+    // Decode the types of [record]'s bound bases and members — the ones the resolver
+    // substitutes into its pattern — so each specialization they name reaches
+    // onSpecialization.
+    private fun reportMemberSpecializations(record: CXXRecordDecl) = with(memScope) {
+        for (base in record.baseList()) {
+            if (base.getAccessSpecifier() != AccessSpecifier.AS_public) continue
+            buildWrappedType(base.getType())
+        }
+        for (decl in record.asDeclContext().declList()) {
+            if (decl.isImplicit() || decl.isFilteredMember()) continue
+            decl.asFieldDecl()?.let { buildWrappedType(it.getType()) }
+            decl.asFunctionDecl()?.let { function ->
+                buildWrappedType(function.getReturnType())
+                for (i in 0u until function.getNumParams()) {
+                    function.getParamDecl(i)
+                        ?.let { buildWrappedType(ParmVarDecl(it.ptr).asValueDecl().getType()) }
+                }
+            }
+        }
     }
 
     // Ledger [spec] (for [reason], or as an invalid declaration) and record it with no
@@ -764,15 +799,9 @@ private class ModelBuilder(
     }
 
     private fun addMember(decl: Decl, parent: WrappedElement, metadata: ClassMetadata) {
-        val access = decl.getAccess()
-        // ModelFactories.map's top filter: a private/protected member — or one libclang
-        // marks CXAvailability_NotAvailable, which is how `= delete` surfaces (bridged
-        // here as FunctionDecl::isDeleted()) — is dropped, after recording the metadata
-        // the resolver needs about the member's absence.
-        if (access == AccessSpecifier.AS_private ||
-            access == AccessSpecifier.AS_protected ||
-            decl.asFunctionDecl()?.isDeleted() == true
-        ) {
+        // ModelFactories.map's top filter drops a filtered member after recording the
+        // metadata the resolver needs about the member's absence.
+        if (decl.isFilteredMember()) {
             recordFilteredMember(decl, metadata)
             return
         }
