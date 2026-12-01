@@ -210,8 +210,7 @@ class DerivedNameCollisionTest {
         assertTrue("annotation class CppTemplate(val base: String)" in annotations, annotations)
         for (name in listOf("CppBinding", "CppTemplate")) {
             assertTrue(
-                "Kotlin name `krapper.$name` is already bound to `krapper's annotation class`" in
-                    index,
+                "Kotlin name `krapper.$name` is already bound to `@krapper.$name`" in index,
                 index
             )
         }
@@ -263,6 +262,38 @@ class DerivedNameCollisionTest {
             val yielded = out.file("root_Box___Facade.kt")
             assertTrue("interface Box__<T>" in yielded, yielded)
             assertTrue("@krapper.CppTemplate(base = \"Box\")" in yielded, yielded)
+        }
+        assertEquals(outputs[0], outputs[1])
+    }
+
+    @Test
+    fun yielding_template_facades_take_their_names_in_base_order() {
+        // #344: classes `box` and `box_` push both facades off their names, so they compete
+        // for `Box__`; base order (`Box` < `Box_`) decides, whatever order the classes arrive.
+        val templates = listOf(
+            "template<class T> struct Box { T v; };",
+            "template<class T> struct Box_ { T w; };"
+        )
+        val requests = listOf(
+            InstantiationRequest("Box", listOf("int")),
+            InstantiationRequest("Box_", listOf("int"))
+        )
+        val outputs = listOf(templates to requests, templates.reversed() to requests.reversed())
+            .map { (declared, requested) ->
+                generate(
+                    "}\n${declared.joinToString("\n")}\nstruct box { int i; };\n" +
+                        "struct box_ { int j; };\nnamespace p {",
+                    listOf("box", "box_"),
+                    requested
+                )
+            }
+        for (out in outputs) {
+            out.assertNoRedeclaration()
+            for ((base, name) in listOf("Box" to "Box__", "Box_" to "Box___")) {
+                val facade = out.file("root_${name}_Facade.kt")
+                assertTrue("interface $name<T>" in facade, facade)
+                assertTrue("@krapper.CppTemplate(base = \"$base\")" in facade, facade)
+            }
         }
         assertEquals(outputs[0], outputs[1])
     }

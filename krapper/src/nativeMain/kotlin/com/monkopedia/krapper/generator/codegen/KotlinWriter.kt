@@ -268,8 +268,8 @@ class KotlinWriter(private val pkg: String, policy: CodeGenerationPolicy = Throw
      *  2. the names template facades declare (`Box`, as written in `Box<Int>()`): every free
      *     one first, then those that yield, each in base order (see collectTemplateFacades);
      *  3. base interfaces (`FooApi`), in base order;
-     *  4. the free-function files (`p_Functions`), facade files (`Box_Facade`) and the
-     *     annotations' `CppBinding`, whose stems spell no declared name.
+     *  4. the free-function files (`p_Functions`) and facade files (`Box_Facade`), whose
+     *     stems spell no declared name.
      * So `p::FooApi` keeps its name over `Foo`'s base interface, a class `box` (Kotlin `Box`)
      * over template `Box`'s facade, and that facade over a base interface `QApi` of `Q`.
      */
@@ -994,10 +994,12 @@ class KotlinWriter(private val pkg: String, policy: CodeGenerationPolicy = Throw
      * The annotation classes every run declares in package `krapper`, in `CppBinding.kt`: each
      * generated class carries `@krapper.CppBinding("<cppSpec>")` so the kplusplus compiler
      * plugin can recover the C++ instantiation spec from a Kotlin element type, and each
-     * facade factory `@krapper.CppTemplate`. They are claimed with the bindings (#344).
+     * facade factory `@krapper.CppTemplate`. They are claimed with the bindings (#344). The
+     * file name is fixed, as the gradle plugin looks for it: no other stem lacks a package,
+     * and written last, it fails in sourceFile rather than move should one ever take it.
      */
     private fun generateAnnotations(outputDir: File) {
-        sourceFile(outputDir, claimStem("CppBinding")).writeText(
+        sourceFile(outputDir, "CppBinding").writeText(
             """
             |package krapper
             |

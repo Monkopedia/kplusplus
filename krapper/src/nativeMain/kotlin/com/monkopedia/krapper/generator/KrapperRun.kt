@@ -93,7 +93,7 @@ class KrapperRun(
      * from the start, so a C++ `krapper::CppBinding` is dropped too (#344).
      */
     internal val kotlinNameOwners =
-        ANNOTATION_CLASSES.associateWithTo(mutableMapOf()) { "krapper's annotation class" }
+        ANNOTATION_CLASSES.associateWithTo(mutableMapOf()) { "@$it" }
 
     /** Every file this run's parses opened, by canonical path (#297). */
     val includedFiles = mutableSetOf<String>()
