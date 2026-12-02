@@ -289,8 +289,8 @@ class PointerSpecializationTest {
         assertEquals(ledger(longFirst), ledger(shortFirst))
     }
 
-    // The cut is a specialization of either template, instantiated inside the other's partial,
-    // so its point of instantiation lies above MB's partial whichever template is named.
+    // The cut is a specialization of either template, instantiated inside the other's partial;
+    // its own template's partial-built specializations still reach it, whichever is named.
     @Test
     fun partials_recursing_into_each_other_are_dropped_whichever_is_named() {
         for ((spec, field) in listOf("p::MB<int*>" to "mb", "p::MA<int*>" to "ma")) {
