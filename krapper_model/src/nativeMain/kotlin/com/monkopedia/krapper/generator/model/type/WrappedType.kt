@@ -93,6 +93,11 @@ abstract class WrappedType : WrappedElement() {
  * By Kruskal's tree theorem every infinite sequence of types has a later one that grows from an
  * earlier one this way, so an expansion that stops where a type grows from one it is still
  * expanding always terminates, with no depth limit to choose (#363).
+ *
+ * That needs the leaves, compared by spelling, drawn from a finite set. They are: names from
+ * the translation unit, and every non-type template argument decodes to the one leaf
+ * `unresolveable`. Decoding those values would break it (`C<0>`, `C<1>`, ... embed nothing
+ * under equality), so it would need an order on the values or a bound on their depth.
  */
 fun WrappedType.growsFrom(earlier: WrappedType): Boolean =
     toString() != earlier.toString() && earlier.embedsIn(this)

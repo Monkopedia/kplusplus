@@ -173,6 +173,16 @@ suspend fun WrappedTemplateParam.resolveTemplateParam(
 }
 
 suspend fun WrappedClass.resolve(resolverContext: ResolveContext): ResolvedClass? {
+    val resolving = resolverContext.tracker.resolving
+    resolving.add(this to resolverContext)
+    try {
+        return resolveClass(resolverContext)
+    } finally {
+        resolving.removeLast()
+    }
+}
+
+private suspend fun WrappedClass.resolveClass(resolverContext: ResolveContext): ResolvedClass? {
     val baseClasses = resolverContext.findBases(this)
     modifyMethodsIfNeeded(baseClasses)
     return ResolvedClass(

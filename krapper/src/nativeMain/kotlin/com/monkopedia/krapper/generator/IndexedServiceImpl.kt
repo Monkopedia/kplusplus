@@ -343,6 +343,10 @@ class IndexedServiceImpl(private val config: KrapperConfig, private val request:
             // resolve only if the module's headerDirectory(...) roots are on -I.
             request.headerDirectories
         )
+        val bound = bindings.emitted.filterIsInstance<ResolvedClass>().map { it.type.toString() }
+        for (cut in run.growthCuts.values) {
+            if (cut.symbol !in bound) run.drops.record(cut.symbol, cut.reason, cut.phase, cut.location)
+        }
         writeBindingIndex(outputBase, bindings.emitted)
         reportDrops(bindings.emitted)
         Log.i("Code generation complete")

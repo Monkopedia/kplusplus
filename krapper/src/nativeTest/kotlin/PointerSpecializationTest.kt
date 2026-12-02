@@ -413,6 +413,27 @@ class PointerSpecializationTest {
         }
     }
 
+    // The cut holds only on the path it was met on: named directly as well, `G<int*>` binds
+    // and `G<int>` keeps `next`, whichever of the two the header names first. The chain stops
+    // one further on, at `G<int**>`.
+    @Test
+    fun a_cut_specialization_named_directly_too_binds_in_either_order() {
+        val decls = "template<class T> struct G { G<T*> *next(); int g; };\n"
+        val outputs = listOf("G<int> *gp; G<int*> *gp2;", "G<int*> *gp2; G<int> *gp;")
+            .map { generate("$it Tm<float*> *ptr;", decls) }
+        for (out in outputs) {
+            assertGrowthCut(out, "p::G<int**>", "p::G<int*>")
+            assertTrue("fun next(" in out.bindingOf("p::G<int>"), out.bindingOf("p::G<int>"))
+            assertFalse("fun next(" in out.bindingOf("p::G<int*>"), out.bindingOf("p::G<int*>"))
+            assertFalse(out.drops.any { it.symbol == "p::G<int*>" }, "${out.drops}")
+        }
+        val (first, second) = outputs
+        for (spec in listOf("p::G<int>", "p::G<int*>")) {
+            assertEquals(first.bindingOf(spec), second.bindingOf(spec))
+        }
+        assertEquals(ledger(first), ledger(second))
+    }
+
     @Test
     fun templates_naming_each_other_with_growing_arguments_are_cut_and_ledgered() {
         val decls = "template<class T> struct GB;\n" +
