@@ -27,8 +27,10 @@ class GrowsFromTest {
     private val int = WrappedType("int")
     private val char = WrappedType("char")
 
-    private fun g(vararg args: WrappedType) = WrappedTemplateType(WrappedType("p::G"), args.toList())
-    private fun h(vararg args: WrappedType) = WrappedTemplateType(WrappedType("p::H"), args.toList())
+    private fun g(vararg args: WrappedType) =
+        WrappedTemplateType(WrappedType("p::G"), args.toList())
+    private fun h(vararg args: WrappedType) =
+        WrappedTemplateType(WrappedType("p::H"), args.toList())
 
     @Test
     fun a_type_grows_from_one_its_tree_embeds() {

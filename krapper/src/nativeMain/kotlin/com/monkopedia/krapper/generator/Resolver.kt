@@ -127,7 +127,11 @@ class ResolveTracker(val classes: MutableMap<String, WrappedClass>) {
  * from [outer], bound from the same pattern ([location]). Until [settled], the cut is pending:
  * the members naming it are kept, since a reference from elsewhere may still bind it.
  */
-class GrowthCut(val type: WrappedTemplateType, val outer: WrappedType, val location: SourceLocation?) {
+class GrowthCut(
+    val type: WrappedTemplateType,
+    val outer: WrappedType,
+    val location: SourceLocation?
+) {
     val holders = mutableListOf<Pair<WrappedClass, ResolveContext>>()
     var settled = false
 }
