@@ -376,8 +376,8 @@ class PointerSpecializationTest {
 
     // Only the specializations clang completed are attached from an instantiation's members:
     // completing `G<int*>` because `G<int>`'s `next` names it would name `G<int**>`, and so on
-    // without end. (`G<int>` is reached outside the allow-list: #363 is the resolver's own
-    // unbounded walk of the same chain.)
+    // without end. (`G<int>` is reached outside the allow-list; the resolver's own bound on
+    // the same chain is #363's, below.)
     @Test
     fun a_template_whose_members_name_its_own_growing_specialization_terminates() {
         for (next in listOf("G<T*> *next();", "G<T*> next();", "G<T*> *next;")) {
@@ -386,6 +386,112 @@ class PointerSpecializationTest {
                 "struct Other { G<int> *gp; int x; };\n"
             assertPartial(generate("Tm<float*> *ptr;", decls))
         }
+    }
+
+    // #363: binding `G<int>` binds its `next`, which names `G<int*>`, whose `next` names
+    // `G<int**>`, and so on without end. INCLUDE_MISSING stops where `G` re-enters from the same
+    // pattern with arguments grown from an outer `G`'s: `G<int*>` is ledgered and the members
+    // naming it drop, while `G<int>` keeps the rest.
+    private fun assertGrowthCut(out: Output, cut: String, grownFrom: String) {
+        assertPartial(out)
+        assertFalse(out.kotlin.values.any { "@krapper.CppBinding(\"$cut\")" in it })
+        val reason = out.drops.single { it.symbol == cut }.message
+        assertTrue("arguments grow from $grownFrom" in reason, reason)
+        assertTrue("instantiate $cut explicitly" in reason, reason)
+    }
+
+    @Test
+    fun a_member_naming_its_own_growing_template_is_cut_and_ledgered() {
+        for (next in listOf("G<T*> *next();", "G<T*> next();", "G<T*> *next;")) {
+            val decls = "template<class T> struct G { $next int g; };\n" +
+                "template<class T> struct G<T&> { int r; };\n"
+            val out = generate("G<int> *gp; Tm<float*> *ptr;", decls)
+            assertGrowthCut(out, "p::G<int*>", "p::G<int>")
+            val g = out.bindingOf("p::G<int>")
+            assertTrue("var g: Int" in g && "next" !in g, g)
+            assertTrue("var gp" in out.bindingOf("p::User"), out.bindingOf("p::User"))
+        }
+    }
+
+    // The cut holds only on the path it was met on: named directly as well, `G<int*>` binds
+    // and `G<int>` keeps `next`, whichever of the two the header names first. The chain stops
+    // one further on, at `G<int**>`.
+    @Test
+    fun a_cut_specialization_named_directly_too_binds_in_either_order() {
+        val decls = "template<class T> struct G { G<T*> *next(); int g; };\n"
+        val outputs = listOf("G<int> *gp; G<int*> *gp2;", "G<int*> *gp2; G<int> *gp;")
+            .map { generate("$it Tm<float*> *ptr;", decls) }
+        for (out in outputs) {
+            assertGrowthCut(out, "p::G<int**>", "p::G<int*>")
+            assertTrue("fun next(" in out.bindingOf("p::G<int>"), out.bindingOf("p::G<int>"))
+            assertFalse("fun next(" in out.bindingOf("p::G<int*>"), out.bindingOf("p::G<int*>"))
+            assertFalse(out.drops.any { it.symbol == "p::G<int*>" }, "${out.drops}")
+        }
+        val (first, second) = outputs
+        for (spec in listOf("p::G<int>", "p::G<int*>")) {
+            assertEquals(first.bindingOf(spec), second.bindingOf(spec))
+        }
+        assertEquals(ledger(first), ledger(second))
+    }
+
+    @Test
+    fun templates_naming_each_other_with_growing_arguments_are_cut_and_ledgered() {
+        val decls = "template<class T> struct GB;\n" +
+            "template<class T> struct GA { GB<T*> *b(); int a; };\n" +
+            "template<class T> struct GB { GA<T*> *a(); int bb; };\n"
+        val out = generate("GA<int> *ga; Tm<float*> *ptr;", decls)
+        assertGrowthCut(out, "p::GA<int**>", "p::GA<int>")
+        assertTrue("fun b(" in out.bindingOf("p::GA<int>"), out.bindingOf("p::GA<int>"))
+        val gb = out.bindingOf("p::GB<int*>")
+        assertTrue("var bb: Int" in gb && "fun a(" !in gb, gb)
+    }
+
+    // The same closure through a by-value field: `P<int>`'s `next` names `P<int*>`, and so on.
+    // Resolving now finishes; clang cannot instantiate `P<int>` itself (its depth limit), so
+    // only the resolve is run here (#368 tracks dropping it before the wrapper compile).
+    @Test
+    fun a_field_holding_its_own_growing_template_by_value_resolves() = runBlocking {
+        val dir = File.createTempDir("krapper_pointer_specialization")
+        try {
+            val headerFile = File(dir, "p.h").also {
+                it.writeText(
+                    "#pragma once\nnamespace p {\n" +
+                        "template<class T> struct C { int c; };\n" +
+                        "template<class T> struct C<T*> { int d; };\n" +
+                        "template<class T> struct P { C<T*> c; P<T*> next; };\n" +
+                        "struct User { P<int> *x; int k; };\n}\n"
+                )
+            }
+            val service = KrapperServiceImpl()
+            service.setConfig(
+                KrapperConfig(
+                    pkg = "p",
+                    compiler = "clang++",
+                    moduleName = "P",
+                    errorPolicy = ErrorPolicy.LOG,
+                    referencePolicy = ReferencePolicy.INCLUDE_MISSING,
+                    debug = false
+                )
+            )
+            service.index(IndexRequest(listOf(headerFile.path), emptyList()))
+                .filterAndResolve(AllowListFilter(listOf("p::User")))
+        } finally {
+            dir.rmR()
+        }
+    }
+
+    // `F<int*>` is named by `F<int>`'s `up` with a grown argument, but it binds the partial, not
+    // the primary `F<int>` is bound from: the chain ends there and binds whole.
+    @Test
+    fun a_growing_chain_that_ends_in_another_pattern_binds_fully() {
+        val decls = "template<class T> struct F { F<T*> *up(); int f; };\n" +
+            "template<class T> struct F<T*> { int fp; };\n"
+        val out = generate("F<int> *fp; F<int*> held; Tm<float*> *ptr;", decls)
+        assertPartial(out)
+        assertTrue("fun up(" in out.bindingOf("p::F<int>"), out.bindingOf("p::F<int>"))
+        val partial = out.bindingOf("p::F<int*>")
+        assertTrue("var fp: Int" in partial && "var f:" !in partial, partial)
+        assertFalse(out.drops.any { it.symbol?.startsWith("p::F<") == true }, "${out.drops}")
     }
 
     // `D<int*>` is `D<int**>`'s base, so clang completed it from `D<T*>`.

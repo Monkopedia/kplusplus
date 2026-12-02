@@ -15,6 +15,7 @@
  */
 package com.monkopedia.krapper.generator
 
+import com.monkopedia.krapper.SourceLocation
 import com.monkopedia.krapper.generator.codegen.BasicAssignmentOperator
 import com.monkopedia.krapper.generator.codegen.NameHandler
 import com.monkopedia.krapper.generator.codegen.Namer
@@ -41,6 +42,7 @@ import com.monkopedia.krapper.generator.model.type.WrappedType.Companion.arrayOf
 import com.monkopedia.krapper.generator.model.type.WrappedType.Companion.pointerTo
 import com.monkopedia.krapper.generator.model.type.WrappedType.Companion.referenceTo
 import com.monkopedia.krapper.generator.model.type.WrappedTypeReference
+import com.monkopedia.krapper.generator.model.type.growsFrom
 import com.monkopedia.krapper.generator.resolvedmodel.ResolvedClass
 import com.monkopedia.krapper.generator.resolvedmodel.ResolvedElement
 import com.monkopedia.krapper.generator.resolvedmodel.ResolvedMethod
@@ -113,6 +115,25 @@ class ResolveTracker(val classes: MutableMap<String, WrappedClass>) {
     }
 
     val otherResolved = mutableSetOf<String>()
+
+    // #363: the classes being resolved, outermost first, each with its context, and the
+    // specializations INCLUDE_MISSING stopped at for growing from one of them.
+    val resolving = mutableListOf<Pair<WrappedClass, ResolveContext>>()
+    val growthCuts = mutableMapOf<String, GrowthCut>()
+}
+
+/**
+ * #363: a specialization INCLUDE_MISSING did not bind where [holders] name it, because it grows
+ * from [outer], bound from the same pattern ([location]). Until [settled], the cut is pending:
+ * the members naming it are kept, since a reference from elsewhere may still bind it.
+ */
+class GrowthCut(
+    val type: WrappedTemplateType,
+    val outer: WrappedType,
+    val location: SourceLocation?
+) {
+    val holders = mutableListOf<Pair<WrappedClass, ResolveContext>>()
+    var settled = false
 }
 
 suspend fun List<WrappedElement>.resolveAll(
@@ -145,6 +166,7 @@ suspend fun List<WrappedElement>.resolveAll(
             Log.w("Warning: can't resolve filtered class ${it.type}")
         }
     }
+    resolveContext.tracker.settleGrowthCuts()
     baseBindProfiler.report()
     val methods = filterIsInstance<WrappedMethod>().mapNotNull { method ->
         (method.parent as? WrappedNamespace)?.let { nm ->
@@ -406,6 +428,8 @@ suspend fun List<WrappedElement>.resolveForcing(
             pass3.resolve(it.type)
         }
     }
+
+    baseContext.tracker.settleGrowthCuts()
 
     // Re-resolve any namespace-scoped static methods in the scoped set (parity with
     // resolveAll, which resolves these after the classes). Use the fresh-cache pass.
@@ -786,6 +810,7 @@ private fun typeMapper(policy: ReferencePolicy): TypeMapping {
                             baseBindProfiler.recordInclude(reentry = true)
                             return@operateOn ElementUnchanged
                         }
+                        context.growthCut(it)?.let { return@operateOn it }
                         baseBindProfiler.recordInclude(reentry = false)
                         context.tracker.otherResolved.add(it.toString())
                         try {
@@ -846,6 +871,76 @@ private fun typeMapper(policy: ReferencePolicy): TypeMapping {
             }
         }
     }
+}
+
+/**
+ * #363: what INCLUDE_MISSING maps [type] to when it grows from a class still being resolved
+ * from the same pattern, or null when it does not. Binding it would name a larger one in turn
+ * (`template<class T> struct G { G<T*> *next(); }`), without end: [growsFrom] is what makes
+ * stopping there certain to terminate. Comparing patterns keeps a chain that grows into another
+ * partial or explicit specialization (`G<T*>`'s own body) binding whole.
+ *
+ * The cut holds only on this path, so the member naming [type] is kept until
+ * [settleGrowthCuts]: a reference from elsewhere may still bind it, whichever comes first.
+ */
+private fun ResolveContext.growthCut(type: WrappedType): MapResult? {
+    if (type !is WrappedTemplateType) return null
+    val key = type.toString()
+    if (tracker.growthCuts[key]?.settled == true) return RemoveElement
+    val grownFrom = tracker.resolving.map { it.first.type }.filter {
+        it is WrappedTemplateType && it.baseType.toString() == type.baseType.toString() &&
+            type.growsFrom(it)
+    }
+    if (grownFrom.isEmpty()) return null
+    val pattern = patternOf(type) ?: return null
+    val outer = grownFrom.lastOrNull {
+        patternOf(it as WrappedTemplateType) === pattern
+    } ?: return null
+    tracker.growthCuts.getOrPut(key) { GrowthCut(type, outer, pattern.sourceLocation) }
+        .holders.add(tracker.resolving.last())
+    return ElementUnchanged
+}
+
+/**
+ * #363: settle every pending [growthCut]. One that a reference from elsewhere bound needs
+ * nothing: the members naming it were kept. The rest are handed to the run's ledger, and their
+ * holders resolved again, now dropping the members that name them.
+ */
+suspend fun ResolveTracker.settleGrowthCuts() {
+    while (true) {
+        val unbound = growthCuts.values.filter {
+            !it.settled && resolvedClasses[it.type.toString()] == null
+        }
+        if (unbound.isEmpty()) return
+        for (cut in unbound) {
+            cut.settled = true
+            KrapperRun.current.growthCuts.getOrPut(cut.type.toString()) {
+                DropRecord(
+                    cut.type.toString(),
+                    "INCLUDE_MISSING stopped here: it is bound from the same pattern as " +
+                        "${cut.outer}, which was still being bound, and its arguments grow from " +
+                        "${cut.outer}'s, so each such specialization would name a larger one " +
+                        "without end. The members naming it are not bound; instantiate " +
+                        "${cut.type} explicitly to bind it",
+                    DropPhase.RESOLVE,
+                    cut.location
+                )
+            }
+        }
+        for ((holder, context) in unbound.flatMap { it.holders }.distinctBy { it.first }) {
+            val key = holder.type.toString()
+            if (key !in resolvedClasses) continue
+            val resolved = holder.resolve(context.copy(mappingCache = mutableMapOf()))
+            if (resolved == null) resolvedClasses.remove(key) else resolvedClasses[key] = resolved
+        }
+    }
+}
+
+// The pattern [type] binds the members of: its primary template's, unless the parse recorded
+// another for it (#332).
+private fun ResolveContext.patternOf(type: WrappedTemplateType): WrappedTemplate? {
+    val template = runCatching { resolver.resolveTemplate(type.baseType, this) }.getOrNull()
+    return template?.specializations?.get(type.toString())?.pattern ?: template
 }
 
 // libstdc++ spells std::string's canonical type as the ABI-tagged template

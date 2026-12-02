@@ -83,6 +83,13 @@ class KrapperRun(
     /** This run's skip-not-crash drop ledger. */
     val drops = DropLedger()
 
+    /**
+     * #363: the specializations INCLUDE_MISSING stopped at for growing without end, by spelling.
+     * Ledgered only once generation knows which are bound: another resolve of the run (an
+     * `--instantiate` request) may still bind one.
+     */
+    val growthCuts = mutableMapOf<String, DropRecord>()
+
     /** This run's base-resolve profiler (inert unless `diag.baseBindTiming` is on). */
     val profiler = BaseBindProfiler()
 
