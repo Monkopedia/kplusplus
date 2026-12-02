@@ -446,6 +446,40 @@ class PointerSpecializationTest {
         assertTrue("var bb: Int" in gb && "fun a(" !in gb, gb)
     }
 
+    // The same closure through a by-value field: `P<int>`'s `next` names `P<int*>`, and so on.
+    // Resolving now finishes; clang cannot instantiate `P<int>` itself (its depth limit), so
+    // only the resolve is run here (#368 tracks dropping it before the wrapper compile).
+    @Test
+    fun a_field_holding_its_own_growing_template_by_value_resolves() = runBlocking {
+        val dir = File.createTempDir("krapper_pointer_specialization")
+        try {
+            val headerFile = File(dir, "p.h").also {
+                it.writeText(
+                    "#pragma once\nnamespace p {\n" +
+                        "template<class T> struct C { int c; };\n" +
+                        "template<class T> struct C<T*> { int d; };\n" +
+                        "template<class T> struct P { C<T*> c; P<T*> next; };\n" +
+                        "struct User { P<int> *x; int k; };\n}\n"
+                )
+            }
+            val service = KrapperServiceImpl()
+            service.setConfig(
+                KrapperConfig(
+                    pkg = "p",
+                    compiler = "clang++",
+                    moduleName = "P",
+                    errorPolicy = ErrorPolicy.LOG,
+                    referencePolicy = ReferencePolicy.INCLUDE_MISSING,
+                    debug = false
+                )
+            )
+            service.index(IndexRequest(listOf(headerFile.path), emptyList()))
+                .filterAndResolve(AllowListFilter(listOf("p::User")))
+        } finally {
+            dir.rmR()
+        }
+    }
+
     // `F<int*>` is named by `F<int>`'s `up` with a grown argument, but it binds the partial, not
     // the primary `F<int>` is bound from: the chain ends there and binds whole.
     @Test
