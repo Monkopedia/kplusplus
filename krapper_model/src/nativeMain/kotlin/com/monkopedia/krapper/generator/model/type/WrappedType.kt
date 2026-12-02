@@ -86,3 +86,33 @@ abstract class WrappedType : WrappedElement() {
             get() = WrappedTypeReference("unresolveable")
     }
 }
+
+/**
+ * True when this type strictly grows from [earlier]: deleting nodes of this type's tree gives
+ * [earlier] (`int` in `int*`, `G<int>` in `G<const int*>` or `G<G<int>>`), and the two differ.
+ * By Kruskal's tree theorem every infinite sequence of types has a later one that grows from an
+ * earlier one this way, so an expansion that stops where a type grows from one it is still
+ * expanding always terminates, with no depth limit to choose (#363).
+ */
+fun WrappedType.growsFrom(earlier: WrappedType): Boolean =
+    toString() != earlier.toString() && earlier.embedsIn(this)
+
+// Homeomorphic embedding: [other] has the same node with each subtree embedding in its
+// counterpart, or one of [other]'s subtrees embeds this whole type.
+private fun WrappedType.embedsIn(other: WrappedType): Boolean {
+    val (label, subtrees) = node
+    val (otherLabel, otherSubtrees) = other.node
+    return (
+        label == otherLabel && subtrees.size == otherSubtrees.size &&
+            subtrees.zip(otherSubtrees).all { (a, b) -> a.embedsIn(b) }
+        ) || otherSubtrees.any { embedsIn(it) }
+}
+
+// This type as a tree node: what distinguishes it from other nodes, and its subtrees.
+private val WrappedType.node: Pair<String, List<WrappedType>>
+    get() = when (this) {
+        is WrappedModifiedType -> "_$modifier" to listOf(baseType)
+        is WrappedPrefixedType -> "$modifier _" to listOf(baseType)
+        is WrappedTemplateType -> "$baseType<>" to templateArgs
+        else -> toString() to emptyList()
+    }

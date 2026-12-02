@@ -41,6 +41,7 @@ import com.monkopedia.krapper.generator.model.type.WrappedType.Companion.arrayOf
 import com.monkopedia.krapper.generator.model.type.WrappedType.Companion.pointerTo
 import com.monkopedia.krapper.generator.model.type.WrappedType.Companion.referenceTo
 import com.monkopedia.krapper.generator.model.type.WrappedTypeReference
+import com.monkopedia.krapper.generator.model.type.growsFrom
 import com.monkopedia.krapper.generator.resolvedmodel.ResolvedClass
 import com.monkopedia.krapper.generator.resolvedmodel.ResolvedElement
 import com.monkopedia.krapper.generator.resolvedmodel.ResolvedMethod
@@ -113,6 +114,11 @@ class ResolveTracker(val classes: MutableMap<String, WrappedClass>) {
     }
 
     val otherResolved = mutableSetOf<String>()
+
+    // #363: the specializations INCLUDE_MISSING is binding, outermost first, and the ones it
+    // stopped at for growing from one of them.
+    val including = mutableListOf<WrappedTemplateType>()
+    val grownCuts = mutableSetOf<String>()
 }
 
 suspend fun List<WrappedElement>.resolveAll(
@@ -786,8 +792,10 @@ private fun typeMapper(policy: ReferencePolicy): TypeMapping {
                             baseBindProfiler.recordInclude(reentry = true)
                             return@operateOn ElementUnchanged
                         }
+                        if (context.cutGrowing(it)) return@operateOn RemoveElement
                         baseBindProfiler.recordInclude(reentry = false)
                         context.tracker.otherResolved.add(it.toString())
+                        if (it is WrappedTemplateType) context.tracker.including.add(it)
                         try {
                             // Reference expansion: keep the legacy hard-fail when a
                             // pulled class's primary base can't resolve (don't
@@ -809,6 +817,7 @@ private fun typeMapper(policy: ReferencePolicy): TypeMapping {
                             context.tracker.classes[wrapper.type.toString()] = wrapper
                         } finally {
                             context.tracker.otherResolved.remove(it.toString())
+                            if (it is WrappedTemplateType) context.tracker.including.removeLast()
                         }
                     } catch (original: Throwable) {
                         try {
@@ -846,6 +855,42 @@ private fun typeMapper(policy: ReferencePolicy): TypeMapping {
             }
         }
     }
+}
+
+/**
+ * #363: true, ledgering [type] once, when INCLUDE_MISSING must not bind it because it grows
+ * from a specialization still being bound from the same pattern. Binding it would name a larger
+ * one in turn (`template<class T> struct G { G<T*> *next(); }`), without end: [growsFrom] is
+ * what makes stopping there certain to terminate. Comparing patterns keeps a chain that grows
+ * into another partial or explicit specialization (`G<T*>`'s own body) binding whole.
+ */
+private fun ResolveContext.cutGrowing(type: WrappedType): Boolean {
+    if (type !is WrappedTemplateType) return false
+    val grownFrom = tracker.including.filter {
+        it.baseType.toString() == type.baseType.toString() && type.growsFrom(it)
+    }
+    if (grownFrom.isEmpty()) return false
+    val pattern = patternOf(type) ?: return false
+    val outer = grownFrom.lastOrNull { patternOf(it) === pattern } ?: return false
+    if (tracker.grownCuts.add(type.toString())) {
+        dropLedger.record(
+            type.toString(),
+            "INCLUDE_MISSING reached it while binding $outer from the same pattern, and its " +
+                "arguments grow from $outer's, so binding it would name a larger specialization " +
+                "in turn without end. The members naming it are not bound; allow-list $type " +
+                "to bind it",
+            DropPhase.RESOLVE,
+            pattern.sourceLocation
+        )
+    }
+    return true
+}
+
+// The pattern [type] binds the members of: its primary template's, unless the parse recorded
+// another for it (#332).
+private fun ResolveContext.patternOf(type: WrappedTemplateType): WrappedTemplate? {
+    val template = runCatching { resolver.resolveTemplate(type.baseType, this) }.getOrNull()
+    return template?.specializations?.get(type.toString())?.pattern ?: template
 }
 
 // libstdc++ spells std::string's canonical type as the ABI-tagged template
