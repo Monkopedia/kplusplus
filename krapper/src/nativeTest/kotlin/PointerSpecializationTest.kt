@@ -397,6 +397,7 @@ class PointerSpecializationTest {
         assertFalse(out.kotlin.values.any { "@krapper.CppBinding(\"$cut\")" in it })
         val reason = out.drops.single { it.symbol == cut }.message
         assertTrue("arguments grow from $grownFrom" in reason, reason)
+        assertTrue("instantiate $cut explicitly" in reason, reason)
     }
 
     @Test

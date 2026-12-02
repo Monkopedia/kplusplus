@@ -875,10 +875,10 @@ private fun ResolveContext.cutGrowing(type: WrappedType): Boolean {
     if (tracker.grownCuts.add(type.toString())) {
         dropLedger.record(
             type.toString(),
-            "INCLUDE_MISSING reached it while binding $outer from the same pattern, and its " +
-                "arguments grow from $outer's, so binding it would name a larger specialization " +
-                "in turn without end. The members naming it are not bound; allow-list $type " +
-                "to bind it",
+            "INCLUDE_MISSING stopped here: it is bound from the same pattern as $outer, which " +
+                "was still being bound, and its arguments grow from $outer's, so each such " +
+                "specialization would name a larger one without end. The members naming it " +
+                "are not bound; instantiate $type explicitly to bind it",
             DropPhase.RESOLVE,
             pattern.sourceLocation
         )
