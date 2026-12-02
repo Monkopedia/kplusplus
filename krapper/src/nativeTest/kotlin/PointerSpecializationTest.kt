@@ -289,8 +289,8 @@ class PointerSpecializationTest {
         assertEquals(ledger(longFirst), ledger(shortFirst))
     }
 
-    // The cut is a specialization of either template, instantiated inside the other's partial,
-    // so its point of instantiation lies above MB's partial whichever template is named.
+    // The cut is a specialization of either template, instantiated inside the other's partial;
+    // its own template's partial-built specializations still reach it, whichever is named.
     @Test
     fun partials_recursing_into_each_other_are_dropped_whichever_is_named() {
         for ((spec, field) in listOf("p::MB<int*>" to "mb", "p::MA<int*>" to "ma")) {
@@ -320,6 +320,32 @@ class PointerSpecializationTest {
         assertTrue("var lp" in user && "var wp" in user, user)
         val bound = setOf("p::L<int*>", "p::W<int*>")
         assertFalse(out.drops.any { it.symbol in bound }, "${out.drops}")
+    }
+
+    // #359: `S<Inc>` is instantiated while `Inc` is incomplete, so the partial fails SFINAE
+    // there and clang rightly picks the primary; deduction at the end of the TU would match
+    // the partial. No recursion is involved, so `S<Inc>`, and `Y<int*>` holding it, bind,
+    // whichever of `Y<int*>`'s fields comes first.
+    @Test
+    fun a_partial_that_failed_sfinae_at_the_point_of_instantiation_is_not_a_recursion() {
+        for (fields in listOf("S<int> a; S<Inc> b;", "S<Inc> b; S<int> a;")) {
+            val decls = "template<class T, class = void> struct S { int s; };\n" +
+                "template<class T> struct S<T, decltype(void(sizeof(T)))> { int t; };\n" +
+                "struct Inc;\n" +
+                "struct Before { S<Inc> e; };\n" +
+                "struct Inc { int i; };\n" +
+                "template<class T> struct Y { int y; };\n" +
+                "template<class T> struct Y<T*> { $fields int k; };\n"
+            val out = generate("S<Inc> *sp; Y<int*> *yp; Tm<float*> *ptr;", decls)
+            assertPartial(out)
+            val s = out.bindingOf("p::S<p::Inc>")
+            assertTrue("var s: Int" in s && "var t" !in s, s)
+            assertTrue("var k: Int" in out.bindingOf("p::Y<int*>"), out.bindingOf("p::Y<int*>"))
+            val user = out.bindingOf("p::User")
+            assertTrue("var sp" in user && "var yp" in user, user)
+            val bound = setOf("p::S<p::Inc>", "p::Y<int*>")
+            assertFalse(out.drops.any { it.symbol in bound }, "${out.drops}")
+        }
     }
 
     // #358: `M<int*>` matches `M<T*>`, but it is named only by `M<int**>`'s field `inner`, a

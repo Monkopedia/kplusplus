@@ -461,23 +461,42 @@ inline bool instantiateSpecialization(clang::ASTUnit *unit,
     return !spec->isInvalidDecl() && bindableState(type) == 0;
 }
 
+// Whether [visit] holds for some record that completing [from] instantiates: [from], its bases
+// and its by-value fields, transitively. A pointer or reference names a record without completing
+// it.
+inline bool anyInCompletion(const clang::CXXRecordDecl *from,
+                            llvm::function_ref<bool(const clang::CXXRecordDecl *)> visit) {
+    llvm::SmallPtrSet<const clang::CXXRecordDecl *, 16> seen;
+    llvm::SmallVector<const clang::CXXRecordDecl *, 16> pending{from};
+    while (!pending.empty()) {
+        const clang::CXXRecordDecl *record = pending.pop_back_val()->getDefinition();
+        if (!record || !seen.insert(record).second) continue;
+        if (visit(record)) return true;
+        for (const clang::CXXBaseSpecifier &base : record->bases())
+            if (const auto *next = base.getType()->getAsCXXRecordDecl()) pending.push_back(next);
+        for (const clang::FieldDecl *field : record->fields())
+            if (const auto *next =
+                    field->getType()->getBaseElementTypeUnsafe()->getAsCXXRecordDecl())
+                pending.push_back(next);
+    }
+    return false;
+}
+
 // #345 BRIDGE: a specialization clang cut off at its template recursion depth limit within
-// [spec]'s completion -- [spec], its bases and its by-value fields, transitively -- or null.
-// A partial specialization naming its own template with growing arguments (`R<T*> : R<T**>`,
-// or a `R<T**>` field) instantiates without end. With diagnostics suppressed
-// (instantiateSpecialization) clang stops at the limit without marking anything: the partial
-// match it can no longer deduce falls back to the primary, leaving every specialization of the
-// chain complete and valid. The wrapper's compile instantiates the chain unsuppressed and
-// fails on the limit. The cut is the one place clang's recorded pattern contradicts its own
-// rules -- an implicit instantiation from the primary template that a partial specialization
-// clang had in play matches -- so it is found by rerunning clang's partial-specialization
-// deduction at depth 0. A partial was in play when the walk already met a specialization of
-// the same template instantiated from a partial: the chain leading to this one selected
-// partials for that template (the cut of `MA<T*> : MB<T**>`, `MB<T*> : MA<T**>` records the
-// base specifier inside MA's partial as its point of instantiation, above MB's partial).
-// Otherwise only a partial declared before the point of instantiation was: one declared later
-// never took part (`L<int*>` used by value above `L<T*>` keeps the primary, in the wrapper's
-// compile too).
+// [spec]'s completion, or null. A partial specialization naming its own template with growing
+// arguments (`R<T*> : R<T**>`, or a `R<T**>` field) instantiates without end. With diagnostics
+// suppressed (instantiateSpecialization) clang stops at the limit without marking anything: the
+// partial match it can no longer deduce falls back to the primary, leaving every specialization
+// of the chain complete and valid. The wrapper's compile instantiates the chain unsuppressed and
+// fails on the limit. So the cut is an implicit instantiation from the primary template that a
+// partial specialization matches when clang's deduction is rerun at depth 0, and that a
+// specialization of the same template instantiated from a partial completes: the chain reached
+// the limit only because that template's partial kept naming more of it (so either template of
+// `MA<T*> : MB<T**>`, `MB<T*> : MA<T**>` qualifies). A match alone is no cut, since the rerun
+// sees the end of the TU, not the point of instantiation: a partial declared later (`L<int*>`
+// used by value above `L<T*>`) or an argument completed later (#359: `S<Inc>` used while `Inc`
+// is incomplete fails `S<T, decltype(void(sizeof(T)))>`) leaves clang's choice of the primary
+// standing, in the wrapper's compile too.
 inline const clang::ClassTemplateSpecializationDecl *
 truncatedInstantiation(clang::ASTUnit *unit, const clang::ClassTemplateSpecializationDecl *spec) {
     if (!spec || !unit || !unit->hasSema()) return nullptr;
@@ -486,41 +505,27 @@ truncatedInstantiation(clang::ASTUnit *unit, const clang::ClassTemplateSpecializ
     bool suppressed = diags.getSuppressAllDiagnostics();
     diags.setSuppressAllDiagnostics(true);
     const clang::ClassTemplateSpecializationDecl *cut = nullptr;
-    llvm::SmallPtrSet<const clang::CXXRecordDecl *, 16> seen;
-    // Templates the walk met a specialization of instantiated from a partial.
-    llvm::SmallPtrSet<const clang::Decl *, 8> live;
-    llvm::SmallVector<const clang::CXXRecordDecl *, 16> pending{spec};
-    while (!cut && !pending.empty()) {
-        const clang::CXXRecordDecl *record = pending.pop_back_val()->getDefinition();
-        if (!record || !seen.insert(record).second) continue;
+    anyInCompletion(spec, [&](const clang::CXXRecordDecl *record) {
         const auto *instance = llvm::dyn_cast<clang::ClassTemplateSpecializationDecl>(record);
-        const clang::Decl *primary =
-            instance ? instance->getSpecializedTemplate()->getCanonicalDecl() : nullptr;
-        if (instance && partialPattern(instance)) {
-            live.insert(primary);
-        } else if (instance &&
-                   instance->getSpecializationKind() == clang::TSK_ImplicitInstantiation) {
-            llvm::SmallVector<clang::ClassTemplatePartialSpecializationDecl *, 4> partials;
-            instance->getSpecializedTemplate()->getPartialSpecializations(partials);
-            clang::SourceLocation point = instance->getPointOfInstantiation();
-            bool chained = live.contains(primary);
-            for (clang::ClassTemplatePartialSpecializationDecl *partial : partials) {
-                if (!chained && !unit->getSourceManager().isBeforeInTranslationUnit(
-                                    partial->getLocation(), point))
-                    continue;
-                clang::sema::TemplateDeductionInfo info(point);
-                if (sema.DeduceTemplateArguments(partial, instance->getTemplateArgs().asArray(),
-                                                 info) == clang::TemplateDeductionResult::Success)
-                    cut = instance;
-            }
-        }
-        for (const clang::CXXBaseSpecifier &base : record->bases())
-            if (const auto *next = base.getType()->getAsCXXRecordDecl()) pending.push_back(next);
-        for (const clang::FieldDecl *field : record->fields())
-            if (const auto *next =
-                    field->getType()->getBaseElementTypeUnsafe()->getAsCXXRecordDecl())
-                pending.push_back(next);
-    }
+        if (!instance || partialPattern(instance) ||
+            instance->getSpecializationKind() != clang::TSK_ImplicitInstantiation)
+            return false;
+        clang::ClassTemplateDecl *primary = instance->getSpecializedTemplate();
+        llvm::SmallVector<clang::ClassTemplatePartialSpecializationDecl *, 4> partials;
+        primary->getPartialSpecializations(partials);
+        bool matches = llvm::any_of(partials, [&](auto *partial) {
+            clang::sema::TemplateDeductionInfo info(instance->getPointOfInstantiation());
+            return sema.DeduceTemplateArguments(partial, instance->getTemplateArgs().asArray(),
+                                                info) == clang::TemplateDeductionResult::Success;
+        });
+        if (!matches || llvm::none_of(primary->specializations(), [&](const auto *other) {
+                return partialPattern(other) &&
+                       anyInCompletion(other, [&](const auto *next) { return next == record; });
+            }))
+            return false;
+        cut = instance;
+        return true;
+    });
     diags.setSuppressAllDiagnostics(suppressed);
     return cut;
 }
