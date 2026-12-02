@@ -376,8 +376,8 @@ class PointerSpecializationTest {
 
     // Only the specializations clang completed are attached from an instantiation's members:
     // completing `G<int*>` because `G<int>`'s `next` names it would name `G<int**>`, and so on
-    // without end. (`G<int>` is reached outside the allow-list: #363 is the resolver's own
-    // unbounded walk of the same chain.)
+    // without end. (`G<int>` is reached outside the allow-list; the resolver's own bound on
+    // the same chain is #363's, below.)
     @Test
     fun a_template_whose_members_name_its_own_growing_specialization_terminates() {
         for (next in listOf("G<T*> *next();", "G<T*> next();", "G<T*> *next;")) {
