@@ -964,15 +964,17 @@ private fun ResolveContext.growthPairs(
  * class to the one naming the cut. A path continues through bound classes only, and stops where
  * a class grows from an earlier one on it ([grows]).
  *
- * The state a class is searched under is the set of classes on the path that something reachable
- * from it grows from: the others can stop nothing further on, so dropping them changes no
+ * The state a class is searched under is the set of classes on the path that can still stop it
+ * further on: those something reachable from it grows from, reachable without passing that class
+ * again. Passing it again puts it back on the path anyway, so dropping the others changes no
  * decision. A class is searched again only under a state holding none of the ones it was searched
  * under before. Deciding whether a non-growing path exists is NP-complete in general (paths
  * avoiding forbidden pairs, Gabow, Maheshwari and Osterweil 1976), and this search is too: it can
- * take up to 2^n states at a class from which n distinct classes can stop a path. That needs n
- * growing specializations live below one class at once; it is not bounded by a budget, because
- * where a budget runs out depends on the order the search meets classes in, which is what the
- * search exists to make irrelevant.
+ * take up to 2^n states at a class below which n distinct classes can each still stop a path
+ * without being passed again, such as a class below a chain of n diamonds, one branch of each
+ * through a growing specialization, that names each grown one directly. It is not bounded by a
+ * budget, because where a budget runs out depends on the order the search meets classes in,
+ * which is what the search exists to make irrelevant.
  */
 private suspend fun ResolveTracker.pathsTo(
     cuts: Set<String>,
@@ -986,15 +988,19 @@ private suspend fun ResolveTracker.pathsTo(
     edges.forEach { (key, names) ->
         names.forEach { namedBy.getOrPut(it) { mutableListOf() } += key }
     }
-    // For each class, the classes something reachable from it grows from.
+    // For each class, the classes that can still stop a path from it: something reachable from it
+    // grows from them, without passing them again.
     val relevant = mutableMapOf<String, MutableSet<String>>()
     for ((grower, from) in grows) {
-        val reaching = namedBy[grower].orEmpty().toMutableSet()
-        val queue = ArrayDeque(reaching)
-        while (queue.isNotEmpty()) {
-            val key = queue.removeFirst()
-            relevant.getOrPut(key) { mutableSetOf() } += from
-            namedBy[key].orEmpty().filter { reaching.add(it) }.forEach { queue += it }
+        for (stopper in from) {
+            val reaching = namedBy[grower].orEmpty().toMutableSet()
+            val queue = ArrayDeque(reaching)
+            while (queue.isNotEmpty()) {
+                val key = queue.removeFirst()
+                relevant.getOrPut(key) { mutableSetOf() } += stopper
+                if (key == stopper) continue
+                namedBy[key].orEmpty().filter { reaching.add(it) }.forEach { queue += it }
+            }
         }
     }
     val searched = mutableMapOf<String, MutableList<Set<String>>>()
