@@ -530,6 +530,26 @@ class PointerSpecializationTest {
         assertTrue("fun both(" !in out.bindingOf("p::K"), out.bindingOf("p::K"))
     }
 
+    // #367: a chain of 20 diamonds. Each `Dn` reaches the next through a growing `Ds<int>` or a
+    // plain `Dp`, so a search carrying every `Ds<int>` it passed meets each `Dn` under 2^i sets of
+    // them. Nothing past a `Dn` grows from an earlier `Ds`, so none of them matters there, and the
+    // search is linear.
+    @Test
+    fun a_chain_of_diamonds_through_growing_templates_resolves_promptly() {
+        val links = 20
+        val decls = (1..links + 1).joinToString("") { "struct Dn$it; struct Dp$it; " } + "\n" +
+            (1..links).joinToString("") { i ->
+                "template<class T> struct Ds$i { Dn${i + 1} *n(); Ds$i<T*> *g(); int s; };\n" +
+                    "struct Dn$i { Ds$i<int> *a(); Dp$i *b(); int n; };\n" +
+                    "struct Dp$i { Dn${i + 1} *n(); int p; };\n"
+            } + "struct Dn${links + 1} { int end; };\n"
+        val out = generate("Dn1 *chain; Tm<float*> *ptr;", decls)
+        for (i in 1..links) {
+            assertGrowthCut(out, "p::Ds$i<int*>", "p::Ds$i<int>")
+            assertTrue("fun n(" in out.bindingOf("p::Dp$i"), out.bindingOf("p::Dp$i"))
+        }
+    }
+
     private fun assertSameBindings(outputs: List<Output>, vararg specs: String) {
         val first = outputs.first()
         for (out in outputs.drop(1)) {
