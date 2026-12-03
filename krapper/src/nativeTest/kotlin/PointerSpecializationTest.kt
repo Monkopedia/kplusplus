@@ -532,17 +532,25 @@ class PointerSpecializationTest {
 
     // #367: a chain of 20 diamonds. Each `Dn` reaches the next through a growing `Ds<int>` or a
     // plain `Dp`, so a search carrying every `Ds<int>` it passed meets each `Dn` under 2^i sets of
-    // them. Nothing past a `Dn` grows from an earlier `Ds`, so none of them matters there, and the
-    // search is linear.
+    // them. Nothing past a `Dn` grows from an earlier `Ds` without passing that `Ds` again, so none
+    // of them matters there, and the search is linear, with the chain's end naming its start or not.
     @Test
     fun a_chain_of_diamonds_through_growing_templates_resolves_promptly() {
-        val links = 20
+        assertDiamondChain(end = "int end;")
+    }
+
+    @Test
+    fun a_cyclic_chain_of_diamonds_through_growing_templates_resolves_promptly() {
+        assertDiamondChain(end = "Dn1 *first(); int end;")
+    }
+
+    private fun assertDiamondChain(end: String, links: Int = 20) {
         val decls = (1..links + 1).joinToString("") { "struct Dn$it; struct Dp$it; " } + "\n" +
             (1..links).joinToString("") { i ->
                 "template<class T> struct Ds$i { Dn${i + 1} *n(); Ds$i<T*> *g(); int s; };\n" +
                     "struct Dn$i { Ds$i<int> *a(); Dp$i *b(); int n; };\n" +
                     "struct Dp$i { Dn${i + 1} *n(); int p; };\n"
-            } + "struct Dn${links + 1} { int end; };\n"
+            } + "struct Dn${links + 1} { $end };\n"
         val out = generate("Dn1 *chain; Tm<float*> *ptr;", decls)
         for (i in 1..links) {
             assertGrowthCut(out, "p::Ds$i<int*>", "p::Ds$i<int>")
