@@ -463,21 +463,44 @@ inline bool instantiateSpecialization(clang::ASTUnit *unit,
 
 // Whether [visit] holds for some record that completing [from] instantiates: [from], its bases
 // and its by-value fields, transitively. A pointer or reference names a record without completing
-// it.
+// it. With [dependentOnly] (#366) the walk keeps to what only an instantiation's arguments name: it
+// steps from an instantiated record only along a base or field its pattern spells dependently, and
+// stops at any record that is no instantiation. Everything else was completed where the header
+// defined it.
 inline bool anyInCompletion(const clang::CXXRecordDecl *from,
-                            llvm::function_ref<bool(const clang::CXXRecordDecl *)> visit) {
+                            llvm::function_ref<bool(const clang::CXXRecordDecl *)> visit,
+                            bool dependentOnly = false) {
     llvm::SmallPtrSet<const clang::CXXRecordDecl *, 16> seen;
     llvm::SmallVector<const clang::CXXRecordDecl *, 16> pending{from};
     while (!pending.empty()) {
         const clang::CXXRecordDecl *record = pending.pop_back_val()->getDefinition();
         if (!record || !seen.insert(record).second) continue;
         if (visit(record)) return true;
+        const clang::CXXRecordDecl *pattern =
+            dependentOnly ? record->getTemplateInstantiationPattern() : nullptr;
+        if (dependentOnly && !pattern) continue;
+        // A class's direct bases are distinct types, so a base the pattern spells concretely is
+        // the one of the same type.
+        llvm::SmallPtrSet<const clang::Type *, 4> concreteBases;
+        if (pattern)
+            for (const clang::CXXBaseSpecifier &base : pattern->bases())
+                if (!base.getType()->isDependentType())
+                    concreteBases.insert(base.getType()->getCanonicalTypeUnqualified().getTypePtr());
         for (const clang::CXXBaseSpecifier &base : record->bases())
-            if (const auto *next = base.getType()->getAsCXXRecordDecl()) pending.push_back(next);
-        for (const clang::FieldDecl *field : record->fields())
-            if (const auto *next =
-                    field->getType()->getBaseElementTypeUnsafe()->getAsCXXRecordDecl())
+            if (const auto *next = base.getType()->getAsCXXRecordDecl();
+                next && !concreteBases.contains(
+                            base.getType()->getCanonicalTypeUnqualified().getTypePtr()))
                 pending.push_back(next);
+        // An instantiation's fields are its pattern's, in order.
+        auto patternField = pattern ? pattern->field_begin() : clang::RecordDecl::field_iterator();
+        for (const clang::FieldDecl *field : record->fields()) {
+            bool concrete = pattern && patternField != pattern->field_end() &&
+                            !(patternField++)->getType()->isDependentType();
+            if (const auto *next =
+                    field->getType()->getBaseElementTypeUnsafe()->getAsCXXRecordDecl();
+                next && !concrete)
+                pending.push_back(next);
+        }
     }
     return false;
 }
@@ -490,13 +513,19 @@ inline bool anyInCompletion(const clang::CXXRecordDecl *from,
 // of the chain complete and valid. The wrapper's compile instantiates the chain unsuppressed and
 // fails on the limit. So the cut is an implicit instantiation from the primary template that a
 // partial specialization matches when clang's deduction is rerun at depth 0, and that a
-// specialization of the same template instantiated from a partial completes: the chain reached
-// the limit only because that template's partial kept naming more of it (so either template of
-// `MA<T*> : MB<T**>`, `MB<T*> : MA<T**>` qualifies). A match alone is no cut, since the rerun
-// sees the end of the TU, not the point of instantiation: a partial declared later (`L<int*>`
-// used by value above `L<T*>`) or an argument completed later (#359: `S<Inc>` used while `Inc`
-// is incomplete fails `S<T, decltype(void(sizeof(T)))>`) leaves clang's choice of the primary
-// standing, in the wrapper's compile too.
+// specialization of the same template instantiated from a partial completes through dependent
+// steps alone: the chain reached the limit only because that template's partial kept naming more
+// of it (so either template of `MA<T*> : MB<T**>`, `MB<T*> : MA<T**>` qualifies). A match alone
+// is no cut, since the rerun sees the end of the TU, not the point of instantiation: a partial
+// declared later (`L<int*>` used by value above `L<T*>`) or an argument completed later (#359:
+// `S<Inc>` used while `Inc` is incomplete fails `S<T, decltype(void(sizeof(T)))>`) leaves
+// clang's choice of the primary standing, in the wrapper's compile too. Nor is a partial-built
+// specialization that holds such an instance a link (#366), whether its pattern names it
+// concretely or through a plain struct (`S<Holder>`, `struct Holder { S<Inc> h; }`): the header
+// completed those where it defined them, at depth 0 and with diagnostics live, so a recursion
+// through them would have failed the parse. Every link of a chain clang cut grows from the
+// arguments of the one before it, so it is an instantiation its predecessor's pattern names
+// dependently.
 inline const clang::ClassTemplateSpecializationDecl *
 truncatedInstantiation(clang::ASTUnit *unit, const clang::ClassTemplateSpecializationDecl *spec) {
     if (!spec || !unit || !unit->hasSema()) return nullptr;
@@ -520,7 +549,8 @@ truncatedInstantiation(clang::ASTUnit *unit, const clang::ClassTemplateSpecializ
         });
         if (!matches || llvm::none_of(primary->specializations(), [&](const auto *other) {
                 return partialPattern(other) &&
-                       anyInCompletion(other, [&](const auto *next) { return next == record; });
+                       anyInCompletion(
+                           other, [&](const auto *next) { return next == record; }, true);
             }))
             return false;
         cut = instance;

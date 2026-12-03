@@ -348,6 +348,45 @@ class PointerSpecializationTest {
         }
     }
 
+    // #366: a valid partial-built specialization holding a SFINAE-at-POI instance is no chain
+    // link either: `SL<int>`'s partial names `SL<Inc>` literally, `S<Holder>`'s and
+    // `SB<AdlHolder>`'s hold it through a plain struct. All of them bind, and so do the types
+    // holding them, whether the header instantiates the holder (`Uses`) or only points at it.
+    @Test
+    fun a_partial_holding_a_sfinae_at_poi_instance_is_not_a_recursion() {
+        val decls = "struct Inc;\n" +
+            "template<class T, class = void> struct S { T *p; };\n" +
+            "template<class T> struct S<T, decltype(void(sizeof(T)))> { T held; int t; };\n" +
+            "template<class T, class = void> struct SL { int l; };\n" +
+            "template<class T> struct SL<T, decltype(void(sizeof(T)))> { SL<Inc> lit; };\n" +
+            "template<class T, class = void> struct SB { int b; };\n" +
+            "template<class T> struct SB<T, decltype(void(f(T())))> { T held; };\n" +
+            "struct Adl { int a; };\n" +
+            "struct Before { S<Inc> e; SB<Adl> ae; };\n" +
+            "struct Inc { int i; };\n" +
+            "void f(Adl);\n" +
+            "struct Holder { S<Inc> h; };\n" +
+            "struct AdlHolder { SB<Adl> h; };\n" +
+            "void f(AdlHolder);\n" +
+            "struct Uses { S<Holder> u; SB<AdlHolder> au; };\n"
+        val users = listOf(
+            "S<Holder> *hp; SB<AdlHolder> *ap; SL<int> *lp; Before *bp;",
+            "Uses *up; SL<int> *lp; Before *bp;"
+        )
+        for (user in users) {
+            val out = generate("$user Tm<float*> *ptr;", decls)
+            assertPartial(out)
+            val bound = listOf(
+                "p::S<p::Inc>", "p::S<p::Holder>", "p::Holder", "p::SB<p::Adl>",
+                "p::SB<p::AdlHolder>", "p::AdlHolder", "p::SL<int>", "p::SL<p::Inc>", "p::Before"
+            ) + if ("Uses" in user) listOf("p::Uses") else emptyList()
+            bound.forEach(out::bindingOf)
+            assertTrue("var t: Int" in out.bindingOf("p::S<p::Holder>"))
+            assertTrue("var l: Int" in out.bindingOf("p::SL<p::Inc>"))
+            assertFalse(out.drops.any { it.symbol in bound }, "${out.drops}")
+        }
+    }
+
     // #358: `M<int*>` matches `M<T*>`, but it is named only by `M<int**>`'s field `inner`, a
     // dependent `M<T>` in the partial the walk read, so it bound the primary's `m`.
     @Test
