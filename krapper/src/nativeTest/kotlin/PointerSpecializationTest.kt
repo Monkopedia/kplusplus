@@ -507,7 +507,11 @@ class PointerSpecializationTest {
         }
         assertSameBindings(
             outputs,
-            "p::CA<int>", "p::CB<int*>", "p::CD<int**>", "p::CA<int***>", "p::CB<int****>",
+            "p::CA<int>",
+            "p::CB<int*>",
+            "p::CD<int**>",
+            "p::CA<int***>",
+            "p::CB<int****>",
             "p::CD<int*****>"
         )
     }
