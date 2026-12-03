@@ -516,6 +516,20 @@ class PointerSpecializationTest {
         )
     }
 
+    // #367: `K` names `G<int*>` on a path free of `G`, but only past `Inc`, which drops the member
+    // before `G<int*>` is reached. That path binds nothing, so the cut stands, and the search for
+    // another one finishes.
+    @Test
+    fun a_member_that_drops_before_naming_a_cut_does_not_bind_it() {
+        val decls = "struct Inc;\n" +
+            "template<class A, class B> struct Pr { int z; };\n" +
+            "template<class T> struct G { G<T*> *next(); int g; };\n" +
+            "struct K { Pr<Inc, G<int*> > *both(); int k; };\n"
+        val out = generate("G<int> *a; K *b; Tm<float*> *ptr;", decls)
+        assertGrowthCut(out, "p::G<int*>", "p::G<int>")
+        assertTrue("fun both(" !in out.bindingOf("p::K"), out.bindingOf("p::K"))
+    }
+
     private fun assertSameBindings(outputs: List<Output>, vararg specs: String) {
         val first = outputs.first()
         for (out in outputs.drop(1)) {
