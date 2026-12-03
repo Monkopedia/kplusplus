@@ -466,11 +466,61 @@ class PointerSpecializationTest {
             assertFalse("fun next(" in out.bindingOf("p::G<int*>"), out.bindingOf("p::G<int*>"))
             assertFalse(out.drops.any { it.symbol == "p::G<int*>" }, "${out.drops}")
         }
-        val (first, second) = outputs
-        for (spec in listOf("p::G<int>", "p::G<int*>")) {
-            assertEquals(first.bindingOf(spec), second.bindingOf(spec))
+        assertSameBindings(outputs, "p::G<int>", "p::G<int*>")
+    }
+
+    // #367: two paths meet below the requested class. Reached through `G<int>` first, `J<int>`'s
+    // `G<int*>` grows from `G<int>` on that path; but `b` reaches `J<int>` directly, and from
+    // there `G<int*>` grows from nothing. So `G<int*>` binds, whichever member comes first, and
+    // the cuts are where every path grows: `J<int*>` and `G<int**>`.
+    @Test
+    fun paths_meeting_below_the_requested_class_bind_the_same_in_either_order() {
+        val decls = "template<class T> struct J;\n" +
+            "template<class T> struct G { J<T> *h(); G<T*> *next(); int g; };\n" +
+            "template<class T> struct J { G<T*> *gg(); int hh; };\n"
+        val outputs = listOf("G<int> *a; J<int> *b;", "J<int> *b; G<int> *a;")
+            .map { generate("$it Tm<float*> *ptr;", decls) }
+        for (out in outputs) {
+            assertGrowthCut(out, "p::G<int**>", "p::G<int*>")
+            assertGrowthCut(out, "p::J<int*>", "p::J<int>")
+            assertTrue("fun next(" in out.bindingOf("p::G<int>"), out.bindingOf("p::G<int>"))
+            assertTrue("fun gg(" in out.bindingOf("p::J<int>"), out.bindingOf("p::J<int>"))
         }
-        assertEquals(ledger(first), ledger(second))
+        assertSameBindings(outputs, "p::G<int>", "p::J<int>", "p::G<int*>")
+    }
+
+    // #367: the same over a cycle through three templates, named at four depths. Each order
+    // here gave a different output when each class was expanded on its first path only.
+    @Test
+    fun a_cycle_named_at_several_depths_binds_the_same_in_any_order() {
+        val decls = "template<class T> struct CB; template<class T> struct CD;\n" +
+            "template<class T> struct CA { CB<T*> *b(); int a; };\n" +
+            "template<class T> struct CB { CD<T*> *d(); int bb; };\n" +
+            "template<class T> struct CD { CA<T*> *a(); CB<T**> *b2(); int dd; };\n"
+        val (r1, r2, r3, r4) =
+            listOf("CA<int> *r1;", "CB<int*> *r2;", "CD<int**> *r3;", "CA<int***> *r4;")
+        val outputs = listOf("$r1 $r4 $r2 $r3", "$r3 $r1 $r4 $r2", "$r2 $r1 $r4 $r3")
+            .map { generate("$it Tm<float*> *ptr;", decls) }
+        for (out in outputs) {
+            assertGrowthCut(out, "p::CA<int******>", "p::CA<int***>")
+            assertGrowthCut(out, "p::CB<int*******>", "p::CB<int****>")
+        }
+        assertSameBindings(
+            outputs,
+            "p::CA<int>", "p::CB<int*>", "p::CD<int**>", "p::CA<int***>", "p::CB<int****>",
+            "p::CD<int*****>"
+        )
+    }
+
+    private fun assertSameBindings(outputs: List<Output>, vararg specs: String) {
+        val first = outputs.first()
+        for (out in outputs.drop(1)) {
+            for (spec in specs) assertEquals(first.bindingOf(spec), out.bindingOf(spec), spec)
+            assertEquals(
+                first.drops.map { it.symbol to it.message }.toSet(),
+                out.drops.map { it.symbol to it.message }.toSet()
+            )
+        }
     }
 
     @Test
