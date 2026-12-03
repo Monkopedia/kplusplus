@@ -973,26 +973,20 @@ private suspend fun ResolveTracker.pathsTo(
     val stoppers = grows.values.flatten().toSet()
     val searched = mutableMapOf<String, MutableList<Set<String>>>()
     val found = mutableMapOf<String, List<Expansion>>()
-    suspend fun search(path: List<Expansion>, onPath: Set<String>) {
-        val key = path.last().key
+    suspend fun search(prefix: List<Expansion>, key: String, above: Set<String>) {
+        if (key !in resolvedClasses) return
+        val expansion = expansions[key] ?: return
+        val onPath = if (key in stoppers) above + key else above
         val before = searched.getOrPut(key) { mutableListOf() }
         if (before.any { onPath.containsAll(it) }) return
         before += onPath
-        for (next in path.last().leafKeys()) {
+        val path = prefix + expansion
+        for (next in expansion.leafKeys()) {
             if (grows[next].orEmpty().any { it in onPath } || key to next in dead) continue
-            if (next in cuts) {
-                found.getOrPut(next) { path }
-            } else if (next in resolvedClasses) {
-                val expansion = expansions[next] ?: continue
-                search(path + expansion, if (next in stoppers) onPath + next else onPath)
-            }
+            if (next in cuts) found.getOrPut(next) { path } else search(path, next, onPath)
         }
     }
-    for (root in requested) {
-        if (root !in resolvedClasses) continue
-        val expansion = expansions[root] ?: continue
-        search(listOf(expansion), if (root in stoppers) setOf(root) else emptySet())
-    }
+    requested.forEach { search(emptyList(), it, emptySet()) }
     return found
 }
 
