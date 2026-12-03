@@ -15,7 +15,6 @@
  */
 package com.monkopedia.krapper.generator
 
-import com.monkopedia.krapper.SourceLocation
 import com.monkopedia.krapper.generator.codegen.BasicAssignmentOperator
 import com.monkopedia.krapper.generator.codegen.NameHandler
 import com.monkopedia.krapper.generator.codegen.Namer
@@ -116,24 +115,19 @@ class ResolveTracker(val classes: MutableMap<String, WrappedClass>) {
 
     val otherResolved = mutableSetOf<String>()
 
-    // #363: the classes being resolved, outermost first, each with its context, and the
-    // specializations INCLUDE_MISSING stopped at for growing from one of them.
-    val resolving = mutableListOf<Pair<WrappedClass, ResolveContext>>()
-    val growthCuts = mutableMapOf<String, GrowthCut>()
+    // #363/#367: the classes requested; the classes being resolved, outermost first; the last
+    // resolve of each class, by spelling; and the specializations INCLUDE_MISSING stopped at for
+    // growing from one being resolved, with those settled as not bound.
+    val requested = classes.keys.toSet()
+    val resolving = mutableListOf<Expansion>()
+    val expansions = mutableMapOf<String, Expansion>()
+    val growthCuts = mutableMapOf<String, WrappedTemplateType>()
+    val settledCuts = mutableSetOf<String>()
 }
 
-/**
- * #363: a specialization INCLUDE_MISSING did not bind where [holders] name it, because it grows
- * from [outer], bound from the same pattern ([location]). Until [settled], the cut is pending:
- * the members naming it are kept, since a reference from elsewhere may still bind it.
- */
-class GrowthCut(
-    val type: WrappedTemplateType,
-    val outer: WrappedType,
-    val location: SourceLocation?
-) {
-    val holders = mutableListOf<Pair<WrappedClass, ResolveContext>>()
-    var settled = false
+/** #367: one resolve of [cls] under [context], and every type it mapped: what [cls] names. */
+class Expansion(val cls: WrappedClass, val context: ResolveContext) {
+    val named = mutableListOf<WrappedType>()
 }
 
 suspend fun List<WrappedElement>.resolveAll(
@@ -166,7 +160,7 @@ suspend fun List<WrappedElement>.resolveAll(
             Log.w("Warning: can't resolve filtered class ${it.type}")
         }
     }
-    resolveContext.tracker.settleGrowthCuts()
+    resolveContext.settleGrowthCuts()
     baseBindProfiler.report()
     val methods = filterIsInstance<WrappedMethod>().mapNotNull { method ->
         (method.parent as? WrappedNamespace)?.let { nm ->
@@ -429,7 +423,7 @@ suspend fun List<WrappedElement>.resolveForcing(
         }
     }
 
-    baseContext.tracker.settleGrowthCuts()
+    baseContext.settleGrowthCuts()
 
     // Re-resolve any namespace-scoped static methods in the scoped set (parity with
     // resolveAll, which resolves these after the classes). Use the fresh-cache pass.
@@ -568,6 +562,7 @@ data class ResolveContext(
 
     suspend fun map(type: WrappedType): WrappedType? {
         if (type.isArray) return null
+        tracker.resolving.lastOrNull()?.named?.add(type)
         return when (
             val mapResult = mappingCache.getOrPut(type) {
                 typeMapping(type, this)
@@ -881,57 +876,176 @@ private fun typeMapper(policy: ReferencePolicy): TypeMapping {
  * partial or explicit specialization (`G<T*>`'s own body) binding whole.
  *
  * The cut holds only on this path, so the member naming [type] is kept until
- * [settleGrowthCuts]: a reference from elsewhere may still bind it, whichever comes first.
+ * [settleGrowthCuts] decides it over every path.
  */
 private fun ResolveContext.growthCut(type: WrappedType): MapResult? {
     if (type !is WrappedTemplateType) return null
     val key = type.toString()
-    if (tracker.growthCuts[key]?.settled == true) return RemoveElement
-    val grownFrom = tracker.resolving.map { it.first.type }.filter {
-        it is WrappedTemplateType && it.baseType.toString() == type.baseType.toString() &&
-            type.growsFrom(it)
-    }
-    if (grownFrom.isEmpty()) return null
-    val pattern = patternOf(type) ?: return null
-    val outer = grownFrom.lastOrNull {
-        patternOf(it as WrappedTemplateType) === pattern
-    } ?: return null
-    tracker.growthCuts.getOrPut(key) { GrowthCut(type, outer, pattern.sourceLocation) }
-        .holders.add(tracker.resolving.last())
+    if (key in tracker.settledCuts) return RemoveElement
+    if (tracker.resolving.none { growsFromSamePattern(type, it.cls.type) }) return null
+    tracker.growthCuts[key] = type
     return ElementUnchanged
 }
 
+// Whether [type] grows from [earlier] and binds from the same pattern: where a growth cut stops.
+private fun ResolveContext.growsFromSamePattern(type: WrappedType, earlier: WrappedType) =
+    type is WrappedTemplateType && earlier is WrappedTemplateType &&
+        type.baseType.toString() == earlier.baseType.toString() && type.growsFrom(earlier) &&
+        patternOf(type).let { it != null && it === patternOf(earlier) }
+
 /**
- * #363: settle every pending [growthCut]. One that a reference from elsewhere bound needs
- * nothing: the members naming it were kept. The rest are handed to the run's ledger, and their
- * holders resolved again, now dropping the members that name them.
+ * #363/#367: settle the pending growth cuts. The resolve expanded each class once, on the first
+ * path that reached it, so a cut met below it reflects that path alone. A specialization binds
+ * iff some path from a requested class reaches it with nothing on it growing from an earlier
+ * class of the same pattern, which depends on the classes requested and not on the order they
+ * were met in. So each pending cut such a path reaches is bound, by resolving its holder again
+ * under that path, and the search repeats over what that expanded. The cuts no path reaches are
+ * handed to the run's ledger, and the classes naming them resolved again, dropping those members.
  */
-suspend fun ResolveTracker.settleGrowthCuts() {
+suspend fun ResolveContext.settleGrowthCuts() {
+    // A holder whose resolve never reaches the cut it names (an earlier template argument drops
+    // the member first): no path binds the cut through it.
+    val dead = mutableSetOf<Pair<String, String>>()
     while (true) {
-        val unbound = growthCuts.values.filter {
-            !it.settled && resolvedClasses[it.type.toString()] == null
+        val pending = tracker.growthCuts.filterKeys {
+            it !in tracker.settledCuts && it !in tracker.resolvedClasses
         }
-        if (unbound.isEmpty()) return
-        for (cut in unbound) {
-            cut.settled = true
-            KrapperRun.current.growthCuts.getOrPut(cut.type.toString()) {
+        if (pending.isEmpty()) return
+        val grows = growthPairs(pending.values)
+        val reached = tracker.pathsTo(pending.keys, grows, dead)
+        for ((cut, path) in reached) {
+            if (cut in tracker.resolvedClasses) continue
+            tracker.resolveAgain(path.last(), path.dropLast(1))
+            if (cut !in tracker.resolvedClasses) dead += path.last().key to cut
+        }
+        if (reached.isNotEmpty()) continue
+        for (key in pending.keys.sorted()) {
+            // The largest class it grows from among those expanded: one is on every path to it.
+            val from = grows.getValue(key).filter { it in tracker.expansions }
+            val outer = from.filter { a -> from.none { a in grows[it].orEmpty() } }.min()
+            KrapperRun.current.growthCutRows.getOrPut(key) {
                 DropRecord(
-                    cut.type.toString(),
-                    "INCLUDE_MISSING stopped here: it is bound from the same pattern as " +
-                        "${cut.outer}, which was still being bound, and its arguments grow from " +
-                        "${cut.outer}'s, so each such specialization would name a larger one " +
-                        "without end. The members naming it are not bound; instantiate " +
-                        "${cut.type} explicitly to bind it",
+                    key,
+                    "INCLUDE_MISSING stopped here: it is bound from the same pattern as $outer " +
+                        "and its arguments grow from $outer's, and every path that names it " +
+                        "passes a specialization it grows from this way, so each such " +
+                        "specialization would name a larger one without end. The members " +
+                        "naming it are not bound; instantiate $key explicitly to bind it",
                     DropPhase.RESOLVE,
-                    cut.location
+                    patternOf(pending.getValue(key))?.sourceLocation
                 )
             }
         }
-        for ((holder, context) in unbound.flatMap { it.holders }.distinctBy { it.first }) {
-            val key = holder.type.toString()
-            if (key !in resolvedClasses) continue
-            val resolved = holder.resolve(context.copy(mappingCache = mutableMapOf()))
-            if (resolved == null) resolvedClasses.remove(key) else resolvedClasses[key] = resolved
+        tracker.settledCuts += pending.keys
+        tracker.resolvedClasses.keys.mapNotNull { tracker.expansions[it] }
+            .filter { holder -> holder.leafKeys().any { it in pending } }
+            .forEach { tracker.resolveAgain(it) }
+    }
+}
+
+// For each template class resolved and each [pending] cut, the others it grows from in the same
+// pattern, when there are any.
+private fun ResolveContext.growthPairs(
+    pending: Collection<WrappedTemplateType>
+): Map<String, Set<String>> = (tracker.expansions.values.map { it.cls.type } + pending)
+    .filterIsInstance<WrappedTemplateType>()
+    .groupBy { it.baseType.toString() }.values
+    .flatMap { group ->
+        group.map { type ->
+            type.toString() to group.filter { growsFromSamePattern(type, it) }
+                .mapTo(mutableSetOf()) { it.toString() }
+        }
+    }
+    .filter { it.second.isNotEmpty() }
+    .toMap()
+
+/**
+ * #367: for each of [cuts] some path reaches, the resolves along one such path, from a requested
+ * class to the one naming the cut. A path continues through bound classes only, and stops where
+ * a class grows from an earlier one on it ([grows]).
+ *
+ * The state a class is searched under is the set of classes on the path that can still stop it
+ * further on: those something reachable from it grows from, reachable without passing that class
+ * again. Passing it again puts it back on the path anyway, so dropping the others changes no
+ * decision. A class is searched again only under a state holding none of the ones it was searched
+ * under before. Deciding whether a non-growing path exists is NP-complete in general (paths
+ * avoiding forbidden pairs, Gabow, Maheshwari and Osterweil 1976), and this search is too: it can
+ * take up to 2^n states at a class below which n distinct classes can each still stop a path
+ * without being passed again, such as a class below a chain of n diamonds, one branch of each
+ * through a growing specialization, that names each grown one directly. It is not bounded by a
+ * budget, because where a budget runs out depends on the order the search meets classes in,
+ * which is what the search exists to make irrelevant.
+ */
+private suspend fun ResolveTracker.pathsTo(
+    cuts: Set<String>,
+    grows: Map<String, Set<String>>,
+    dead: Set<Pair<String, String>>
+): Map<String, List<Expansion>> {
+    val edges = resolvedClasses.keys.mapNotNull { expansions[it] }.associate { expansion ->
+        expansion.key to expansion.leafKeys().filter { it in cuts || it in resolvedClasses }
+    }
+    val namedBy = mutableMapOf<String, MutableList<String>>()
+    edges.forEach { (key, names) ->
+        names.forEach { namedBy.getOrPut(it) { mutableListOf() } += key }
+    }
+    // For each class, the classes that can still stop a path from it: something reachable from it
+    // grows from them, without passing them again.
+    val relevant = mutableMapOf<String, MutableSet<String>>()
+    for ((grower, from) in grows) {
+        for (stopper in from) {
+            val reaching = namedBy[grower].orEmpty().toMutableSet()
+            val queue = ArrayDeque(reaching)
+            while (queue.isNotEmpty()) {
+                val key = queue.removeFirst()
+                relevant.getOrPut(key) { mutableSetOf() } += stopper
+                if (key == stopper) continue
+                namedBy[key].orEmpty().filter { reaching.add(it) }.forEach { queue += it }
+            }
+        }
+    }
+    val searched = mutableMapOf<String, MutableList<Set<String>>>()
+    val found = mutableMapOf<String, List<Expansion>>()
+    fun search(prefix: List<Expansion>, key: String, above: Set<String>) {
+        val names = edges[key] ?: return
+        val onPath = (above + key).intersect(relevant[key].orEmpty())
+        val before = searched.getOrPut(key) { mutableListOf() }
+        if (before.any { onPath.containsAll(it) }) return
+        before += onPath
+        val path = prefix + expansions.getValue(key)
+        for (next in names) {
+            if (grows[next].orEmpty().any { it in onPath } || key to next in dead) continue
+            if (next in cuts) found.getOrPut(next) { path } else search(path, next, onPath)
+        }
+    }
+    requested.forEach { search(emptyList(), it, emptySet()) }
+    return found
+}
+
+// Resolve [expansion]'s class again, under [path] (the classes it is named from, outermost
+// first) and a fresh mapping cache.
+private suspend fun ResolveTracker.resolveAgain(
+    expansion: Expansion,
+    path: List<Expansion> = emptyList()
+) {
+    val key = expansion.key
+    if (key !in resolvedClasses) return
+    resolving += path
+    val resolved = try {
+        expansion.cls.resolve(expansion.context.copy(mappingCache = mutableMapOf()))
+    } finally {
+        repeat(path.size) { resolving.removeLast() }
+    }
+    if (resolved == null) resolvedClasses.remove(key) else resolvedClasses[key] = resolved
+}
+
+private val Expansion.key get() = cls.type.toString()
+
+// The spellings of the classes [Expansion.named] names, as INCLUDE_MISSING meets them.
+private suspend fun Expansion.leafKeys(): List<String> = buildList {
+    named.forEach { type ->
+        type.operateOn {
+            add(it.toString())
+            ElementUnchanged
         }
     }
 }

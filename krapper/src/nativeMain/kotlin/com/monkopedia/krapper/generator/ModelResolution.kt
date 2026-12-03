@@ -173,12 +173,14 @@ suspend fun WrappedTemplateParam.resolveTemplateParam(
 }
 
 suspend fun WrappedClass.resolve(resolverContext: ResolveContext): ResolvedClass? {
-    val resolving = resolverContext.tracker.resolving
-    resolving.add(this to resolverContext)
+    val tracker = resolverContext.tracker
+    val expansion = Expansion(this, resolverContext)
+    tracker.resolving.add(expansion)
     try {
         return resolveClass(resolverContext)
     } finally {
-        resolving.removeLast()
+        tracker.resolving.removeLast()
+        tracker.expansions[type.toString()] = expansion
     }
 }
 

@@ -88,7 +88,7 @@ class KrapperRun(
      * Ledgered only once generation knows which are bound: another resolve of the run (an
      * `--instantiate` request) may still bind one.
      */
-    val growthCuts = mutableMapOf<String, DropRecord>()
+    val growthCutRows = mutableMapOf<String, DropRecord>()
 
     /** This run's base-resolve profiler (inert unless `diag.baseBindTiming` is on). */
     val profiler = BaseBindProfiler()

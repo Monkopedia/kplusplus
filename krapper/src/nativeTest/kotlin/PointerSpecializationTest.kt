@@ -466,11 +466,107 @@ class PointerSpecializationTest {
             assertFalse("fun next(" in out.bindingOf("p::G<int*>"), out.bindingOf("p::G<int*>"))
             assertFalse(out.drops.any { it.symbol == "p::G<int*>" }, "${out.drops}")
         }
-        val (first, second) = outputs
-        for (spec in listOf("p::G<int>", "p::G<int*>")) {
-            assertEquals(first.bindingOf(spec), second.bindingOf(spec))
+        assertSameBindings(outputs, "p::G<int>", "p::G<int*>")
+    }
+
+    // #367: two paths meet below the requested class. Reached through `G<int>` first, `J<int>`'s
+    // `G<int*>` grows from `G<int>` on that path; but `b` reaches `J<int>` directly, and from
+    // there `G<int*>` grows from nothing. So `G<int*>` binds, whichever member comes first, and
+    // the cuts are where every path grows: `J<int*>` and `G<int**>`.
+    @Test
+    fun paths_meeting_below_the_requested_class_bind_the_same_in_either_order() {
+        val decls = "template<class T> struct J;\n" +
+            "template<class T> struct G { J<T> *h(); G<T*> *next(); int g; };\n" +
+            "template<class T> struct J { G<T*> *gg(); int hh; };\n"
+        val outputs = listOf("G<int> *a; J<int> *b;", "J<int> *b; G<int> *a;")
+            .map { generate("$it Tm<float*> *ptr;", decls) }
+        for (out in outputs) {
+            assertGrowthCut(out, "p::G<int**>", "p::G<int*>")
+            assertGrowthCut(out, "p::J<int*>", "p::J<int>")
+            assertTrue("fun next(" in out.bindingOf("p::G<int>"), out.bindingOf("p::G<int>"))
+            assertTrue("fun gg(" in out.bindingOf("p::J<int>"), out.bindingOf("p::J<int>"))
         }
-        assertEquals(ledger(first), ledger(second))
+        assertSameBindings(outputs, "p::G<int>", "p::J<int>", "p::G<int*>")
+    }
+
+    // #367: the same over a cycle through three templates, named at four depths. Each order
+    // here gave a different output when each class was expanded on its first path only.
+    @Test
+    fun a_cycle_named_at_several_depths_binds_the_same_in_any_order() {
+        val decls = "template<class T> struct CB; template<class T> struct CD;\n" +
+            "template<class T> struct CA { CB<T*> *b(); int a; };\n" +
+            "template<class T> struct CB { CD<T*> *d(); int bb; };\n" +
+            "template<class T> struct CD { CA<T*> *a(); CB<T**> *b2(); int dd; };\n"
+        val (r1, r2, r3, r4) =
+            listOf("CA<int> *r1;", "CB<int*> *r2;", "CD<int**> *r3;", "CA<int***> *r4;")
+        val outputs = listOf("$r1 $r4 $r2 $r3", "$r3 $r1 $r4 $r2", "$r2 $r1 $r4 $r3")
+            .map { generate("$it Tm<float*> *ptr;", decls) }
+        for (out in outputs) {
+            assertGrowthCut(out, "p::CA<int******>", "p::CA<int***>")
+            assertGrowthCut(out, "p::CB<int*******>", "p::CB<int****>")
+        }
+        assertSameBindings(
+            outputs,
+            "p::CA<int>",
+            "p::CB<int*>",
+            "p::CD<int**>",
+            "p::CA<int***>",
+            "p::CB<int****>",
+            "p::CD<int*****>"
+        )
+    }
+
+    // #367: `K` names `G<int*>` on a path free of `G`, but only past `Inc`, which drops the member
+    // before `G<int*>` is reached. That path binds nothing, so the cut stands, and the search for
+    // another one finishes.
+    @Test
+    fun a_member_that_drops_before_naming_a_cut_does_not_bind_it() {
+        val decls = "struct Inc;\n" +
+            "template<class A, class B> struct Pr { int z; };\n" +
+            "template<class T> struct G { G<T*> *next(); int g; };\n" +
+            "struct K { Pr<Inc, G<int*> > *both(); int k; };\n"
+        val out = generate("G<int> *a; K *b; Tm<float*> *ptr;", decls)
+        assertGrowthCut(out, "p::G<int*>", "p::G<int>")
+        assertTrue("fun both(" !in out.bindingOf("p::K"), out.bindingOf("p::K"))
+    }
+
+    // #367: a chain of 20 diamonds. Each `Dn` reaches the next through a growing `Ds<int>` or a
+    // plain `Dp`, so a search carrying every `Ds<int>` it passed meets each `Dn` under 2^i sets of
+    // them. Nothing past a `Dn` grows from an earlier `Ds` without passing that `Ds` again, so none
+    // of them matters there, and the search is linear, with the chain's end naming its start or not.
+    @Test
+    fun a_chain_of_diamonds_through_growing_templates_resolves_promptly() {
+        assertDiamondChain(end = "int end;")
+    }
+
+    @Test
+    fun a_cyclic_chain_of_diamonds_through_growing_templates_resolves_promptly() {
+        assertDiamondChain(end = "Dn1 *first(); int end;")
+    }
+
+    private fun assertDiamondChain(end: String, links: Int = 20) {
+        val decls = (1..links + 1).joinToString("") { "struct Dn$it; struct Dp$it; " } + "\n" +
+            (1..links).joinToString("") { i ->
+                "template<class T> struct Ds$i { Dn${i + 1} *n(); Ds$i<T*> *g(); int s; };\n" +
+                    "struct Dn$i { Ds$i<int> *a(); Dp$i *b(); int n; };\n" +
+                    "struct Dp$i { Dn${i + 1} *n(); int p; };\n"
+            } + "struct Dn${links + 1} { $end };\n"
+        val out = generate("Dn1 *chain; Tm<float*> *ptr;", decls)
+        for (i in 1..links) {
+            assertGrowthCut(out, "p::Ds$i<int*>", "p::Ds$i<int>")
+            assertTrue("fun n(" in out.bindingOf("p::Dp$i"), out.bindingOf("p::Dp$i"))
+        }
+    }
+
+    private fun assertSameBindings(outputs: List<Output>, vararg specs: String) {
+        val first = outputs.first()
+        for (out in outputs.drop(1)) {
+            for (spec in specs) assertEquals(first.bindingOf(spec), out.bindingOf(spec), spec)
+            assertEquals(
+                first.drops.map { it.symbol to it.message }.toSet(),
+                out.drops.map { it.symbol to it.message }.toSet()
+            )
+        }
     }
 
     @Test

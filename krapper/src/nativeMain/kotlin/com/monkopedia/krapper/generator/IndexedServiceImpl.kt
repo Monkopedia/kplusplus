@@ -345,7 +345,7 @@ class IndexedServiceImpl(private val config: KrapperConfig, private val request:
         )
         val bound = bindings.emitted.filterIsInstance<ResolvedClass>().map { it.type.toString() }
         // #363: a growth cut another resolve of the run went on to bind is not a drop.
-        run.growthCuts.values.filter { it.symbol !in bound }.forEach {
+        run.growthCutRows.values.filter { it.symbol !in bound }.forEach {
             run.drops.record(it.symbol, it.reason, it.phase, it.location)
         }
         writeBindingIndex(outputBase, bindings.emitted)
