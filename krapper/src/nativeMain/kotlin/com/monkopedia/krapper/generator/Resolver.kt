@@ -920,7 +920,7 @@ suspend fun ResolveContext.settleGrowthCuts() {
         }
         if (reached.isNotEmpty()) continue
         for (key in pending.keys.sorted()) {
-            // The largest specialization it grows from: one of them is on every path to it.
+            // The largest class it grows from among those expanded: one is on every path to it.
             val from = grows.getValue(key).filter { it in tracker.expansions }
             val outer = from.filter { a -> from.none { a in grows[it].orEmpty() } }.min()
             KrapperRun.current.growthCutRows.getOrPut(key) {
@@ -962,26 +962,51 @@ private fun ResolveContext.growthPairs(
 /**
  * #367: for each of [cuts] some path reaches, the resolves along one such path, from a requested
  * class to the one naming the cut. A path continues through bound classes only, and stops where
- * a class grows from an earlier one on it ([grows]). Only those earlier classes can stop a path,
- * so a class is searched again only on a path holding none of the ones it was searched with.
+ * a class grows from an earlier one on it ([grows]).
+ *
+ * The state a class is searched under is the set of classes on the path that something reachable
+ * from it grows from: the others can stop nothing further on, so dropping them changes no
+ * decision. A class is searched again only under a state holding none of the ones it was searched
+ * under before. Deciding whether a non-growing path exists is NP-complete in general (paths
+ * avoiding forbidden pairs, Gabow, Maheshwari and Osterweil 1976), and this search is too: it can
+ * take up to 2^n states at a class from which n distinct classes can stop a path. That needs n
+ * growing specializations live below one class at once; it is not bounded by a budget, because
+ * where a budget runs out depends on the order the search meets classes in, which is what the
+ * search exists to make irrelevant.
  */
 private suspend fun ResolveTracker.pathsTo(
     cuts: Set<String>,
     grows: Map<String, Set<String>>,
     dead: Set<Pair<String, String>>
 ): Map<String, List<Expansion>> {
-    val stoppers = grows.values.flatten().toSet()
+    val edges = resolvedClasses.keys.mapNotNull { expansions[it] }.associate { expansion ->
+        expansion.key to expansion.leafKeys().filter { it in cuts || it in resolvedClasses }
+    }
+    val namedBy = mutableMapOf<String, MutableList<String>>()
+    edges.forEach { (key, names) ->
+        names.forEach { namedBy.getOrPut(it) { mutableListOf() } += key }
+    }
+    // For each class, the classes something reachable from it grows from.
+    val relevant = mutableMapOf<String, MutableSet<String>>()
+    for ((grower, from) in grows) {
+        val reaching = namedBy[grower].orEmpty().toMutableSet()
+        val queue = ArrayDeque(reaching)
+        while (queue.isNotEmpty()) {
+            val key = queue.removeFirst()
+            relevant.getOrPut(key) { mutableSetOf() } += from
+            namedBy[key].orEmpty().filter { reaching.add(it) }.forEach { queue += it }
+        }
+    }
     val searched = mutableMapOf<String, MutableList<Set<String>>>()
     val found = mutableMapOf<String, List<Expansion>>()
-    suspend fun search(prefix: List<Expansion>, key: String, above: Set<String>) {
-        if (key !in resolvedClasses) return
-        val expansion = expansions[key] ?: return
-        val onPath = if (key in stoppers) above + key else above
+    fun search(prefix: List<Expansion>, key: String, above: Set<String>) {
+        val names = edges[key] ?: return
+        val onPath = (above + key).intersect(relevant[key].orEmpty())
         val before = searched.getOrPut(key) { mutableListOf() }
         if (before.any { onPath.containsAll(it) }) return
         before += onPath
-        val path = prefix + expansion
-        for (next in expansion.leafKeys()) {
+        val path = prefix + expansions.getValue(key)
+        for (next in names) {
             if (grows[next].orEmpty().any { it in onPath } || key to next in dead) continue
             if (next in cuts) found.getOrPut(next) { path } else search(path, next, onPath)
         }
