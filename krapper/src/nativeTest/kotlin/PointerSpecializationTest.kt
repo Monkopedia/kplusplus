@@ -17,6 +17,7 @@ package com.monkopedia.krapper.generator
 
 import com.monkopedia.krapper.AllowListFilter
 import com.monkopedia.krapper.BindingIndex
+import com.monkopedia.krapper.DefaultFilter
 import com.monkopedia.krapper.Diagnostic
 import com.monkopedia.krapper.DiagnosticPhase
 import com.monkopedia.krapper.ErrorPolicy
@@ -24,6 +25,7 @@ import com.monkopedia.krapper.IndexRequest
 import com.monkopedia.krapper.KrapperConfig
 import com.monkopedia.krapper.ReferencePolicy
 import com.monkopedia.krapper.generator.codegen.File
+import com.monkopedia.krapper.parser.maxSpecializationDepth
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -413,18 +415,87 @@ class PointerSpecializationTest {
         assertTrue("var n: Int" in out.bindingOf("p::N<int>"), out.bindingOf("p::N<int>"))
     }
 
-    // Only the specializations clang completed are attached from an instantiation's members:
-    // completing `G<int*>` because `G<int>`'s `next` names it would name `G<int**>`, and so on
-    // without end. (`G<int>` is reached outside the allow-list; the resolver's own bound on
-    // the same chain is #363's, below.)
+    // #362: `N<int>` is reached only through a pointer, and `N` has no partials, so clang never
+    // instantiated it and its `held` never named `M<int*>`, which bound the primary's `m`.
+    @Test
+    fun a_specialization_named_inside_a_pointer_only_instantiation_binds_its_partial() {
+        val out = generate("N<int> *np; Tm<float*> *ptr;")
+        assertPartial(out)
+        val m = out.bindingOf("p::M<int*>")
+        assertTrue("var k: Int" in m && "inner" in m && "var m" !in m, m)
+        assertTrue("var n: Int" in out.bindingOf("p::N<int>"), out.bindingOf("p::N<int>"))
+    }
+
+    // #362: clang never completes `X<int*>` when the partial names it only in a signature or a
+    // member typedef, yet the resolver binds it from either.
+    @Test
+    fun a_specialization_named_in_a_signature_or_typedef_of_another_binds_its_partial() {
+        for (member in listOf("X<T> *get();", "typedef X<T> inner_t;", "void set(X<T> &x);")) {
+            val decls = "template<class T> struct X { int m; };\n" +
+                "template<class T> struct X<T*> { $member int k; };\n"
+            val out = generate("X<int**> *xp; Tm<float*> *ptr;", decls)
+            assertPartial(out)
+            for (spec in listOf("p::X<int**>", "p::X<int*>")) {
+                val x = out.bindingOf(spec)
+                assertTrue("var k: Int" in x && "var m" !in x, x)
+            }
+        }
+    }
+
+    // Completing `V<NP>` after the parse passes a non-POD `NP` to a C variadic, so clang declares
+    // `__builtin_trap` for the call it turns into a trap, on the translation unit's scope, which
+    // the finished parse had freed.
+    @Test
+    fun an_instantiation_declaring_a_builtin_after_the_parse_completes() {
+        val decls = "struct NP { NP(const NP &); ~NP(); int i; };\n" +
+            "template<class T> struct V {\n" +
+            "  static char f(...); typedef decltype(f(*(T *)0)) t; int z;\n" +
+            "};\n"
+        val out = generate("V<NP> *np; Tm<float*> *ptr;", decls)
+        assertPartial(out)
+        assertTrue("var z: Int" in out.bindingOf("p::V<p::NP>"), out.bindingOf("p::V<p::NP>"))
+    }
+
+    // Reading an instantiation's signatures meets each parameter of an expanded pack, all under
+    // the pack's one name.
+    @Test
+    fun an_instantiation_with_an_expanded_parameter_pack_is_read() {
+        val decls = "template<class... Ts> struct Pk {\n" +
+            "  Pk(Ts &&...ts); void set(Ts... ts); int z;\n" +
+            "};\n"
+        val out = generate("Pk<int, long> *pk; Tm<float*> *ptr;", decls)
+        assertPartial(out)
+        assertTrue("var pk" in out.bindingOf("p::User"), out.bindingOf("p::User"))
+    }
+
+    // Completing a specialization an instantiation's members name need not terminate:
+    // `G<int>`'s `next` names `G<int*>`, whose `next` names `G<int**>`, and so on. Attaching
+    // stops expanding where a specialization grows from one it was reached through. (`G<int>`
+    // is reached outside the allow-list; the resolver's own bound on the same chain is #363's,
+    // below.)
     @Test
     fun a_template_whose_members_name_its_own_growing_specialization_terminates() {
-        for (next in listOf("G<T*> *next();", "G<T*> next();", "G<T*> *next;")) {
+        val members = listOf(
+            "G<T*> *next();",
+            "G<T*> next();",
+            "G<T*> *next;",
+            "void take(G<T*> &g);",
+            "typedef G<T*> next_t;"
+        )
+        for (next in members) {
             val decls = "template<class T> struct G { $next int g; };\n" +
                 "template<class T> struct G<T&> { int r; };\n" +
                 "struct Other { G<int> *gp; int x; };\n"
-            assertPartial(generate("Tm<float*> *ptr;", decls))
+            val out = generate("Tm<float*> *ptr;", decls)
+            assertPartial(out)
+            assertStoppedByGrowth(out.drops)
         }
+    }
+
+    // The chain stopped where it grew, not at the depth backstop.
+    private fun assertStoppedByGrowth(drops: List<Diagnostic>) {
+        val deep = drops.filter { "chain too deep" in it.message }
+        assertTrue(deep.isEmpty(), "$deep")
     }
 
     // #363: binding `G<int>` binds its `next`, which names `G<int*>`, whose `next` names
@@ -585,17 +656,28 @@ class PointerSpecializationTest {
     // Resolving now finishes; clang cannot instantiate `P<int>` itself (its depth limit), so
     // only the resolve is run here (#368 tracks dropping it before the wrapper compile).
     @Test
-    fun a_field_holding_its_own_growing_template_by_value_resolves() = runBlocking {
+    fun a_field_holding_its_own_growing_template_by_value_resolves() {
+        runAlone(
+            "template<class T> struct C { int c; };\n" +
+                "template<class T> struct C<T*> { int d; };\n" +
+                "template<class T> struct P { C<T*> c; P<T*> next; };\n" +
+                "struct User { P<int> *x; int k; };\n",
+            write = false
+        )
+    }
+
+    // Runs [decls] alone (the fixture's deliberately broken templates left out) under
+    // [policy]: INCLUDE_MISSING expands `p::User`, any other policy binds everything. Returns
+    // the drop ledger when [write] generates.
+    private fun runAlone(
+        decls: String,
+        policy: ReferencePolicy = ReferencePolicy.INCLUDE_MISSING,
+        write: Boolean = true
+    ): List<Diagnostic> = runBlocking {
         val dir = File.createTempDir("krapper_pointer_specialization")
         try {
             val headerFile = File(dir, "p.h").also {
-                it.writeText(
-                    "#pragma once\nnamespace p {\n" +
-                        "template<class T> struct C { int c; };\n" +
-                        "template<class T> struct C<T*> { int d; };\n" +
-                        "template<class T> struct P { C<T*> c; P<T*> next; };\n" +
-                        "struct User { P<int> *x; int k; };\n}\n"
-                )
+                it.writeText("#pragma once\nnamespace p {\n$decls}\n")
             }
             val service = KrapperServiceImpl()
             service.setConfig(
@@ -604,15 +686,77 @@ class PointerSpecializationTest {
                     compiler = "clang++",
                     moduleName = "P",
                     errorPolicy = ErrorPolicy.LOG,
-                    referencePolicy = ReferencePolicy.INCLUDE_MISSING,
+                    referencePolicy = policy,
                     debug = false
                 )
             )
-            service.index(IndexRequest(listOf(headerFile.path), emptyList()))
-                .filterAndResolve(AllowListFilter(listOf("p::User")))
+            val indexed = service.index(IndexRequest(listOf(headerFile.path), emptyList()))
+            indexed.filterAndResolve(
+                if (policy == ReferencePolicy.INCLUDE_MISSING) {
+                    AllowListFilter(listOf("p::User"))
+                } else {
+                    DefaultFilter
+                }
+            )
+            if (!write) return@runBlocking emptyList()
+            val out = File(dir, "out")
+            indexed.writeTo(out.path)
+            val index = File(out, BindingIndex.FILE_NAME).readText()
+            Json.decodeFromString(BindingIndex.serializer(), index).drops
         } finally {
             dir.rmR()
         }
+    }
+
+    // #362: growth `growsFrom` must see however the arguments grow: a pack gaining an argument,
+    // or a function pointer nesting the last one. Each finishes in the default policy as well as
+    // INCLUDE_MISSING.
+    @Test
+    fun a_template_growing_its_arity_or_a_function_pointer_terminates() {
+        val growing = listOf(
+            "template<class... Ts> struct G { G<int, Ts...> *next(); int g; };\n" +
+                "struct User { G<int> *gp; int x; };\n",
+            "template<class T> struct F { F<void(*)(T)> *next(); int f; };\n" +
+                "struct User { F<int> *fp; int x; };\n"
+        )
+        val policies = listOf(ReferencePolicy.IGNORE_MISSING, ReferencePolicy.INCLUDE_MISSING)
+        for (decls in growing) {
+            for (policy in policies) assertStoppedByGrowth(runAlone(decls, policy))
+        }
+    }
+
+    // #362: the backstop should `growsFrom` miss a chain. Past the depth limit a specialization
+    // is dropped and ledgered at parse instead of read; `Q2<int*>` is two below `Q2<int***>`.
+    @Test
+    fun a_specialization_past_the_depth_limit_is_dropped_and_ledgered() {
+        val decls = "template<class T> struct Q2 { int q; };\n" +
+            "template<class T> struct Q2<T*> { Q2<T> *down(); int k; };\n"
+        val limit = maxSpecializationDepth
+        maxSpecializationDepth = 2
+        val out = try {
+            generate("Q2<int***> *qp; Tm<float*> *ptr;", decls)
+        } finally {
+            maxSpecializationDepth = limit
+        }
+        assertPartial(out)
+        val row = out.drops.single { it.symbol == "p::Q2<int*>" }
+        assertEquals(DiagnosticPhase.PARSE, row.phase)
+        assertTrue("specialization chain too deep" in row.message, row.message)
+        assertTrue("var k: Int" in out.bindingOf("p::Q2<int**>"), out.bindingOf("p::Q2<int**>"))
+    }
+
+    // #362: the expansion stops at `GP<int**>`, but still attaches it to the partial it is
+    // built from, so the resolver sees it grow from `GP<int*>` in the same pattern and cuts it,
+    // rather than binding the primary's `g`.
+    @Test
+    fun a_growing_partial_chain_is_cut_in_its_own_pattern() {
+        val decls = "template<class T> struct GP { int g; };\n" +
+            "template<class T> struct GP<T*> { GP<T**> *next(); int k; };\n"
+        val out = generate("GP<int*> *gp; Tm<float*> *ptr;", decls)
+        assertGrowthCut(out, "p::GP<int**>", "p::GP<int*>")
+        assertStoppedByGrowth(out.drops)
+        val gp = out.bindingOf("p::GP<int*>")
+        assertTrue("var k: Int" in gp && "next" !in gp, gp)
     }
 
     // `F<int*>` is named by `F<int>`'s `up` with a grown argument, but it binds the partial, not

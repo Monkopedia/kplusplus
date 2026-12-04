@@ -16,6 +16,7 @@
 #include <clang/Lex/Lexer.h>
 #include <clang/Basic/Diagnostic.h>
 #include <clang/Basic/SourceManager.h>
+#include <clang/Sema/Scope.h>
 #include <clang/Sema/TemplateDeduction.h>
 #include <llvm/ADT/STLExtras.h>
 #include <llvm/ADT/SmallPtrSet.h>
@@ -424,19 +425,50 @@ inline int bindableState(clang::QualType type) {
     return type->isIncompleteType() ? 1 : 0;
 }
 
+// Sema asked to instantiate after the parse, with diagnostics suppressed for the guard's
+// lifetime. The parse is over, so the Parser has deleted its scopes, but Sema::TUScope still
+// points at the translation unit's: an instantiation that declares a builtin lazily (the
+// `__builtin_trap` call DefaultVariadicArgumentPromotion builds for a non-POD variadic argument)
+// pushes it onto that freed scope (#362). So a live scope for the translation unit stands in.
+// A builtin declared through it stays declared after the guard: it is in the translation unit's
+// DeclContext and in Sema's identifier resolver, like one the parse declared. Afterwards TUScope
+// is null rather than the freed pointer, so a use outside a guard fails plainly.
+class PostParseSema {
+  public:
+    explicit PostParseSema(clang::ASTUnit *unit)
+        : sema(unit->getSema()), diags(unit->getDiagnostics()),
+          suppressed(diags.getSuppressAllDiagnostics()),
+          scope(nullptr, clang::Scope::DeclScope, diags) {
+        scope.setEntity(sema.getASTContext().getTranslationUnitDecl());
+        sema.TUScope = &scope;
+        diags.setSuppressAllDiagnostics(true);
+    }
+    ~PostParseSema() {
+        diags.setSuppressAllDiagnostics(suppressed);
+        sema.TUScope = nullptr;
+    }
+    clang::Sema &sema;
+
+  private:
+    clang::DiagnosticsEngine &diags;
+    bool suppressed;
+    clang::Scope scope;
+};
+
 // #341 BRIDGE: have clang instantiate [spec] when the parse never did, so partialPattern
 // reports the partial specialization clang's partial ordering picks for it. A specialization
 // named only through a pointer or reference (`Tm<float*> *`) is left uninstantiated, and an
-// uninstantiated one still names the primary template whatever it would match. Only an
-// undeclared specialization of a template that HAS partial specializations is instantiated:
-// any other's pattern is already settled, so the AST changes only where the answer depends
-// on it. Diagnostics are suppressed (Sema is asked, never required, to complete the type):
-// a body clang cannot instantiate marks [spec] invalid instead of surfacing as an error in
-// the user's header. False when [spec] cannot be bound: it is invalid, however it got
-// instantiated (an earlier specialization's instantiation may have done it), or its own body
-// is missing -- the instantiation left it incomplete (ambiguous partials, or an undefined
-// primary no partial matches), or (#348) it is an explicit specialization declared but never
-// defined. An instantiation's body is its pattern's, so only those two are asked.
+// uninstantiated one still names the primary template whatever it would match. (#362) One of a
+// template without partials is instantiated too, so its members can be read: they may name a
+// specialization that does have them (`N<int>`'s `M<T*> held`). Only an undefined template
+// without partials is left alone, having nothing to instantiate. Diagnostics are suppressed
+// (Sema is asked, never required, to complete the type): a body clang cannot instantiate marks
+// [spec] invalid instead of surfacing as an error in the user's header. False when [spec] cannot
+// be bound: it is invalid, however it got instantiated (an earlier specialization's
+// instantiation may have done it), or its own body is missing -- the instantiation left it
+// incomplete (ambiguous partials, or an undefined primary no partial matches), or (#348) it is
+// an explicit specialization declared but never defined. An instantiation's body is its
+// pattern's, so only those two are asked.
 inline bool instantiateSpecialization(clang::ASTUnit *unit,
                                       clang::ClassTemplateSpecializationDecl *spec) {
     if (!spec) return true;
@@ -444,13 +476,12 @@ inline bool instantiateSpecialization(clang::ASTUnit *unit,
     switch (spec->getSpecializationKind()) {
     case clang::TSK_Undeclared: {
         llvm::SmallVector<clang::ClassTemplatePartialSpecializationDecl *, 4> partials;
-        spec->getSpecializedTemplate()->getPartialSpecializations(partials);
-        if (partials.empty() || !unit || !unit->hasSema()) return !spec->isInvalidDecl();
-        clang::DiagnosticsEngine &diags = unit->getDiagnostics();
-        bool suppressed = diags.getSuppressAllDiagnostics();
-        diags.setSuppressAllDiagnostics(true);
-        unit->getSema().isCompleteType(spec->getLocation(), type);
-        diags.setSuppressAllDiagnostics(suppressed);
+        clang::ClassTemplateDecl *primary = spec->getSpecializedTemplate();
+        primary->getPartialSpecializations(partials);
+        if ((partials.empty() && !primary->getTemplatedDecl()->hasDefinition()) || !unit ||
+            !unit->hasSema())
+            return !spec->isInvalidDecl();
+        PostParseSema(unit).sema.isCompleteType(spec->getLocation(), type);
         break;
     }
     case clang::TSK_ExplicitSpecialization:
@@ -529,10 +560,8 @@ inline bool anyInCompletion(const clang::CXXRecordDecl *from,
 inline const clang::ClassTemplateSpecializationDecl *
 truncatedInstantiation(clang::ASTUnit *unit, const clang::ClassTemplateSpecializationDecl *spec) {
     if (!spec || !unit || !unit->hasSema()) return nullptr;
-    clang::Sema &sema = unit->getSema();
-    clang::DiagnosticsEngine &diags = unit->getDiagnostics();
-    bool suppressed = diags.getSuppressAllDiagnostics();
-    diags.setSuppressAllDiagnostics(true);
+    PostParseSema guard(unit);
+    clang::Sema &sema = guard.sema;
     const clang::ClassTemplateSpecializationDecl *cut = nullptr;
     anyInCompletion(spec, [&](const clang::CXXRecordDecl *record) {
         const auto *instance = llvm::dyn_cast<clang::ClassTemplateSpecializationDecl>(record);
@@ -556,7 +585,6 @@ truncatedInstantiation(clang::ASTUnit *unit, const clang::ClassTemplateSpecializ
         cut = instance;
         return true;
     });
-    diags.setSuppressAllDiagnostics(suppressed);
     return cut;
 }
 
