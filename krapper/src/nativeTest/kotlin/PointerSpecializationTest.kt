@@ -413,13 +413,74 @@ class PointerSpecializationTest {
         assertTrue("var n: Int" in out.bindingOf("p::N<int>"), out.bindingOf("p::N<int>"))
     }
 
-    // Only the specializations clang completed are attached from an instantiation's members:
-    // completing `G<int*>` because `G<int>`'s `next` names it would name `G<int**>`, and so on
-    // without end. (`G<int>` is reached outside the allow-list; the resolver's own bound on
-    // the same chain is #363's, below.)
+    // #362: `N<int>` is reached only through a pointer, and `N` has no partials, so clang never
+    // instantiated it and its `held` never named `M<int*>`, which bound the primary's `m`.
+    @Test
+    fun a_specialization_named_inside_a_pointer_only_instantiation_binds_its_partial() {
+        val out = generate("N<int> *np; Tm<float*> *ptr;")
+        assertPartial(out)
+        val m = out.bindingOf("p::M<int*>")
+        assertTrue("var k: Int" in m && "inner" in m && "var m" !in m, m)
+        assertTrue("var n: Int" in out.bindingOf("p::N<int>"), out.bindingOf("p::N<int>"))
+    }
+
+    // #362: clang never completes `X<int*>` when the partial names it only in a signature or a
+    // member typedef, yet the resolver binds it from either.
+    @Test
+    fun a_specialization_named_in_a_signature_or_typedef_of_another_binds_its_partial() {
+        for (member in listOf("X<T> *get();", "typedef X<T> inner_t;", "void set(X<T> &x);")) {
+            val decls = "template<class T> struct X { int m; };\n" +
+                "template<class T> struct X<T*> { $member int k; };\n"
+            val out = generate("X<int**> *xp; Tm<float*> *ptr;", decls)
+            assertPartial(out)
+            for (spec in listOf("p::X<int**>", "p::X<int*>")) {
+                val x = out.bindingOf(spec)
+                assertTrue("var k: Int" in x && "var m" !in x, x)
+            }
+        }
+    }
+
+    // Completing `V<NP>` after the parse passes a non-POD `NP` to a C variadic, so clang declares
+    // `__builtin_trap` for the call it turns into a trap, on the translation unit's scope, which
+    // the finished parse had freed.
+    @Test
+    fun an_instantiation_declaring_a_builtin_after_the_parse_completes() {
+        val decls = "struct NP { NP(const NP &); ~NP(); int i; };\n" +
+            "template<class T> struct V {\n" +
+            "  static char f(...); typedef decltype(f(*(T *)0)) t; int z;\n" +
+            "};\n"
+        val out = generate("V<NP> *np; Tm<float*> *ptr;", decls)
+        assertPartial(out)
+        assertTrue("var z: Int" in out.bindingOf("p::V<p::NP>"), out.bindingOf("p::V<p::NP>"))
+    }
+
+    // Reading an instantiation's signatures meets each parameter of an expanded pack, all under
+    // the pack's one name.
+    @Test
+    fun an_instantiation_with_an_expanded_parameter_pack_is_read() {
+        val decls = "template<class... Ts> struct Pk {\n" +
+            "  Pk(Ts &&...ts); void set(Ts... ts); int z;\n" +
+            "};\n"
+        val out = generate("Pk<int, long> *pk; Tm<float*> *ptr;", decls)
+        assertPartial(out)
+        assertTrue("var pk" in out.bindingOf("p::User"), out.bindingOf("p::User"))
+    }
+
+    // Completing a specialization an instantiation's members name need not terminate:
+    // `G<int>`'s `next` names `G<int*>`, whose `next` names `G<int**>`, and so on. Attaching
+    // stops expanding where a specialization grows from one it was reached through. (`G<int>`
+    // is reached outside the allow-list; the resolver's own bound on the same chain is #363's,
+    // below.)
     @Test
     fun a_template_whose_members_name_its_own_growing_specialization_terminates() {
-        for (next in listOf("G<T*> *next();", "G<T*> next();", "G<T*> *next;")) {
+        val members = listOf(
+            "G<T*> *next();",
+            "G<T*> next();",
+            "G<T*> *next;",
+            "void take(G<T*> &g);",
+            "typedef G<T*> next_t;"
+        )
+        for (next in members) {
             val decls = "template<class T> struct G { $next int g; };\n" +
                 "template<class T> struct G<T&> { int r; };\n" +
                 "struct Other { G<int> *gp; int x; };\n"
@@ -613,6 +674,19 @@ class PointerSpecializationTest {
         } finally {
             dir.rmR()
         }
+    }
+
+    // #362: the expansion stops at `GP<int**>`, but still attaches it to the partial it is
+    // built from, so the resolver sees it grow from `GP<int*>` in the same pattern and cuts it,
+    // rather than binding the primary's `g`.
+    @Test
+    fun a_growing_partial_chain_is_cut_in_its_own_pattern() {
+        val decls = "template<class T> struct GP { int g; };\n" +
+            "template<class T> struct GP<T*> { GP<T**> *next(); int k; };\n"
+        val out = generate("GP<int*> *gp; Tm<float*> *ptr;", decls)
+        assertGrowthCut(out, "p::GP<int**>", "p::GP<int*>")
+        val gp = out.bindingOf("p::GP<int*>")
+        assertTrue("var k: Int" in gp && "next" !in gp, gp)
     }
 
     // `F<int*>` is named by `F<int>`'s `up` with a grown argument, but it binds the partial, not

@@ -55,8 +55,10 @@ import com.monkopedia.krapper.generator.model.WrappedTU
 import com.monkopedia.krapper.generator.model.WrappedTemplate
 import com.monkopedia.krapper.generator.model.WrappedTemplateParam
 import com.monkopedia.krapper.generator.model.WrappedTypedef
+import com.monkopedia.krapper.generator.model.type.WrappedTemplateType
 import com.monkopedia.krapper.generator.model.type.WrappedType
 import com.monkopedia.krapper.generator.model.type.WrappedType.Companion.UNRESOLVABLE
+import com.monkopedia.krapper.generator.model.type.growsFrom
 import com.monkopedia.krapper.generator.resolvedmodel.MethodType
 import kotlinx.cinterop.MemScope
 import kppbridge.baseLocation
@@ -100,6 +102,17 @@ private fun CXXRecordDecl.definitionOrNull(): CXXRecordDecl? = when {
 private fun Decl.isFilteredMember(): Boolean = getAccess() == AccessSpecifier.AS_private ||
     getAccess() == AccessSpecifier.AS_protected ||
     asFunctionDecl()?.isDeleted() == true
+
+// #362: a specialization the walk or an instantiation's members named, and the specializations
+// it was reached through.
+private data class PendingSpecialization(
+    val type: WrappedTemplateType,
+    val spec: ClassTemplateSpecializationDecl,
+    val through: List<Reached>
+)
+
+// A specialization whose members are being read, and the identity of the pattern it binds from.
+private data class Reached(val type: WrappedTemplateType, val pattern: String)
 
 // Shared with TypeBuilder (the dependent-T WrappedTemplateRef must key on the SAME
 // identity string as the WrappedTemplateParam it refers to).
@@ -193,27 +206,35 @@ private class ModelBuilder(
     // a use can precede the template's definition). [patterns] holds each specialization
     // body built so far, by its decl's identity: a partial specialization is shared by every
     // specialization instantiated from it.
-    private val seenSpecializations = mutableSetOf<String>()
-    private val pendingSpecializations = ArrayDeque<Pair<String, ClassTemplateSpecializationDecl>>()
+    private val pendingSpecializations = ArrayDeque<PendingSpecialization>()
     private val patterns = mutableMapOf<String, WrappedTemplate>()
 
+    // #362: each specialization attached, by spelling, with the identity of the pattern it binds
+    // from (null when it does not resolve); those whose instantiated members have been read; and
+    // the chain of those the members being read were reached through (empty for the walk's own
+    // types).
+    private val attached = mutableMapOf<String, String?>()
+    private val expandedSpecializations = mutableSetOf<String>()
+    private var reachedThrough = emptyList<Reached>()
+    private val queued = mutableSetOf<Pair<String, List<Reached>>>()
+
     // Walk [context] into [tu], then attach every specialization pattern the walk met. A
-    // pattern's own member types can meet further specializations, so this drains until none
-    // is left.
+    // specialization's own member types can meet further specializations, so this drains until
+    // none is left.
     fun build(context: DeclContext, tu: WrappedTU) {
         onSpecialization = { spec, type ->
             val key = type.toString()
-            if ((!completedOnly || CXXRecordDecl(spec.ptr).hasDefinition()) &&
-                seenSpecializations.add(key)
-            ) {
-                pendingSpecializations.addLast(key to spec)
+            if (key !in expandedSpecializations && queued.add(key to reachedThrough)) {
+                pendingSpecializations.addLast(PendingSpecialization(type, spec, reachedThrough))
             }
         }
         try {
             addContextDecls(context, tu)
             while (pendingSpecializations.isNotEmpty()) {
-                val (key, spec) = pendingSpecializations.removeFirst()
-                attachSpecialization(key, spec)
+                val pending = pendingSpecializations.removeFirst()
+                val key = pending.type.toString()
+                val pattern = attached.getOrPut(key) { attachSpecialization(key, pending.spec) }
+                pattern?.let { expand(pending, it) }
             }
         } finally {
             onSpecialization = null
@@ -224,10 +245,11 @@ private class ModelBuilder(
     // primary pattern's: an explicit specialization's own body, or the partial specialization
     // clang instantiated it from, with the arguments clang deduced for that partial. Without
     // this the resolver substitutes into the primary pattern, binding members the
-    // specialization does not have.
-    private fun attachSpecialization(key: String, spec: ClassTemplateSpecializationDecl) {
-        val primary = spec.getSpecializedTemplate()
-            ?.let { templates[Decl(it.ptr).cppUsr()] } ?: return
+    // specialization does not have. Returns the identity of the pattern [spec] binds from, or
+    // null when it does not resolve.
+    private fun attachSpecialization(key: String, spec: ClassTemplateSpecializationDecl): String? {
+        val primaryDecl = spec.getSpecializedTemplate() ?: return null
+        val primary = templates[Decl(primaryDecl.ptr).cppUsr()] ?: return null
         // #341: clang leaves a specialization named only through a pointer or reference
         // uninstantiated, still naming the primary as its pattern. Instantiating it here,
         // after the walk, changes no declaration the walk read. One clang cannot complete
@@ -248,19 +270,12 @@ private class ModelBuilder(
                     "derives from or holds $template with arguments that grow without end)"
             )
         }
-        // #358: a pattern's member types are dependent (`M<T> inner` in `M<T*>`), so a
-        // specialization one names once substituted (`M<int*>` in `M<int**>`) never decoded in
-        // the walk and resolved from the primary. The instantiation names it concretely. (An
-        // explicit specialization's own body, walked as its pattern, already does.)
-        if (!spec.isExplicitSpecialization()) {
-            CXXRecordDecl(spec.ptr).definitionOrNull()?.let(::reportMemberSpecializations)
-        }
         val partial = partialPattern(spec)?.let { CXXRecordDecl(it.ptr) }
         val body = if (spec.isExplicitSpecialization()) {
             CXXRecordDecl(spec.ptr).definitionOrNull()
         } else {
             partial
-        } ?: return
+        } ?: return Decl(primaryDecl.ptr).cppUsr()
         val params = partial?.let { partialParameters(it) }?.let { TemplateParameterList(it.ptr) }
         val pattern = patterns.getOrPut(body.asDecl().cppUsr()) {
             WrappedTemplate(primary.name).also { pattern ->
@@ -276,18 +291,28 @@ private class ModelBuilder(
         }
         val args = params?.let { deducedTypeArgs(spec, it) }.orEmpty()
         primary.specializations[key] = TemplateSpecialization(pattern, args)
+        return body.asDecl().cppUsr()
     }
 
-    // While set, onSpecialization records only specializations clang has already completed.
-    private var completedOnly = false
-
-    // Decode the types of [record]'s bound bases and fields, so each specialization they name
-    // that clang has already completed reaches onSpecialization. Only those: attaching one
-    // instantiates nothing, so the drain stays within what clang instantiated. Completing the
-    // rest need not terminate: a `G<T*> *next` names `G<int*>`, whose `next` names `G<int**>`,
-    // each a fresh instantiation that clang's recursion depth limit never sees.
-    private fun reportMemberSpecializations(record: CXXRecordDecl) = with(memScope) {
-        completedOnly = true
+    // #358/#362: a pattern's member types are dependent (`M<T> inner` in `M<T*>`), so a
+    // specialization one names once substituted (`M<int*>` in `M<int**>`) never decoded in the
+    // walk and resolved from the primary. The instantiation names it concretely, so its bound
+    // bases, fields, signatures and typedefs are decoded here, reporting each specialization
+    // they name. (An explicit specialization's own body, walked as its pattern, already does.)
+    //
+    // Each one reported is instantiated in turn, which need not terminate: `G<int>`'s
+    // `G<T*> *next()` names `G<int*>`, whose `next` names `G<int**>`, and so on. So [pending] is
+    // not expanded where it grows from a specialization of the same pattern it was reached
+    // through, the resolver's own bound (#363): it stays attached, so the resolver sees it grow
+    // there too. By [growsFrom] every chain stops, and one expanded is never expanded again.
+    private fun expand(pending: PendingSpecialization, pattern: String) = with(memScope) {
+        val (type, spec, through) = pending
+        if (spec.isExplicitSpecialization()) return
+        if (through.any { it.pattern == pattern && type.growsFrom(it.type) }) return
+        val record = CXXRecordDecl(spec.ptr).definitionOrNull() ?: return
+        if (!expandedSpecializations.add(type.toString())) return
+        val outer = reachedThrough
+        reachedThrough = through + Reached(type, pattern)
         try {
             for (base in record.baseList()) {
                 if (base.getAccessSpecifier() == AccessSpecifier.AS_public) {
@@ -297,9 +322,19 @@ private class ModelBuilder(
             for (decl in record.asDeclContext().declList()) {
                 if (decl.isImplicit() || decl.isFilteredMember()) continue
                 decl.asFieldDecl()?.let { buildWrappedType(it.getType()) }
+                decl.asTypedefDeclOrNull()?.let { buildTypedefTargetType(it) }
+                // The signature's types alone: an instantiated pack (`Ts &&...ts`) repeats a
+                // parameter name, which a WrappedMethod cannot hold.
+                decl.asFunctionDecl()?.let { function ->
+                    buildWrappedType(function.getReturnType())
+                    for (i in 0u until function.getNumParams()) {
+                        function.getParamDecl(i)
+                            ?.let { buildWrappedType(ParmVarDecl(it.ptr).asValueDecl().getType()) }
+                    }
+                }
             }
         } finally {
-            completedOnly = false
+            reachedThrough = outer
         }
     }
 
@@ -310,10 +345,11 @@ private class ModelBuilder(
         key: String,
         spec: ClassTemplateSpecializationDecl,
         reason: String? = null
-    ) {
+    ): String? {
         val location = declLocation(Decl(spec.ptr))?.let(SourceLocation::parse)
         onInvalid(InvalidDecl(key, location, reason))
         primary.specializations[key] = TemplateSpecialization(null, emptyList())
+        return null
     }
 
     // The arguments clang deduced for [params] (a partial specialization's) when it
