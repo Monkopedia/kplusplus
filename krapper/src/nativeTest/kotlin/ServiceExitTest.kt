@@ -35,6 +35,7 @@ import com.monkopedia.ksrpc.toStub
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFails
+import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
@@ -54,6 +55,7 @@ import kotlinx.cinterop.set
 import kotlinx.cinterop.toKString
 import kotlinx.cinterop.value
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import platform.posix.SIGKILL
 import platform.posix.STDIN_FILENO
@@ -126,20 +128,26 @@ class ServiceExitTest {
     private fun assertExitsPromptlyAfter(session: suspend (KrapperService) -> Unit) {
         val child = spawnService()
         try {
-            runBlocking {
-                val env = ksrpcEnvironment(Json { serializersModule = resolvedSerializerModule }) {}
-                val connection =
-                    (posixFileReadChannel(child.stdout) to posixFileWriteChannel(child.stdin))
-                        .asConnection(env)
-                try {
-                    val krapper = connection.defaultChannel().toStub<KrapperService, String>()
-                    krapper.setLogger(SilentLogger)
-                    krapper.setConfig(CONFIG)
-                    session(krapper)
-                } finally {
-                    connection.close()
+            // #372: the session itself is bounded too, not just the exit wait below. A wedged
+            // call or close otherwise parks this test — and the whole nativeTest task — forever.
+            val finished = runBlocking {
+                withTimeoutOrNull(SESSION_BOUND) {
+                    val env =
+                        ksrpcEnvironment(Json { serializersModule = resolvedSerializerModule }) {}
+                    val connection =
+                        (posixFileReadChannel(child.stdout) to posixFileWriteChannel(child.stdin))
+                            .asConnection(env)
+                    try {
+                        val krapper = connection.defaultChannel().toStub<KrapperService, String>()
+                        krapper.setLogger(SilentLogger)
+                        krapper.setConfig(CONFIG)
+                        session(krapper)
+                    } finally {
+                        connection.close()
+                    }
                 }
             }
+            assertNotNull(finished, "the session against krapper -s did not end in $SESSION_BOUND")
             val status = child.awaitExit(EXIT_BOUND)
             assertEquals(0, status, "krapper -s status $EXIT_BOUND after close (null: running)")
         } finally {
@@ -232,6 +240,10 @@ class ServiceExitTest {
         // The plugin's backstop is 10s; well under a second is what "promptly" means here, and
         // 2s leaves a loaded CI box room without letting the old idle-until-killed pass.
         val EXIT_BOUND = 2.seconds
+
+        // A whole session takes well under a second; 60s is slack for a box running several
+        // builds at once while still failing in a minute rather than idling the suite (#372).
+        val SESSION_BOUND = 60.seconds
 
         val CONFIG = KrapperConfig(
             pkg = "p",
