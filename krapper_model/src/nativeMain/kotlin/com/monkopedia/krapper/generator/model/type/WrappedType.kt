@@ -89,35 +89,60 @@ abstract class WrappedType : WrappedElement() {
 
 /**
  * True when this type strictly grows from [earlier]: deleting nodes of this type's tree gives
- * [earlier] (`int` in `int*`, `G<int>` in `G<const int*>` or `G<G<int>>`), and the two differ.
- * By Kruskal's tree theorem every infinite sequence of types has a later one that grows from an
- * earlier one this way, so an expansion that stops where a type grows from one it is still
+ * [earlier] (`int` in `int*`, `G<int>` in `G<const int*>`, `G<G<int>>` or `G<int, int>`), and the
+ * two differ. By Kruskal's tree theorem every infinite sequence of types has a later one that grows
+ * from an earlier one this way, so an expansion that stops where a type grows from one it is still
  * expanding always terminates, with no depth limit to choose (#363).
  *
- * That needs the leaves, compared by spelling, drawn from a finite set. They are: names from
- * the translation unit, and every non-type template argument decodes to the one leaf
- * `unresolveable`. Decoding those values would break it (`C<0>`, `C<1>`, ... embed nothing
- * under equality), so it would need an order on the values or a bound on their depth.
+ * That needs two things. A node's arguments embed as an order-preserving subsequence of the
+ * other's, so arity is unbounded (#362: `G<int, Ts...>` grows a pack). And the labels come from a
+ * finite set: template and modifier labels and simple names come from the translation unit, a
+ * leaf spelled whole (a bare function pointer `void(*)(int)`) is a node of its tokens with every
+ * number one token, and every non-type template argument decodes to the one leaf `unresolveable`.
+ * Decoding those values would break it (`C<0>`, `C<1>`, ... embed nothing under equality), so it
+ * would need an order on the values or a bound on their depth.
  */
 fun WrappedType.growsFrom(earlier: WrappedType): Boolean =
-    toString() != earlier.toString() && earlier.embedsIn(this)
+    toString() != earlier.toString() && earlier.tree.embedsIn(tree)
 
-// Homeomorphic embedding: [other] has the same node with each subtree embedding in its
-// counterpart, or one of [other]'s subtrees embeds this whole type.
-private fun WrappedType.embedsIn(other: WrappedType): Boolean {
-    val (label, subtrees) = node
-    val (otherLabel, otherSubtrees) = other.node
-    return (
-        label == otherLabel && subtrees.size == otherSubtrees.size &&
-            subtrees.zip(otherSubtrees).all { (a, b) -> a.embedsIn(b) }
-        ) || otherSubtrees.any { embedsIn(it) }
+// A type as a tree for [growsFrom]: what distinguishes a node from others, and its subtrees.
+private class Node(val label: String, val children: List<Node> = emptyList())
+
+// Homeomorphic embedding: [other] has the same label with these children embedding in an
+// order-preserving subsequence of its own, or one of [other]'s subtrees embeds this whole node.
+private fun Node.embedsIn(other: Node): Boolean =
+    (label == other.label && children.embedInOrder(other.children)) ||
+        other.children.any { embedsIn(it) }
+
+// Matching each child to the first of [others] left that embeds it finds an embedding iff one
+// exists.
+private fun List<Node>.embedInOrder(others: List<Node>): Boolean {
+    var next = 0
+    for (other in others) if (next < size && this[next].embedsIn(other)) next++
+    return next == size
 }
 
-// This type as a tree node: what distinguishes it from other nodes, and its subtrees.
-private val WrappedType.node: Pair<String, List<WrappedType>>
+private val NAME = Regex("""[A-Za-z_]\w*(::[A-Za-z_]\w*)*( [A-Za-z_]\w*)*""")
+private val TOKEN = Regex("""[A-Za-z_]\w*|\d+|\S""")
+
+private val WrappedType.tree: Node
     get() = when (this) {
-        is WrappedModifiedType -> "_$modifier" to listOf(baseType)
-        is WrappedPrefixedType -> "$modifier _" to listOf(baseType)
-        is WrappedTemplateType -> "$baseType<>" to templateArgs
-        else -> toString() to emptyList()
+        is WrappedModifiedType -> Node("_$modifier", listOf(baseType.tree))
+
+        is WrappedPrefixedType -> Node("$modifier _", listOf(baseType.tree))
+
+        is WrappedTemplateType -> Node("$baseType<>", templateArgs.map { it.tree })
+
+        else -> toString().let { spelling ->
+            if (NAME.matches(spelling)) {
+                Node(spelling)
+            } else {
+                Node(
+                    "spelled",
+                    TOKEN.findAll(spelling).map {
+                        Node(if (it.value[0].isDigit()) "0" else it.value)
+                    }.toList()
+                )
+            }
+        }
     }

@@ -114,6 +114,13 @@ private data class PendingSpecialization(
 // A specialization whose members are being read, and the identity of the pattern it binds from.
 private data class Reached(val type: WrappedTemplateType, val pattern: String)
 
+/**
+ * #362: how many specializations, each named by the members of the one before, the parse reads
+ * through before it stops attaching. [growsFrom] already stops every such chain; this is the
+ * backstop should it miss one, so a hole there is a ledgered drop rather than a hang.
+ */
+internal var maxSpecializationDepth = 64
+
 // Shared with TypeBuilder (the dependent-T WrappedTemplateRef must key on the SAME
 // identity string as the WrappedTemplateParam it refers to).
 internal fun Decl.cppUsr(): String = "cpp:${canonical().getID()}"
@@ -233,7 +240,9 @@ private class ModelBuilder(
             while (pendingSpecializations.isNotEmpty()) {
                 val pending = pendingSpecializations.removeFirst()
                 val key = pending.type.toString()
-                val pattern = attached.getOrPut(key) { attachSpecialization(key, pending.spec) }
+                val pattern = attached.getOrPut(key) {
+                    attachSpecialization(key, pending.spec, pending.through.size)
+                }
                 pattern?.let { expand(pending, it) }
             }
         } finally {
@@ -246,10 +255,25 @@ private class ModelBuilder(
     // clang instantiated it from, with the arguments clang deduced for that partial. Without
     // this the resolver substitutes into the primary pattern, binding members the
     // specialization does not have. Returns the identity of the pattern [spec] binds from, or
-    // null when it does not resolve.
-    private fun attachSpecialization(key: String, spec: ClassTemplateSpecializationDecl): String? {
+    // null when it does not resolve. [depth] is the number of specializations it was reached
+    // through.
+    private fun attachSpecialization(
+        key: String,
+        spec: ClassTemplateSpecializationDecl,
+        depth: Int
+    ): String? {
         val primaryDecl = spec.getSpecializedTemplate() ?: return null
         val primary = templates[Decl(primaryDecl.ptr).cppUsr()] ?: return null
+        if (depth >= maxSpecializationDepth) {
+            return dropSpecialization(
+                primary,
+                key,
+                spec,
+                "specialization chain too deep: $key is named only through $depth " +
+                    "specializations, each named by the members of the one before, past the " +
+                    "parse's limit of $maxSpecializationDepth"
+            )
+        }
         // #341: clang leaves a specialization named only through a pointer or reference
         // uninstantiated, still naming the primary as its pattern. Instantiating it here,
         // after the walk, changes no declaration the walk read. One clang cannot complete

@@ -41,6 +41,28 @@ class GrowsFromTest {
         assertTrue(g(pointerTo(int), char).growsFrom(g(int, char)))
     }
 
+    // #362: arguments embed as an order-preserving subsequence, so a growing pack is growth.
+    @Test
+    fun a_type_grows_from_one_with_fewer_arguments_it_embeds_in_order() {
+        assertTrue(g(int, int).growsFrom(g(int)))
+        assertTrue(g(char, pointerTo(int), char).growsFrom(g(int, char)))
+        assertFalse(g(char, int).growsFrom(g(int, char)))
+    }
+
+    // #362: a leaf spelled whole embeds by its tokens, so a function pointer nesting its own
+    // argument grows, while one naming another type does not.
+    @Test
+    fun a_spelled_leaf_grows_from_the_tokens_it_contains() {
+        val fn = WrappedType("void (*)(int)")
+        assertTrue(fn.growsFrom(int))
+        assertTrue(g(WrappedType("void (*)(void (*)(int))")).growsFrom(g(fn)))
+        assertTrue(g(fn).growsFrom(g(int)))
+        assertFalse(g(WrappedType("void (*)(char)")).growsFrom(g(fn)))
+        // Every number is the same token, so a spelling that only counts up still grows: the
+        // labels stay finite, as they must for an expansion to stop.
+        assertTrue(WrappedType("int (*)[3]").growsFrom(WrappedType("int (*)[2]")))
+    }
+
     @Test
     fun a_type_does_not_grow_from_itself() {
         assertFalse(int.growsFrom(int))
@@ -54,7 +76,7 @@ class GrowsFromTest {
         assertFalse(g(int).growsFrom(g(pointerTo(int))))
         // A modifier embeds only as itself: `int&` is not in `int*`.
         assertFalse(pointerTo(int).growsFrom(referenceTo(int)))
-        // Arity differs, and no argument embeds the whole of `G<int, char>`.
+        // `G<int*>` has no subsequence of two arguments, and no argument embeds `G<int, char>`.
         assertFalse(g(pointerTo(int)).growsFrom(g(int, char)))
     }
 }

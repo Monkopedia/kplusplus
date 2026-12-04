@@ -430,11 +430,14 @@ inline int bindableState(clang::QualType type) {
 // points at the translation unit's: an instantiation that declares a builtin lazily (the
 // `__builtin_trap` call DefaultVariadicArgumentPromotion builds for a non-POD variadic argument)
 // pushes it onto that freed scope (#362). So a live scope for the translation unit stands in.
+// A builtin declared through it stays declared after the guard: it is in the translation unit's
+// DeclContext and in Sema's identifier resolver, like one the parse declared. Afterwards TUScope
+// is null rather than the freed pointer, so a use outside a guard fails plainly.
 class PostParseSema {
   public:
     explicit PostParseSema(clang::ASTUnit *unit)
         : sema(unit->getSema()), diags(unit->getDiagnostics()),
-          suppressed(diags.getSuppressAllDiagnostics()), tuScope(sema.TUScope),
+          suppressed(diags.getSuppressAllDiagnostics()),
           scope(nullptr, clang::Scope::DeclScope, diags) {
         scope.setEntity(sema.getASTContext().getTranslationUnitDecl());
         sema.TUScope = &scope;
@@ -442,14 +445,13 @@ class PostParseSema {
     }
     ~PostParseSema() {
         diags.setSuppressAllDiagnostics(suppressed);
-        sema.TUScope = tuScope;
+        sema.TUScope = nullptr;
     }
     clang::Sema &sema;
 
   private:
     clang::DiagnosticsEngine &diags;
     bool suppressed;
-    clang::Scope *tuScope;
     clang::Scope scope;
 };
 
@@ -460,12 +462,13 @@ class PostParseSema {
 // template without partials is instantiated too, so its members can be read: they may name a
 // specialization that does have them (`N<int>`'s `M<T*> held`). Only an undefined template
 // without partials is left alone, having nothing to instantiate. Diagnostics are suppressed
-// (Sema is asked, never required, to complete the type): a body clang cannot instantiate marks [spec] invalid instead of surfacing as an error in
-// the user's header. False when [spec] cannot be bound: it is invalid, however it got
-// instantiated (an earlier specialization's instantiation may have done it), or its own body
-// is missing -- the instantiation left it incomplete (ambiguous partials, or an undefined
-// primary no partial matches), or (#348) it is an explicit specialization declared but never
-// defined. An instantiation's body is its pattern's, so only those two are asked.
+// (Sema is asked, never required, to complete the type): a body clang cannot instantiate marks
+// [spec] invalid instead of surfacing as an error in the user's header. False when [spec] cannot
+// be bound: it is invalid, however it got instantiated (an earlier specialization's
+// instantiation may have done it), or its own body is missing -- the instantiation left it
+// incomplete (ambiguous partials, or an undefined primary no partial matches), or (#348) it is
+// an explicit specialization declared but never defined. An instantiation's body is its
+// pattern's, so only those two are asked.
 inline bool instantiateSpecialization(clang::ASTUnit *unit,
                                       clang::ClassTemplateSpecializationDecl *spec) {
     if (!spec) return true;
