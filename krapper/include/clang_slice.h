@@ -443,8 +443,9 @@ inline unsigned postParseTemplateDepth() { return 128; }
 // diagnostics suppressed clang does not stop at the depth limit, as the fatal error stops the
 // parse: it carries on to the limit, and a chain whose every level re-derives one non-dependent
 // base (`RB<T*> : Plain, RB<T**>`) costs about the cube of its depth, minutes at clang's 1024. A
-// chain cut at the cap is the one truncatedInstantiation reports, or leaves invalid a
-// specialization that holds it by value; reachedDepthLimit tells the latter from other failures.
+// chain cut at the cap is the one truncatedInstantiation reports, or leaves invalid every record
+// of the chain that holds it by value. The guard marks those (cutAtDepthLimit), so each one's
+// drop gives the limit as its reason, whichever of the chain was asked for first.
 class PostParseSema {
   public:
     explicit PostParseSema(clang::ASTUnit *unit)
@@ -462,6 +463,13 @@ class PostParseSema {
         probe = static_cast<DepthProbe *>(sema.TemplateInstCallbacks.back().get());
     }
     ~PostParseSema() {
+        if (reachedDepthLimit()) {
+            clang::ASTContext &context = sema.getASTContext();
+            for (clang::Decl *record : probe->instantiated)
+                if (record->isInvalidDecl() && !cutAtDepthLimit(record))
+                    record->addAttr(clang::AnnotateAttr::CreateImplicit(
+                        context, depthLimitMark, nullptr, 0));
+        }
         sema.TemplateInstCallbacks.pop_back();
         langOpts.InstantiationDepth = parseDepth;
         diags.setSuppressAllDiagnostics(suppressed);
@@ -469,21 +477,36 @@ class PostParseSema {
     }
     clang::Sema &sema;
 
-    // Whether an instantiation within the guard reached the depth limit: clang starts one while
-    // at most the limit are under way, so one beyond it used the whole allowance.
-    bool reachedDepthLimit() const {
-        return probe->deepest > langOpts.InstantiationDepth;
+    // Whether a guard left [record] invalid after an instantiation within it reached the limit.
+    static bool cutAtDepthLimit(const clang::Decl *record) {
+        for (const auto *mark : record->getCanonicalDecl()->specific_attrs<clang::AnnotateAttr>())
+            if (mark->getAnnotation() == depthLimitMark) return true;
+        return false;
     }
 
   private:
+    static constexpr const char *depthLimitMark = "kpp.template-depth-limit";
+
+    // Whether an instantiation within the guard reached the depth limit: clang starts one while
+    // at most the limit are under way, so one beyond it used the whole allowance. That one need
+    // not have tried to go deeper (a chain exactly one past the limit fits), so a record left
+    // invalid for another reason in the same guard is marked too; only the reason it is dropped
+    // with depends on it.
+    bool reachedDepthLimit() const { return probe->deepest > langOpts.InstantiationDepth; }
+
     struct DepthProbe : clang::TemplateInstantiationCallback {
         size_t deepest = 0;
+        // The records whose instantiation started, by their canonical decl.
+        llvm::SmallVector<clang::Decl *, 16> instantiated;
         void initialize(const clang::Sema &) override {}
         void finalize(const clang::Sema &) override {}
         void atTemplateBegin(const clang::Sema &sema,
-                             const clang::Sema::CodeSynthesisContext &) override {
+                             const clang::Sema::CodeSynthesisContext &context) override {
             deepest = std::max(deepest, sema.CodeSynthesisContexts.size() -
                                             sema.NonInstantiationEntries);
+            if (context.Kind == clang::Sema::CodeSynthesisContext::TemplateInstantiation &&
+                llvm::isa_and_nonnull<clang::CXXRecordDecl>(context.Entity))
+                instantiated.push_back(context.Entity->getCanonicalDecl());
         }
         void atTemplateEnd(const clang::Sema &,
                            const clang::Sema::CodeSynthesisContext &) override {}
@@ -495,6 +518,11 @@ class PostParseSema {
     unsigned parseDepth;
     DepthProbe *probe;
 };
+
+// Defined below, with truncatedInstantiation.
+inline bool anyInCompletion(const clang::CXXRecordDecl *from,
+                            llvm::function_ref<bool(const clang::CXXRecordDecl *)> visit,
+                            bool dependentOnly);
 
 // #341 BRIDGE: have clang instantiate [spec] when the parse never did, so partialPattern
 // reports the partial specialization clang's partial ordering picks for it. A specialization
@@ -509,14 +537,21 @@ class PostParseSema {
 // instantiation may have done it), or its own body is missing -- the instantiation left it
 // incomplete (ambiguous partials, or an undefined primary no partial matches), or (#348) it is
 // an explicit specialization declared but never defined. An instantiation's body is its
-// pattern's, so only those two are asked. Then 2 (#371) when this instantiation reached
-// postParseTemplateDepth (a by-value member growing without end, or a chain deeper than the
-// parse allows), 1 for any other reason.
+// pattern's, so only those two are asked. Then 2 (#371) when it was left invalid by an
+// instantiation that reached postParseTemplateDepth (a by-value member growing without end, or a
+// chain deeper than the parse allows), its own or an earlier one's, or holds such a record by
+// value; 1 for any other reason.
 inline int instantiateSpecialization(clang::ASTUnit *unit,
                                      clang::ClassTemplateSpecializationDecl *spec) {
     if (!spec) return 0;
     clang::QualType type = spec->getASTContext().getCanonicalTagType(spec);
-    bool tooDeep = false;
+    // It may be left invalid by a member or base an earlier instantiation left invalid there.
+    auto unbound = [&] {
+        return PostParseSema::cutAtDepthLimit(spec) ||
+                       anyInCompletion(spec, PostParseSema::cutAtDepthLimit, false)
+                   ? 2
+                   : 1;
+    };
     switch (spec->getSpecializationKind()) {
     case clang::TSK_Undeclared: {
         llvm::SmallVector<clang::ClassTemplatePartialSpecializationDecl *, 4> partials;
@@ -524,19 +559,16 @@ inline int instantiateSpecialization(clang::ASTUnit *unit,
         primary->getPartialSpecializations(partials);
         if ((partials.empty() && !primary->getTemplatedDecl()->hasDefinition()) || !unit ||
             !unit->hasSema())
-            return spec->isInvalidDecl() ? 1 : 0;
-        PostParseSema guard(unit);
-        guard.sema.isCompleteType(spec->getLocation(), type);
-        tooDeep = guard.reachedDepthLimit();
+            return spec->isInvalidDecl() ? unbound() : 0;
+        PostParseSema(unit).sema.isCompleteType(spec->getLocation(), type);
         break;
     }
     case clang::TSK_ExplicitSpecialization:
         break;
     default:
-        return spec->isInvalidDecl() ? 1 : 0;
+        return spec->isInvalidDecl() ? unbound() : 0;
     }
-    if (!spec->isInvalidDecl() && bindableState(type) == 0) return 0;
-    return tooDeep ? 2 : 1;
+    return !spec->isInvalidDecl() && bindableState(type) == 0 ? 0 : unbound();
 }
 
 // Whether [visit] holds for some record that completing [from] instantiates: [from], its bases

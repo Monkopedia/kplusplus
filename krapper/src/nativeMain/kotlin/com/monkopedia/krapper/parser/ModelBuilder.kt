@@ -283,15 +283,16 @@ private class ModelBuilder(
         when (instantiateSpecialization(unit, spec)) {
             0 -> {}
 
-            // #371: its completion reached the parse's recursion depth limit, which left it
-            // invalid (a by-value member past the limit is incomplete).
+            // #371: a completion that reached the parse's recursion depth limit left it invalid
+            // (a by-value member past the limit is incomplete).
             2 -> return dropSpecialization(
                 primary,
                 key,
                 spec,
                 "template recursion too deep: completing $key reaches the parse's recursion " +
                     "depth limit of ${postParseTemplateDepth()} (look for a template it derives " +
-                    "from or holds by value with arguments that grow without end)"
+                    "from or holds by value with arguments that grow without end, or nest " +
+                    "deeper than ${postParseTemplateDepth()})"
             )
 
             else -> return dropSpecialization(primary, key, spec)
@@ -309,7 +310,8 @@ private class ModelBuilder(
                     "specializations past the parse's recursion depth limit of " +
                     "${postParseTemplateDepth()}, so what it binds cannot be read (look for a " +
                     "partial specialization of $template that derives from or holds $template " +
-                    "with arguments that grow without end)"
+                    "with arguments that grow without end, or nest deeper than " +
+                    "${postParseTemplateDepth()})"
             )
         }
         val partial = partialPattern(spec)?.let { CXXRecordDecl(it.ptr) }

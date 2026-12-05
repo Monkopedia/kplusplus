@@ -332,15 +332,21 @@ class PointerSpecializationTest {
     // #371: a member held by value whose arguments grow never completes: past the parse's limit
     // it is incomplete, which leaves every specialization of the chain invalid. The reason says
     // the limit was reached, not that clang could not parse the header.
+    // Whichever is named first, the completion that reached the limit leaves the other invalid
+    // too, and both say so.
     @Test
-    fun a_member_growing_by_value_without_end_is_dropped_as_too_deep() {
+    fun a_member_growing_by_value_without_end_is_dropped_as_too_deep_in_either_order() {
         val decls = "template<class T> struct PV { int c; PV<T*> next; };\n"
-        val out = generateBounded("PV<int> *pv; Tm<float*> *ptr;", decls)
-        assertDropped(out, "p::PV<int>", "pv")
-        val reason = out.drops.single { it.symbol == "p::PV<int>" }.message
-        val expected = "template recursion too deep: completing p::PV<int> reaches the parse's " +
-            "recursion depth limit of ${postParseTemplateDepth()}"
-        assertTrue(expected in reason, reason)
+        for (user in listOf("PV<int> *a; PV<int*> *b;", "PV<int*> *b; PV<int> *a;")) {
+            val out = generateBounded("$user Tm<float*> *ptr;", decls)
+            for ((spec, field) in listOf("p::PV<int>" to "a", "p::PV<int*>" to "b")) {
+                assertDropped(out, spec, field)
+                val reason = out.drops.single { it.symbol == spec }.message
+                val expected = "template recursion too deep: completing $spec reaches the " +
+                    "parse's recursion depth limit of ${postParseTemplateDepth()}"
+                assertTrue(expected in reason, "$user: $reason")
+            }
+        }
     }
 
     // #371: a chain that ends, but deeper than the parse's limit, is cut there too. Past the
