@@ -28,6 +28,7 @@ import com.monkopedia.krapper.generator.codegen.File
 import com.monkopedia.krapper.parser.maxSpecializationDepth
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFails
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 import kotlinx.coroutines.runBlocking
@@ -616,17 +617,41 @@ class PointerSpecializationTest {
     }
 
     private fun assertDiamondChain(end: String, links: Int = 20) {
+        val out = diamondChain(end, links)
+        for (i in 1..links) {
+            assertGrowthCut(out, "p::Ds$i<int*>", "p::Ds$i<int>")
+            assertTrue("fun n(" in out.bindingOf("p::Dp$i"), out.bindingOf("p::Dp$i"))
+        }
+    }
+
+    // #373: a chain of diamonds whose end names each grown `A<int*>` directly, so every `A<int>`
+    // above it can still stop a path there. Searched through `A` before `B`, the end is met under
+    // all 2^n sets of them. Past its budget the run fails naming the cuts it left undecided,
+    // instead of hanging or binding them by guess.
+    @Test
+    fun a_growth_search_past_its_budget_fails_naming_the_undecided_cuts() {
+        val links = 16
+        val decls = (1..links + 1).joinToString("") { "struct N$it; struct B$it; " } + "\n" +
+            (1..links).joinToString("") { i ->
+                "template<class T> struct A$i { N${i + 1} *n(); A$i<T*> *g(); int s; };\n" +
+                    "struct N$i { A$i<int> *a(); B$i *b(); int n; };\n" +
+                    "struct B$i { N${i + 1} *n(); int p; };\n"
+            } + "struct N${links + 1} { " +
+            (1..links).joinToString(" ") { "A$it<int*> *x$it();" } + " };\n" +
+            "struct User { N1 *chain; int k; };\n"
+        val message = assertFails { runAlone(decls, write = false) }.message.orEmpty()
+        assertTrue("budget of 1000000 steps" in message, message)
+        assertTrue("could not decide whether p::A1<int*>, " in message, message)
+    }
+
+    private fun diamondChain(end: String, links: Int): Output {
         val decls = (1..links + 1).joinToString("") { "struct Dn$it; struct Dp$it; " } + "\n" +
             (1..links).joinToString("") { i ->
                 "template<class T> struct Ds$i { Dn${i + 1} *n(); Ds$i<T*> *g(); int s; };\n" +
                     "struct Dn$i { Ds$i<int> *a(); Dp$i *b(); int n; };\n" +
                     "struct Dp$i { Dn${i + 1} *n(); int p; };\n"
             } + "struct Dn${links + 1} { $end };\n"
-        val out = generate("Dn1 *chain; Tm<float*> *ptr;", decls)
-        for (i in 1..links) {
-            assertGrowthCut(out, "p::Ds$i<int*>", "p::Ds$i<int>")
-            assertTrue("fun n(" in out.bindingOf("p::Dp$i"), out.bindingOf("p::Dp$i"))
-        }
+        return generate("Dn1 *chain; Tm<float*> *ptr;", decls)
     }
 
     private fun assertSameBindings(outputs: List<Output>, vararg specs: String) {
