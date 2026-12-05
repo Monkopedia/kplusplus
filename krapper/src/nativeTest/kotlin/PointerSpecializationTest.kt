@@ -33,6 +33,8 @@ import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
+import kppbridge.postParseTemplateDepth
+import platform.posix.alarm
 
 /**
  * #341: a specialization reached under INCLUDE_MISSING only through a pointer or reference
@@ -300,6 +302,57 @@ class PointerSpecializationTest {
             val out = generate("${spec.removePrefix("p::")} *$field; Tm<float*> *ptr;")
             assertRecursionDropped(out, spec, field, template = "p::M")
         }
+    }
+
+    // #371: [generate], ended by SIGALRM should it stall, so the test fails rather than hangs.
+    private fun generateBounded(user: String, decls: String = ""): Output {
+        alarm(STALL_BOUND_SECONDS)
+        try {
+            return generate(user, decls)
+        } finally {
+            alarm(0u)
+        }
+    }
+
+    // #371: each level of `RB`'s chain re-derives the non-dependent `Plain`, which costs clang
+    // about the cube of the chain's depth: minutes at its own limit of 1024, which the parse ran
+    // to with diagnostics suppressed. The parse's lower limit cuts it in well under a second.
+    @Test
+    fun a_growing_chain_rederiving_a_plain_base_is_dropped_promptly() {
+        val decls = "struct Plain { int q; };\n" +
+            "template<class T> struct RB { int r; };\n" +
+            "template<class T> struct RB<T*> : Plain, RB<T**> { };\n"
+        assertRecursionDropped(
+            generateBounded("RB<int*> *rec; Tm<float*> *ptr;", decls),
+            "p::RB<int*>",
+            "rec"
+        )
+    }
+
+    // #371: a member held by value whose arguments grow never completes: past the parse's limit
+    // it is incomplete, which leaves every specialization of the chain invalid. The reason says
+    // the limit was reached, not that clang could not parse the header.
+    @Test
+    fun a_member_growing_by_value_without_end_is_dropped_as_too_deep() {
+        val decls = "template<class T> struct PV { int c; PV<T*> next; };\n"
+        val out = generateBounded("PV<int> *pv; Tm<float*> *ptr;", decls)
+        assertDropped(out, "p::PV<int>", "pv")
+        val reason = out.drops.single { it.symbol == "p::PV<int>" }.message
+        val expected = "template recursion too deep: completing p::PV<int> reaches the parse's " +
+            "recursion depth limit of ${postParseTemplateDepth()}"
+        assertTrue(expected in reason, reason)
+    }
+
+    // #371: a chain that ends, but deeper than the parse's limit, is cut there too. Past the
+    // limit clang falls back to the primary, so it drops with the limit as its reason rather
+    // than binding the primary's members.
+    @Test
+    fun a_shrinking_chain_deeper_than_the_parse_limit_is_dropped_not_misbound() {
+        val stars = "*".repeat(postParseTemplateDepth().toInt() + 8)
+        val out = generateBounded("D<int$stars> *deep; Tm<float*> *ptr;")
+        assertRecursionDropped(out, "p::D<int$stars>", "deep")
+        val reason = out.drops.single { it.symbol == "p::D<int$stars>" }.message
+        assertTrue("limit of ${postParseTemplateDepth()}" in reason, reason)
     }
 
     @Test
@@ -805,3 +858,6 @@ class PointerSpecializationTest {
         assertTrue("var e: Int" in d, d)
     }
 }
+
+/** #371: how long the parse of a growing chain may take before the test process is ended. */
+private const val STALL_BOUND_SECONDS = 60u

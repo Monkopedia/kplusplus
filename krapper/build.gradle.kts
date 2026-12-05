@@ -315,6 +315,8 @@ kplusplus {
         // #345: the specialization clang cut off at its recursion depth limit (Sema's
         // partial-specialization deduction is unbound).
         "kppbridge::truncatedInstantiation",
+        // #371: the recursion depth that instantiation is capped at, for the drop's reason.
+        "kppbridge::postParseTemplateDepth",
         // #340: whether a forcing parse's forced type can be bound, before its forcing
         // struct reaches the wrapper (Sema's completion state is unbound).
         "kppbridge::forcedTypeState",
