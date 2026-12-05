@@ -68,6 +68,7 @@ import kppbridge.defaultArgType
 import kppbridge.instantiateSpecialization
 import kppbridge.partialParameters
 import kppbridge.partialPattern
+import kppbridge.postParseTemplateDepth
 import kppbridge.qualifiedName
 import kppbridge.reachesRecoveredDecl
 import kppbridge.truncatedInstantiation
@@ -279,9 +280,26 @@ private class ModelBuilder(
         // after the walk, changes no declaration the walk read. One clang cannot complete
         // (invalid, ambiguous, or undefined) does not resolve, so its users drop rather than
         // bind the primary's members.
-        if (!instantiateSpecialization(unit, spec)) return dropSpecialization(primary, key, spec)
-        // #345: nor does one whose completion runs into clang's recursion depth limit, which
-        // the wrapper's compile fails on.
+        when (instantiateSpecialization(unit, spec)) {
+            0 -> {}
+
+            // #371: a completion that reached the parse's recursion depth limit left it invalid
+            // (a by-value member past the limit is incomplete).
+            2 -> return dropSpecialization(
+                primary,
+                key,
+                spec,
+                "template recursion too deep: completing $key reaches the parse's recursion " +
+                    "depth limit of ${postParseTemplateDepth()} (look for a template it derives " +
+                    "from or holds by value with arguments that grow without end, or nest " +
+                    "deeper than ${postParseTemplateDepth()})"
+            )
+
+            else -> return dropSpecialization(primary, key, spec)
+        }
+        // #345: nor does one whose completion runs into the recursion depth limit: past it
+        // clang falls back to the primary, and a chain that grows without end fails the
+        // wrapper's compile. (#371) The parse's limit is lower than clang's.
         truncatedInstantiation(unit, spec)?.let { cut ->
             val template = qualifiedName(cut.asNamedDecl())
             return dropSpecialization(
@@ -289,9 +307,11 @@ private class ModelBuilder(
                 key,
                 spec,
                 "template recursion too deep: completing $key instantiates $template " +
-                    "specializations past clang's recursion depth limit, so the wrapper " +
-                    "cannot compile it (look for a partial specialization of $template that " +
-                    "derives from or holds $template with arguments that grow without end)"
+                    "specializations past the parse's recursion depth limit of " +
+                    "${postParseTemplateDepth()}, so what it binds cannot be read (look for a " +
+                    "partial specialization of $template that derives from or holds $template " +
+                    "with arguments that grow without end, or nest deeper than " +
+                    "${postParseTemplateDepth()})"
             )
         }
         val partial = partialPattern(spec)?.let { CXXRecordDecl(it.ptr) }
