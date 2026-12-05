@@ -15,6 +15,9 @@
  */
 package com.monkopedia.krapper.generator
 
+import com.monkopedia.krapper.Diagnostic
+import com.monkopedia.krapper.DiagnosticPhase
+import com.monkopedia.krapper.Severity
 import com.monkopedia.krapper.generator.codegen.BasicAssignmentOperator
 import com.monkopedia.krapper.generator.codegen.NameHandler
 import com.monkopedia.krapper.generator.codegen.Namer
@@ -972,9 +975,14 @@ private fun ResolveContext.growthPairs(
  * avoiding forbidden pairs, Gabow, Maheshwari and Osterweil 1976), and this search is too: it can
  * take up to 2^n states at a class below which n distinct classes can each still stop a path
  * without being passed again, such as a class below a chain of n diamonds, one branch of each
- * through a growing specialization, that names each grown one directly. It is not bounded by a
- * budget, because where a budget runs out depends on the order the search meets classes in,
- * which is what the search exists to make irrelevant.
+ * through a growing specialization, that names each grown one directly.
+ *
+ * #373: so the search runs over sorted roots and edges and stops after [GROWTH_SEARCH_BUDGET]
+ * steps, a state entered plus each earlier state of its class it is compared with. Exhausting the
+ * budget fails the run with a diagnostic naming the cuts left undecided: binding them, or not, by
+ * whatever the search had met so far would depend on the order it met classes in. The steps are a
+ * function of the round's graph, so the same header trips at the same place; the round-1 graph is
+ * itself the first-path expansion, so near the limit member order can still move the trip.
  */
 private suspend fun ResolveTracker.pathsTo(
     cuts: Set<String>,
@@ -982,7 +990,8 @@ private suspend fun ResolveTracker.pathsTo(
     dead: Set<Pair<String, String>>
 ): Map<String, List<Expansion>> {
     val edges = resolvedClasses.keys.mapNotNull { expansions[it] }.associate { expansion ->
-        expansion.key to expansion.leafKeys().filter { it in cuts || it in resolvedClasses }
+        expansion.key to
+            expansion.leafKeys().filter { it in cuts || it in resolvedClasses }.sorted()
     }
     val namedBy = mutableMapOf<String, MutableList<String>>()
     edges.forEach { (key, names) ->
@@ -1005,10 +1014,14 @@ private suspend fun ResolveTracker.pathsTo(
     }
     val searched = mutableMapOf<String, MutableList<Set<String>>>()
     val found = mutableMapOf<String, List<Expansion>>()
+    var steps = 0L
     fun search(prefix: List<Expansion>, key: String, above: Set<String>) {
         val names = edges[key] ?: return
+        if (found.size == cuts.size) return
         val onPath = (above + key).intersect(relevant[key].orEmpty())
         val before = searched.getOrPut(key) { mutableListOf() }
+        steps += before.size + 1
+        if (steps > GROWTH_SEARCH_BUDGET) throw SearchExhausted()
         if (before.any { onPath.containsAll(it) }) return
         before += onPath
         val path = prefix + expansions.getValue(key)
@@ -1017,9 +1030,33 @@ private suspend fun ResolveTracker.pathsTo(
             if (next in cuts) found.getOrPut(next) { path } else search(path, next, onPath)
         }
     }
-    requested.forEach { search(emptyList(), it, emptySet()) }
+    try {
+        requested.sorted().forEach { search(emptyList(), it, emptySet()) }
+    } catch (_: SearchExhausted) {
+        val undecided = (cuts - found.keys).sorted()
+        val message = "INCLUDE_MISSING could not decide whether ${undecided.joinToString()} " +
+            "should bind: the search for a path from a requested class that reaches it without " +
+            "growing ran out of its budget of $GROWTH_SEARCH_BUDGET steps (#373). Deciding by " +
+            "what the search had met so far would depend on the order it met classes in, so " +
+            "the run stops. Narrow the classes requested"
+        Log.diagnostic(
+            Diagnostic(
+                Severity.ERROR,
+                message,
+                symbol = undecided.first(),
+                phase = DiagnosticPhase.RESOLVE
+            )
+        )
+        error(message)
+    }
     return found
 }
+
+// #373: the steps [pathsTo] may take in one round before it gives up: a few seconds' search,
+// against about a thousand for a 16-link diamond chain searched in the order it is linear in.
+private const val GROWTH_SEARCH_BUDGET = 1_000_000L
+
+private class SearchExhausted : RuntimeException()
 
 // Resolve [expansion]'s class again, under [path] (the classes it is named from, outermost
 // first) and a fresh mapping cache.
