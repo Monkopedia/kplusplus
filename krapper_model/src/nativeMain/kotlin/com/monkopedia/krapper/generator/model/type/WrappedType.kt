@@ -106,20 +106,29 @@ fun WrappedType.growsFrom(earlier: WrappedType): Boolean =
     toString() != earlier.toString() && earlier.tree.embedsIn(tree)
 
 // A type as a tree for [growsFrom]: what distinguishes a node from others, and its subtrees.
-private class Node(val label: String, val children: List<Node> = emptyList())
+internal class Node(val label: String, val children: List<Node> = emptyList())
 
 // Homeomorphic embedding: [other] has the same label with these children embedding in an
 // order-preserving subsequence of its own, or one of [other]'s subtrees embeds this whole node.
-private fun Node.embedsIn(other: Node): Boolean =
-    (label == other.label && children.embedInOrder(other.children)) ||
-        other.children.any { embedsIn(it) }
+// Each pair of nodes is decided once, and deciding one scans [other]'s children twice, so a check
+// costs O(|this|·|other|) pair lookups (#377): unmemoized it was exponential in nesting depth.
+internal fun Node.embedsIn(other: Node): Boolean = Embedding().embeds(this, other)
 
-// Matching each child to the first of [others] left that embeds it finds an embedding iff one
-// exists.
-private fun List<Node>.embedInOrder(others: List<Node>): Boolean {
-    var next = 0
-    for (other in others) if (next < size && this[next].embedsIn(other)) next++
-    return next == size
+private class Embedding {
+    private val known = HashMap<Pair<Node, Node>, Boolean>()
+
+    fun embeds(node: Node, other: Node): Boolean = known.getOrPut(node to other) {
+        (node.label == other.label && inOrder(node.children, other.children)) ||
+            other.children.any { embeds(node, it) }
+    }
+
+    // Matching each child to the first of [others] left that embeds it finds an embedding iff
+    // one exists.
+    private fun inOrder(nodes: List<Node>, others: List<Node>): Boolean {
+        var next = 0
+        for (other in others) if (next < nodes.size && embeds(nodes[next], other)) next++
+        return next == nodes.size
+    }
 }
 
 private val NAME = Regex("""[A-Za-z_]\w*(::[A-Za-z_]\w*)*( [A-Za-z_]\w*)*""")
