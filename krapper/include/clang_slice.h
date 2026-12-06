@@ -445,7 +445,10 @@ inline unsigned postParseTemplateDepth() { return 128; }
 // base (`RB<T*> : Plain, RB<T**>`) costs about the cube of its depth, minutes at clang's 1024. A
 // chain cut at the cap is the one truncatedInstantiation reports, or leaves invalid every record
 // of the chain that holds it by value. The guard marks those (cutAtDepthLimit), so each one's
-// drop gives the limit as its reason, whichever of the chain was asked for first.
+// drop gives the limit as its reason, whichever of the chain was asked for first. (#380) It marks
+// every record whose instantiation was under way when the limit was reached as well, valid or
+// not: clang leaves one valid that needs the chain only in an expression (`sizeof`, a
+// `static_assert`), and the wrapper's compile still fails on it.
 class PostParseSema {
   public:
     explicit PostParseSema(clang::ASTUnit *unit)
@@ -466,9 +469,12 @@ class PostParseSema {
         if (reachedDepthLimit()) {
             clang::ASTContext &context = sema.getASTContext();
             for (clang::Decl *record : probe->instantiated)
-                if (record->isInvalidDecl() && !cutAtDepthLimit(record))
-                    record->addAttr(clang::AnnotateAttr::CreateImplicit(
-                        context, depthLimitMark, nullptr, 0));
+                if ((record->isInvalidDecl() || probe->atLimit.contains(record)) &&
+                    !cutAtDepthLimit(record)) {
+                    mark(record);
+                    // The translation unit's mark says some record of it is cut.
+                    if (!anyCut(context)) mark(context.getTranslationUnitDecl());
+                }
         }
         sema.TemplateInstCallbacks.pop_back();
         langOpts.InstantiationDepth = parseDepth;
@@ -477,15 +483,27 @@ class PostParseSema {
     }
     clang::Sema &sema;
 
-    // Whether a guard left [record] invalid after an instantiation within it reached the limit.
+    // Whether a guard left [record] invalid after an instantiation within it reached the limit,
+    // or (#380) was instantiating it when one did.
     static bool cutAtDepthLimit(const clang::Decl *record) {
         for (const auto *mark : record->getCanonicalDecl()->specific_attrs<clang::AnnotateAttr>())
             if (mark->getAnnotation() == depthLimitMark) return true;
         return false;
     }
 
+    // Whether a guard has marked a record of [context]'s translation unit: until one has, no
+    // record of it is cut, and the search for one can be skipped.
+    static bool anyCut(const clang::ASTContext &context) {
+        return cutAtDepthLimit(context.getTranslationUnitDecl());
+    }
+
   private:
     static constexpr const char *depthLimitMark = "kpp.template-depth-limit";
+
+    void mark(clang::Decl *decl) {
+        decl->addAttr(clang::AnnotateAttr::CreateImplicit(sema.getASTContext(), depthLimitMark,
+                                                          nullptr, 0));
+    }
 
     // Whether an instantiation within the guard reached the depth limit: clang starts one while
     // at most the limit are under way, so one beyond it used the whole allowance. That one need
@@ -498,15 +516,24 @@ class PostParseSema {
         size_t deepest = 0;
         // The records whose instantiation started, by their canonical decl.
         llvm::SmallVector<clang::Decl *, 16> instantiated;
+        // (#380) Those under way when an instantiation reached the limit.
+        llvm::SmallPtrSet<clang::Decl *, 16> atLimit;
         void initialize(const clang::Sema &) override {}
         void finalize(const clang::Sema &) override {}
         void atTemplateBegin(const clang::Sema &sema,
                              const clang::Sema::CodeSynthesisContext &context) override {
-            deepest = std::max(deepest, sema.CodeSynthesisContexts.size() -
-                                            sema.NonInstantiationEntries);
-            if (context.Kind == clang::Sema::CodeSynthesisContext::TemplateInstantiation &&
-                llvm::isa_and_nonnull<clang::CXXRecordDecl>(context.Entity))
+            size_t depth = sema.CodeSynthesisContexts.size() - sema.NonInstantiationEntries;
+            deepest = std::max(deepest, depth);
+            if (depth > sema.getLangOpts().InstantiationDepth)
+                for (const auto &active : sema.CodeSynthesisContexts)
+                    if (isRecordInstantiation(active))
+                        atLimit.insert(active.Entity->getCanonicalDecl());
+            if (isRecordInstantiation(context))
                 instantiated.push_back(context.Entity->getCanonicalDecl());
+        }
+        static bool isRecordInstantiation(const clang::Sema::CodeSynthesisContext &context) {
+            return context.Kind == clang::Sema::CodeSynthesisContext::TemplateInstantiation &&
+                   llvm::isa_and_nonnull<clang::CXXRecordDecl>(context.Entity);
         }
         void atTemplateEnd(const clang::Sema &,
                            const clang::Sema::CodeSynthesisContext &) override {}
@@ -524,6 +551,111 @@ inline bool anyInCompletion(const clang::CXXRecordDecl *from,
                             llvm::function_ref<bool(const clang::CXXRecordDecl *)> visit,
                             bool dependentOnly);
 
+namespace detail {
+// The walk behind needsCut (#380): a use among a record's own declarations, attributes included,
+// of a record cut at the depth limit, by value (not through a pointer or reference): the operand
+// of `sizeof`, `alignof`, `alignas` or a builtin type trait, the object of a member access, a
+// temporary, or a template argument. An argument counts whatever the template does with it: the
+// trait or function behind `is_trivially_copyable<PV<T>>::value` or `szf<PV<T>>()` was
+// instantiated against the cut record's placeholder size as cleanly as a direct `sizeof`, and
+// what it needs is not visible from here. That drops a `Box<PV<T>>` that would only hold a
+// pointer, but only once a guard cut `PV<int>`. A member function's body is not instantiated
+// with its class (#383: the wrapper may instantiate one), nor is a nested class, so of the one
+// only the signature is walked and of the other nothing.
+class CutUseFinder : public clang::RecursiveASTVisitor<CutUseFinder> {
+  public:
+    bool found = false;
+
+    bool TraverseDecl(clang::Decl *decl) {
+        if (llvm::isa_and_nonnull<clang::CXXRecordDecl>(decl)) return true;
+        if (auto *function = llvm::dyn_cast_or_null<clang::FunctionDecl>(decl)) {
+            clang::TypeSourceInfo *info = function->getTypeSourceInfo();
+            return !info || TraverseTypeLoc(info->getTypeLoc());
+        }
+        return RecursiveASTVisitor::TraverseDecl(decl);
+    }
+
+    bool VisitUnaryExprOrTypeTraitExpr(clang::UnaryExprOrTypeTraitExpr *expr) {
+        return check(expr->getTypeOfArgument());
+    }
+
+    bool VisitTypeTraitExpr(clang::TypeTraitExpr *expr) {
+        return llvm::all_of(expr->getArgs(),
+                            [&](clang::TypeSourceInfo *arg) { return check(arg->getType()); });
+    }
+
+    bool VisitMemberExpr(clang::MemberExpr *expr) {
+        clang::QualType base = expr->getBase()->getType();
+        return check(expr->isArrow() ? base->getPointeeType() : base);
+    }
+
+    bool VisitExpr(clang::Expr *expr) { return !expr->isPRValue() || check(expr->getType()); }
+
+    bool VisitAlignedAttr(clang::AlignedAttr *attr) {
+        if (attr->isAlignmentExpr()) return TraverseStmt(attr->getAlignmentExpr());
+        clang::TypeSourceInfo *type = attr->getAlignmentType();
+        return !type || check(type->getType());
+    }
+
+    // A class template's arguments, sugared (`is_trivially_copyable<PV<int>>` as written) or not.
+    bool VisitTemplateSpecializationType(clang::TemplateSpecializationType *type) {
+        return checkArguments(type->template_arguments());
+    }
+
+    bool VisitRecordType(clang::RecordType *type) {
+        const auto *spec =
+            llvm::dyn_cast<clang::ClassTemplateSpecializationDecl>(type->getDecl());
+        return !spec || checkArguments(spec->getTemplateArgs().asArray());
+    }
+
+    // A function or variable template's, written or deduced (`szf<PV<int>>()`,
+    // `is_trivially_copyable_v<PV<int>>`).
+    bool VisitDeclRefExpr(clang::DeclRefExpr *expr) {
+        clang::ValueDecl *decl = expr->getDecl();
+        if (const auto *function = llvm::dyn_cast<clang::FunctionDecl>(decl))
+            if (const clang::TemplateArgumentList *args = function->getTemplateSpecializationArgs())
+                return checkArguments(args->asArray());
+        if (const auto *variable = llvm::dyn_cast<clang::VarTemplateSpecializationDecl>(decl))
+            return checkArguments(variable->getTemplateArgs().asArray());
+        return true;
+    }
+
+  private:
+    bool check(clang::QualType type) {
+        const auto *record =
+            type.isNull() ? nullptr : type->getBaseElementTypeUnsafe()->getAsCXXRecordDecl();
+        if (record && PostParseSema::cutAtDepthLimit(record)) found = true;
+        return !found; // false aborts the traversal: one use is the answer
+    }
+
+    bool checkArguments(llvm::ArrayRef<clang::TemplateArgument> args) {
+        return llvm::all_of(args, [&](const clang::TemplateArgument &arg) {
+            if (arg.getKind() == clang::TemplateArgument::Pack)
+                return checkArguments(arg.pack_elements());
+            return arg.getKind() != clang::TemplateArgument::Type || check(arg.getAsType());
+        });
+    }
+};
+} // namespace detail
+
+// #380: whether [record] is cut at the depth limit, or its own declarations or attributes use a
+// cut record by value (CutUseFinder). Clang reads the size of an invalid record as a placeholder
+// rather than failing, so once an earlier guard cut `PV<int>`, `Sz<int>`'s
+// `int a[sizeof(PV<T>)]` or `Sa<int>`'s `static_assert(sizeof(PV<T>) > 0)` instantiates
+// cleanly; the wrapper's compile completes `PV<int>` afresh and fails.
+inline bool needsCut(const clang::CXXRecordDecl *record) {
+    if (PostParseSema::cutAtDepthLimit(record)) return true;
+    detail::CutUseFinder finder;
+    for (clang::Attr *attr : record->attrs())
+        if (!finder.TraverseAttr(attr)) return true;
+    for (const clang::CXXBaseSpecifier &base : record->bases())
+        if (clang::TypeSourceInfo *info = base.getTypeSourceInfo())
+            if (!finder.TraverseTypeLoc(info->getTypeLoc())) return true;
+    for (clang::Decl *member : record->decls())
+        if (!finder.TraverseDecl(member)) return true;
+    return false;
+}
+
 // #341 BRIDGE: have clang instantiate [spec] when the parse never did, so partialPattern
 // reports the partial specialization clang's partial ordering picks for it. A specialization
 // named only through a pointer or reference (`Tm<float*> *`) is left uninstantiated, and an
@@ -537,20 +669,18 @@ inline bool anyInCompletion(const clang::CXXRecordDecl *from,
 // instantiation may have done it), or its own body is missing -- the instantiation left it
 // incomplete (ambiguous partials, or an undefined primary no partial matches), or (#348) it is
 // an explicit specialization declared but never defined. An instantiation's body is its
-// pattern's, so only those two are asked. Then 2 (#371) when it was left invalid by an
-// instantiation that reached postParseTemplateDepth (a by-value member growing without end, or a
-// chain deeper than the parse allows), its own or an earlier one's, or holds such a record by
-// value; 1 for any other reason.
+// pattern's, so only those two are asked. Then 2 (#371), bindable or not, when an instantiation
+// that reached postParseTemplateDepth (a by-value member growing without end, or a chain deeper
+// than the parse allows), its own or an earlier one's, cut it or a record its completion holds,
+// or (#380) one they need complete (needsCut); 1 for any other reason.
 inline int instantiateSpecialization(clang::ASTUnit *unit,
                                      clang::ClassTemplateSpecializationDecl *spec) {
     if (!spec) return 0;
     clang::QualType type = spec->getASTContext().getCanonicalTagType(spec);
-    // It may be left invalid by a member or base an earlier instantiation left invalid there.
-    auto unbound = [&] {
-        return PostParseSema::cutAtDepthLimit(spec) ||
-                       anyInCompletion(spec, PostParseSema::cutAtDepthLimit, false)
-                   ? 2
-                   : 1;
+    auto state = [&](bool bindable) {
+        if (PostParseSema::anyCut(spec->getASTContext()) && anyInCompletion(spec, needsCut, false))
+            return 2;
+        return bindable ? 0 : 1;
     };
     switch (spec->getSpecializationKind()) {
     case clang::TSK_Undeclared: {
@@ -559,16 +689,16 @@ inline int instantiateSpecialization(clang::ASTUnit *unit,
         primary->getPartialSpecializations(partials);
         if ((partials.empty() && !primary->getTemplatedDecl()->hasDefinition()) || !unit ||
             !unit->hasSema())
-            return spec->isInvalidDecl() ? unbound() : 0;
+            return state(!spec->isInvalidDecl());
         PostParseSema(unit).sema.isCompleteType(spec->getLocation(), type);
         break;
     }
     case clang::TSK_ExplicitSpecialization:
         break;
     default:
-        return spec->isInvalidDecl() ? unbound() : 0;
+        return state(!spec->isInvalidDecl());
     }
-    return !spec->isInvalidDecl() && bindableState(type) == 0 ? 0 : unbound();
+    return state(!spec->isInvalidDecl() && bindableState(type) == 0);
 }
 
 // Whether [visit] holds for some record that completing [from] instantiates: [from], its bases
