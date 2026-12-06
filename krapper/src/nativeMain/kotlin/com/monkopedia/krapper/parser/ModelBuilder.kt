@@ -280,23 +280,8 @@ private class ModelBuilder(
         // after the walk, changes no declaration the walk read. One clang cannot complete
         // (invalid, ambiguous, or undefined) does not resolve, so its users drop rather than
         // bind the primary's members.
-        when (instantiateSpecialization(unit, spec)) {
-            0 -> {}
-
-            // #371: a completion that reached the parse's recursion depth limit left it invalid
-            // (a by-value member past the limit is incomplete).
-            2 -> return dropSpecialization(
-                primary,
-                key,
-                spec,
-                "template recursion too deep: completing $key reaches the parse's recursion " +
-                    "depth limit of ${postParseTemplateDepth()} (look for a template it derives " +
-                    "from or holds by value with arguments that grow without end, or nest " +
-                    "deeper than ${postParseTemplateDepth()})"
-            )
-
-            else -> return dropSpecialization(primary, key, spec)
-        }
+        val state = instantiateSpecialization(unit, spec)
+        if (state == 1) return dropSpecialization(primary, key, spec)
         // #345: nor does one whose completion runs into the recursion depth limit: past it
         // clang falls back to the primary, and a chain that grows without end fails the
         // wrapper's compile. (#371) The parse's limit is lower than clang's.
@@ -312,6 +297,20 @@ private class ModelBuilder(
                     "partial specialization of $template that derives from or holds $template " +
                     "with arguments that grow without end, or nest deeper than " +
                     "${postParseTemplateDepth()})"
+            )
+        }
+        // #371: a completion reached the parse's recursion depth limit, and no partial it fell
+        // back from says where: a by-value member past the limit is incomplete, or (#380) one
+        // valid to clang still needs the chain complete (a `sizeof` or `static_assert`).
+        if (state == 2) {
+            return dropSpecialization(
+                primary,
+                key,
+                spec,
+                "template recursion too deep: completing $key reaches the parse's recursion " +
+                    "depth limit of ${postParseTemplateDepth()} (look for a template it derives " +
+                    "from, holds by value or takes the size of with arguments that grow without " +
+                    "end, or nest deeper than ${postParseTemplateDepth()})"
             )
         }
         val partial = partialPattern(spec)?.let { CXXRecordDecl(it.ptr) }

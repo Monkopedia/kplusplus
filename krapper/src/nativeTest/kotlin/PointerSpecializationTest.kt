@@ -349,6 +349,41 @@ class PointerSpecializationTest {
         }
     }
 
+    // #380: a specialization that needs such a chain complete only in an expression (`sizeof`
+    // in a member's type, a `static_assert`), not through a base or a by-value member, is no
+    // more bindable: the wrapper's compile completes the chain and fails on clang's limit. Clang
+    // leaves it valid (a `static_assert` whose condition fails to instantiate is skipped, and
+    // `sizeof` of the chain's already invalid head is not an error), so it drops with the limit
+    // as its reason too, whichever of it and the chain is named first.
+    private fun assertSizingDropped(sizer: String) {
+        val decls = "template<class T> struct PV { int c; PV<T*> next; };\n" +
+            "template<class T> struct Sz { int a[sizeof(PV<T>)]; int o; };\n" +
+            "template<class T> struct Sa { static_assert(sizeof(PV<T>) > 0, \"x\"); int s; };\n" +
+            "template<class T> struct Ya { Sa<T> s; int y; };\n"
+        for (user in listOf("$sizer<int> *o; PV<int> *a;", "PV<int> *a; $sizer<int> *o;")) {
+            val out = generateBounded("$user Tm<float*> *ptr;", decls)
+            for ((spec, field) in listOf("p::PV<int>" to "a", "p::$sizer<int>" to "o")) {
+                assertDropped(out, spec, field)
+                val reason = out.drops.single { it.symbol == spec }.message
+                val expected = "template recursion too deep: completing $spec reaches the " +
+                    "parse's recursion depth limit of ${postParseTemplateDepth()}"
+                assertTrue(expected in reason, "$user: $reason")
+            }
+        }
+    }
+
+    @Test
+    fun a_member_sized_by_a_chain_growing_without_end_is_dropped_in_either_order() =
+        assertSizingDropped("Sz")
+
+    @Test
+    fun a_static_assert_on_a_chain_growing_without_end_is_dropped_in_either_order() =
+        assertSizingDropped("Sa")
+
+    // Its holder (`Ya<int>`'s by-value `Sa<int>`) drops with it.
+    @Test
+    fun a_holder_of_such_a_static_assert_is_dropped_in_either_order() = assertSizingDropped("Ya")
+
     // #371: a chain that ends, but deeper than the parse's limit, is cut there too. Past the
     // limit clang falls back to the primary, so it drops with the limit as its reason rather
     // than binding the primary's members.
@@ -737,17 +772,23 @@ class PointerSpecializationTest {
     }
 
     // The same closure through a by-value field: `P<int>`'s `next` names `P<int*>`, and so on.
-    // Resolving now finishes; clang cannot instantiate `P<int>` itself (its depth limit), so
-    // only the resolve is run here (#368 tracks dropping it before the wrapper compile).
+    // Resolving now finishes, and clang cannot complete `P<int>` within the parse's depth limit,
+    // so (#368) it drops at parse with the limit as its reason, `User::x` with it, before the
+    // wrapper's compile could fail on it.
     @Test
-    fun a_field_holding_its_own_growing_template_by_value_resolves() {
-        runAlone(
+    fun a_field_holding_its_own_growing_template_by_value_is_dropped_as_too_deep() {
+        val drops = runAlone(
             "template<class T> struct C { int c; };\n" +
                 "template<class T> struct C<T*> { int d; };\n" +
                 "template<class T> struct P { C<T*> c; P<T*> next; };\n" +
-                "struct User { P<int> *x; int k; };\n",
-            write = false
+                "struct User { P<int> *x; int k; };\n"
         )
+        val spec = drops.single { it.symbol == "p::P<int>" }
+        assertEquals(DiagnosticPhase.PARSE, spec.phase)
+        val expected = "template recursion too deep: completing p::P<int> reaches the parse's " +
+            "recursion depth limit of ${postParseTemplateDepth()}"
+        assertTrue(expected in spec.message, spec.message)
+        assertTrue(drops.any { it.symbol == "x: p::P<int>*" }, "$drops")
     }
 
     // Runs [decls] alone (the fixture's deliberately broken templates left out) under
