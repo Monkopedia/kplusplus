@@ -57,7 +57,8 @@ class PointerSpecializationTest {
             ?: error("no single binding of $spec in ${kotlin.keys}")
     }
 
-    private fun header(user: String, decls: String) = "#pragma once\n" +
+    private fun header(user: String, decls: String, include: String) = "#pragma once\n" +
+        include +
         "namespace b { struct X { int i; }; }\n" +
         "namespace p {\n" +
         "template<class T> struct Tm { int v; int get() const { return v; } };\n" +
@@ -108,10 +109,10 @@ class PointerSpecializationTest {
         "struct User { $user };\n" +
         "}\n"
 
-    private fun generate(user: String, decls: String = ""): Output = runBlocking {
+    private fun generate(user: String, decls: String = "", include: String = "") = runBlocking {
         val dir = File.createTempDir("krapper_pointer_specialization")
         try {
-            val headerFile = File(dir, "p.h").also { it.writeText(header(user, decls)) }
+            val headerFile = File(dir, "p.h").also { it.writeText(header(user, decls, include)) }
             val out = File(dir, "out")
             val service = KrapperServiceImpl()
             service.setConfig(
@@ -305,10 +306,10 @@ class PointerSpecializationTest {
     }
 
     // #371: [generate], ended by SIGALRM should it stall, so the test fails rather than hangs.
-    private fun generateBounded(user: String, decls: String = ""): Output {
+    private fun generateBounded(user: String, decls: String = "", include: String = ""): Output {
         alarm(STALL_BOUND_SECONDS)
         try {
-            return generate(user, decls)
+            return generate(user, decls, include)
         } finally {
             alarm(0u)
         }
@@ -349,19 +350,31 @@ class PointerSpecializationTest {
         }
     }
 
-    // #380: a specialization that needs such a chain complete only in an expression (`sizeof`
-    // in a member's type, a `static_assert`), not through a base or a by-value member, is no
-    // more bindable: the wrapper's compile completes the chain and fails on clang's limit. Clang
-    // leaves it valid (a `static_assert` whose condition fails to instantiate is skipped, and
-    // `sizeof` of the chain's already invalid head is not an error), so it drops with the limit
-    // as its reason too, whichever of it and the chain is named first.
+    // #380: a specialization that needs such a chain complete only in an expression or an
+    // attribute (`sizeof` in a member's type, a `static_assert`, a trait or function template
+    // taking it by value, `alignas`), not through a base or a by-value member, is no more
+    // bindable: the wrapper's compile completes the chain and fails on clang's limit. Clang leaves
+    // it valid (a `static_assert` whose condition fails to instantiate is skipped, and `sizeof`
+    // of the chain's already invalid head is not an error), so it drops with the limit as its
+    // reason too, whichever of it and the chain is named first.
     private fun assertSizingDropped(sizer: String) {
         val decls = "template<class T> struct PV { int c; PV<T*> next; };\n" +
             "template<class T> struct Sz { int a[sizeof(PV<T>)]; int o; };\n" +
             "template<class T> struct Sa { static_assert(sizeof(PV<T>) > 0, \"x\"); int s; };\n" +
-            "template<class T> struct Ya { Sa<T> s; int y; };\n"
+            "template<class T> struct Ya { Sa<T> s; int y; };\n" +
+            "template<class T> struct Tt {\n" +
+            "  static_assert(std::is_trivially_copyable<PV<T>>::value, \"x\"); int t; };\n" +
+            // The parse is C++14: no `std::is_trivially_copyable_v`.
+            "template<class U> constexpr bool triv_v = std::is_trivially_copyable<U>::value;\n" +
+            "template<class T> struct Tv { static_assert(triv_v<PV<T>>, \"x\"); int t; };\n" +
+            "template<class U> struct SizeOf { static constexpr int value = sizeof(U); };\n" +
+            "template<class T> struct Zs { int a[SizeOf<PV<T>>::value]; int z; };\n" +
+            "template<class U> constexpr int szf() { return sizeof(U); }\n" +
+            "template<class T> struct Zf { int a[szf<PV<T>>()]; int z; };\n" +
+            "template<class T> struct Am { alignas(PV<T>) char buf[4]; int m; };\n" +
+            "template<class T> struct alignas(PV<T>) Ar { int r; };\n"
         for (user in listOf("$sizer<int> *o; PV<int> *a;", "PV<int> *a; $sizer<int> *o;")) {
-            val out = generateBounded("$user Tm<float*> *ptr;", decls)
+            val out = generateBounded("$user Tm<float*> *ptr;", decls, "#include <type_traits>\n")
             for ((spec, field) in listOf("p::PV<int>" to "a", "p::$sizer<int>" to "o")) {
                 assertDropped(out, spec, field)
                 val reason = out.drops.single { it.symbol == spec }.message
@@ -383,6 +396,30 @@ class PointerSpecializationTest {
     // Its holder (`Ya<int>`'s by-value `Sa<int>`) drops with it.
     @Test
     fun a_holder_of_such_a_static_assert_is_dropped_in_either_order() = assertSizingDropped("Ya")
+
+    // The trait, struct or function doing the `sizeof` is instantiated against the cut record
+    // without error, so its argument is what says the chain is needed.
+    @Test
+    fun a_static_assert_on_a_trait_of_such_a_chain_is_dropped_in_either_order() =
+        assertSizingDropped("Tt")
+
+    @Test
+    fun a_static_assert_on_a_variable_trait_of_such_a_chain_is_dropped_in_either_order() =
+        assertSizingDropped("Tv")
+
+    @Test
+    fun a_member_sized_by_a_trait_struct_of_such_a_chain_is_dropped_in_either_order() =
+        assertSizingDropped("Zs")
+
+    @Test
+    fun a_member_sized_by_a_constexpr_function_of_such_a_chain_is_dropped_in_either_order() =
+        assertSizingDropped("Zf")
+
+    @Test
+    fun a_member_aligned_as_such_a_chain_is_dropped_in_either_order() = assertSizingDropped("Am")
+
+    @Test
+    fun a_record_aligned_as_such_a_chain_is_dropped_in_either_order() = assertSizingDropped("Ar")
 
     // #371: a chain that ends, but deeper than the parse's limit, is cut there too. Past the
     // limit clang falls back to the primary, so it drops with the limit as its reason rather

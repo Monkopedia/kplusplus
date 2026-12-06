@@ -471,9 +471,9 @@ class PostParseSema {
             for (clang::Decl *record : probe->instantiated)
                 if ((record->isInvalidDecl() || probe->atLimit.contains(record)) &&
                     !cutAtDepthLimit(record)) {
-                    record->addAttr(clang::AnnotateAttr::CreateImplicit(
-                        context, depthLimitMark, nullptr, 0));
-                    anyCut = true;
+                    mark(record);
+                    // The translation unit's mark says some record of it is cut.
+                    if (!anyCut(context)) mark(context.getTranslationUnitDecl());
                 }
         }
         sema.TemplateInstCallbacks.pop_back();
@@ -491,12 +491,19 @@ class PostParseSema {
         return false;
     }
 
-    // Whether any guard, in any translation unit of this process, has marked a record: until
-    // one has, no record is cut, and the search for one can be skipped.
-    static inline bool anyCut = false;
+    // Whether a guard has marked a record of [context]'s translation unit: until one has, no
+    // record of it is cut, and the search for one can be skipped.
+    static bool anyCut(const clang::ASTContext &context) {
+        return cutAtDepthLimit(context.getTranslationUnitDecl());
+    }
 
   private:
     static constexpr const char *depthLimitMark = "kpp.template-depth-limit";
+
+    void mark(clang::Decl *decl) {
+        decl->addAttr(clang::AnnotateAttr::CreateImplicit(sema.getASTContext(), depthLimitMark,
+                                                          nullptr, 0));
+    }
 
     // Whether an instantiation within the guard reached the depth limit: clang starts one while
     // at most the limit are under way, so one beyond it used the whole allowance. That one need
@@ -545,11 +552,16 @@ inline bool anyInCompletion(const clang::CXXRecordDecl *from,
                             bool dependentOnly);
 
 namespace detail {
-// The walk behind needsCut (#380): an expression among a record's own declarations that needs a
-// record cut at the depth limit complete -- `sizeof` or `alignof` of it, a type trait of it, a
-// member of it, or a temporary of it. A member function's body is not instantiated with its
-// class, nor is a nested class, so of the one only the signature is walked and of the other
-// nothing.
+// The walk behind needsCut (#380): a use among a record's own declarations, attributes included,
+// of a record cut at the depth limit, by value (not through a pointer or reference): the operand
+// of `sizeof`, `alignof`, `alignas` or a builtin type trait, the object of a member access, a
+// temporary, or a template argument. An argument counts whatever the template does with it: the
+// trait or function behind `is_trivially_copyable<PV<T>>::value` or `szf<PV<T>>()` was
+// instantiated against the cut record's placeholder size as cleanly as a direct `sizeof`, and
+// what it needs is not visible from here. That drops a `Box<PV<T>>` that would only hold a
+// pointer, but only once a guard cut `PV<int>`. A member function's body is not instantiated
+// with its class (#383: the wrapper may instantiate one), nor is a nested class, so of the one
+// only the signature is walked and of the other nothing.
 class CutUseFinder : public clang::RecursiveASTVisitor<CutUseFinder> {
   public:
     bool found = false;
@@ -579,6 +591,35 @@ class CutUseFinder : public clang::RecursiveASTVisitor<CutUseFinder> {
 
     bool VisitExpr(clang::Expr *expr) { return !expr->isPRValue() || check(expr->getType()); }
 
+    bool VisitAlignedAttr(clang::AlignedAttr *attr) {
+        if (attr->isAlignmentExpr()) return TraverseStmt(attr->getAlignmentExpr());
+        clang::TypeSourceInfo *type = attr->getAlignmentType();
+        return !type || check(type->getType());
+    }
+
+    // A class template's arguments, sugared (`is_trivially_copyable<PV<int>>` as written) or not.
+    bool VisitTemplateSpecializationType(clang::TemplateSpecializationType *type) {
+        return checkArguments(type->template_arguments());
+    }
+
+    bool VisitRecordType(clang::RecordType *type) {
+        const auto *spec =
+            llvm::dyn_cast<clang::ClassTemplateSpecializationDecl>(type->getDecl());
+        return !spec || checkArguments(spec->getTemplateArgs().asArray());
+    }
+
+    // A function or variable template's, written or deduced (`szf<PV<int>>()`,
+    // `is_trivially_copyable_v<PV<int>>`).
+    bool VisitDeclRefExpr(clang::DeclRefExpr *expr) {
+        clang::ValueDecl *decl = expr->getDecl();
+        if (const auto *function = llvm::dyn_cast<clang::FunctionDecl>(decl))
+            if (const clang::TemplateArgumentList *args = function->getTemplateSpecializationArgs())
+                return checkArguments(args->asArray());
+        if (const auto *variable = llvm::dyn_cast<clang::VarTemplateSpecializationDecl>(decl))
+            return checkArguments(variable->getTemplateArgs().asArray());
+        return true;
+    }
+
   private:
     bool check(clang::QualType type) {
         const auto *record =
@@ -586,17 +627,27 @@ class CutUseFinder : public clang::RecursiveASTVisitor<CutUseFinder> {
         if (record && PostParseSema::cutAtDepthLimit(record)) found = true;
         return !found; // false aborts the traversal: one use is the answer
     }
+
+    bool checkArguments(llvm::ArrayRef<clang::TemplateArgument> args) {
+        return llvm::all_of(args, [&](const clang::TemplateArgument &arg) {
+            if (arg.getKind() == clang::TemplateArgument::Pack)
+                return checkArguments(arg.pack_elements());
+            return arg.getKind() != clang::TemplateArgument::Type || check(arg.getAsType());
+        });
+    }
 };
 } // namespace detail
 
-// #380: whether [record] is cut at the depth limit, or its own declarations need a cut record
-// complete in an expression. Clang reads the size of an invalid record as a placeholder rather
-// than failing, so once an earlier guard cut `PV<int>`, `Sz<int>`'s `int a[sizeof(PV<T>)]` or
-// `Sa<int>`'s `static_assert(sizeof(PV<T>) > 0)` instantiates cleanly; the wrapper's compile
-// completes `PV<int>` afresh and fails.
+// #380: whether [record] is cut at the depth limit, or its own declarations or attributes use a
+// cut record by value (CutUseFinder). Clang reads the size of an invalid record as a placeholder
+// rather than failing, so once an earlier guard cut `PV<int>`, `Sz<int>`'s
+// `int a[sizeof(PV<T>)]` or `Sa<int>`'s `static_assert(sizeof(PV<T>) > 0)` instantiates
+// cleanly; the wrapper's compile completes `PV<int>` afresh and fails.
 inline bool needsCut(const clang::CXXRecordDecl *record) {
     if (PostParseSema::cutAtDepthLimit(record)) return true;
     detail::CutUseFinder finder;
+    for (clang::Attr *attr : record->attrs())
+        if (!finder.TraverseAttr(attr)) return true;
     for (const clang::CXXBaseSpecifier &base : record->bases())
         if (clang::TypeSourceInfo *info = base.getTypeSourceInfo())
             if (!finder.TraverseTypeLoc(info->getTypeLoc())) return true;
@@ -627,7 +678,8 @@ inline int instantiateSpecialization(clang::ASTUnit *unit,
     if (!spec) return 0;
     clang::QualType type = spec->getASTContext().getCanonicalTagType(spec);
     auto state = [&](bool bindable) {
-        if (PostParseSema::anyCut && anyInCompletion(spec, needsCut, false)) return 2;
+        if (PostParseSema::anyCut(spec->getASTContext()) && anyInCompletion(spec, needsCut, false))
+            return 2;
         return bindable ? 0 : 1;
     };
     switch (spec->getSpecializationKind()) {
