@@ -82,7 +82,9 @@ runs.
    a failing or all-skipped test or a 🟢/🟡 row with no results (#223; CI
    also fails if the committed file is stale). Orphan test classes are logged. A
    manual 🟡 (passes with a documented workaround) is preserved when tests
-   are green — set 🟡 and its Notes by hand, the task won't clobber it.
+   are green — set 🟡 and its Notes by hand, the task won't clobber it. So is
+   `🔴 pinned`, for a row whose passing tests assert a limitation. The task also
+   adds the newly measured row to `feature-tests/measured-rows.txt`; commit it.
 8. **Commit** with subject `Land row <ID> — <status emoji>` (or a batch subject
    for a chunk) and a body summarizing the scenarios covered and any notes worth
    surfacing.

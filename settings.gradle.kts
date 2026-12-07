@@ -16,6 +16,9 @@ pluginManagement {
     plugins {
         id("com.monkopedia.kplusplus.compiler") version "0.3.7"
     }
+    // Typed build logic (the feature matrix's matrixReport, #299). Its group is not
+    // com.monkopedia.kplusplus, so it substitutes none of our coordinates.
+    includeBuild("build-logic")
 }
 
 include(":krapper_model")

@@ -68,6 +68,8 @@ on:
       # proves its own verdicts on these fixtures first.
       - 'docs/features.md'
       - '.github/test-evidence-gate/fixtures/**'
+      # #299: matrixReport's typed task and its unit tests live in this included build.
+      - 'build-logic/**'
   # Unfiltered on main, same as compiler-check.yml: a merge should always leave a full
   # root-build signal on the branch, whatever the merge happened to touch.
   push:
@@ -223,8 +225,9 @@ jobs:
       # A non-zero exit from the tool fails the task (App.kt's exitProcess(1)).
       # `:feature-tests:matrixReport` (#223) re-stamps docs/features.md from :featuregen's results,
       # which this job already pays for, plus :feature-tests' (cheap; the other job gates them).
-      # It fails on a failing, all-skipped or missing test itself; the next step fails on a
-      # committed matrix that the tests no longer agree with.
+      # It fails on a failing, all-skipped or missing test, and on a measured row that is no
+      # longer measured (#299), itself; the next step fails on a committed matrix (or measured-row
+      # list) that the tests no longer agree with.
       - name: nativeTest (featuregen, cppfixture) + noncopyableDeterminismCheck + matrixReport
         run: |
           # shellcheck disable=SC2046,SC2086 # one task per module
@@ -241,8 +244,8 @@ jobs:
 
       - name: Assert docs/features.md matches the tests
         run: |
-          if ! git diff --exit-code -- docs/features.md; then
-            echo "::error::matrixReport changed docs/features.md: the committed Status column disagrees with the tests. Run ./gradlew :feature-tests:matrixReport and commit the result."
+          if ! git diff --exit-code -- docs/features.md feature-tests/measured-rows.txt; then
+            echo "::error::matrixReport changed docs/features.md or feature-tests/measured-rows.txt: the committed matrix disagrees with the tests. Run ./gradlew :feature-tests:matrixReport and commit the result."
             exit 1
           fi
 

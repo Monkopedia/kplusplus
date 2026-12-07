@@ -66,6 +66,7 @@ carries and the interface can change freely.
 | `compiler/` | The v2 Kotlin/Gradle compiler plugin (`com.monkopedia.kplusplus.compiler`): the `kplusplus { }` DSL, the FIR integration, and the ksrpc session that drives krapper during a build (`KrapperSession.kt`). |
 | `featuregen/` | The primary correctness harness: generates bindings for a broad surface of C++ features and runs behavioral tests against them (the self-hosted suite, ~188 tests). |
 | `feature-tests/` | The raw-cinterop baseline: hand-written `.def` files compiled directly, no generator. Proves the C++ interop works before the generator is in the picture. Its `matrixReport` task drives [features.md](features.md). |
+| `build-logic/` | Typed build logic, an included build of the root: the `kplusplus.feature-matrix` plugin behind `matrixReport`, with unit tests for its stamper. |
 | `cppfixture/` | A small standing test that the generic front-end path works on a non-stdlib module (a regression guard for the generation orchestration). |
 | `clangwalk/` | A self-host proof: parses C++ and walks the Clang AST entirely on generated bindings, with assertions. The smallest end-to-end demonstration that the bootstrap works. |
 | `samples/minimal/` | A tiny standalone sample (not in the main build) binding a hand-written C++ geometry library — no stdlib, no monolith; the newcomer's first contact. |
