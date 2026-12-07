@@ -52,10 +52,22 @@ class GeneratedBindings(val header: String, val wrapper: String, val emitted: Li
  * dropped this way is a cause in turn; each round removes what it reports, so the cascade ends
  * within the pass.
  *
+ * Then the wrapper is compiled ([compile]), and an element whose wrapper function does not
+ * compile is dropped the same way (#383). Clang instantiates a template's member function body,
+ * exception specification and the default member initializers a constructor reads only when
+ * one is used: the header need not, the wrapper does, and one may be ill-formed for the
+ * arguments it is bound with. Each error is traced, through clang's own record of what it was
+ * instantiating and why, to the wrapper functions it is reached from, and [CppWriter.functions]
+ * says which element each was generated for. What fails is ledgered with the error, and the
+ * outputs are generated again and recompiled. An error that reaches no wrapper function fails
+ * the run, as does a wrapper still failing after [MAX_FAILED_COMPILES] rounds; one failure can
+ * hide another (a type whose instantiation already failed fails nothing more), so a round need
+ * not find them all. A wrapper that compiles costs one compile, as it always did.
+ *
  * Every failure names an element of the model, so each failing pass removes at least one and
  * this terminates.
  */
-fun generateBindings(
+suspend fun generateBindings(
     moduleName: String,
     headers: List<String>,
     classes: List<ResolvedElement>,
@@ -63,9 +75,11 @@ fun generateBindings(
     kotlinPkg: String,
     srcDir: File,
     policy: CodeGenerationPolicy,
-    referencePolicy: ReferencePolicy
+    referencePolicy: ReferencePolicy,
+    compile: suspend (GeneratedBindings) -> CppCompiler.Failure? = { null }
 ): GeneratedBindings {
     var model = classes
+    var failedCompiles = 0
     // Kotlin FQ name -> C++ spec of every class dropped so far.
     val dropped = mutableMapOf<String, String>()
     while (true) {
@@ -76,11 +90,21 @@ fun generateBindings(
         // qualifyFunctionPointers: the .cc wrapper names namespace-scoped function-pointer
         // typedefs with their fully-qualified spelling so they resolve in C++ (the .h header
         // keeps the unqualified extern-"C" form).
-        val wrapper = CppCodeBuilder(qualifyFunctionPointers = true).also {
-            CppWriter(cppFile, it, failures).generate(moduleName, headers, model)
-        }.toString()
+        val writer = CppWriter(cppFile, CppCodeBuilder(qualifyFunctionPointers = true), failures)
+        writer.generate(moduleName, headers, model)
+        val wrapper = writer.codeBuilder.toString()
         KotlinWriter(kotlinPkg, failures).generate(srcDir, model)
-        if (failures.failed.isEmpty()) return GeneratedBindings(header, wrapper, model)
+        if (failures.failed.isEmpty()) {
+            val bindings = GeneratedBindings(header, wrapper, model)
+            val failure = compile(bindings) ?: return bindings
+            if (++failedCompiles > MAX_FAILED_COMPILES) {
+                failure.raise(
+                    "still failing after dropping what failed $MAX_FAILED_COMPILES times: " +
+                        failure.errors.joinToString("; ")
+                )
+            }
+            failure.dropFailedIn(writer.functions, failures)
+        }
         var remaining = model
         var removed = 0
         while (failures.failed.size > removed) {
@@ -96,6 +120,37 @@ fun generateBindings(
         model = remaining
     }
 }
+
+/** How many failing wrapper compiles [generateBindings] recovers from before giving up. */
+internal const val MAX_FAILED_COMPILES = 8
+
+/**
+ * Report to [failures] each element (of [functions]) whose wrapper function an error of this
+ * compile is reached from, or fail the run when an error is reached from none.
+ */
+private suspend fun CppCompiler.Failure.dropFailedIn(
+    functions: Map<String, WrappedBy>,
+    failures: FailureCollector
+) {
+    if (errors.isEmpty()) raise("clang finds no error in it")
+    val unattributed = errors.filter { it.function !in functions }
+    if (unattributed.isNotEmpty()) {
+        raise("no bound element to drop for ${unattributed.joinToString("; ")}")
+    }
+    for (error in errors) {
+        val wrapped = functions.getValue(error.function)
+        val t = WrapperCompileError(error)
+        when (val element = wrapped.element) {
+            is ResolvedClass -> failures.onGenerateClassFailed(element, t)
+            is ResolvedMethod -> failures.onGenerateMethodFailed(wrapped.cls, element, t)
+            is ResolvedField -> failures.onGenerateFieldFailed(wrapped.cls!!, element, t)
+        }
+    }
+}
+
+/** The wrapper function generated for an element does not compile: [error]. */
+class WrapperCompileError(val error: WrapperError) :
+    IllegalStateException("does not compile in the wrapper: ${error.message}")
 
 /**
  * Remembers every element a writer failed on, and reports each to [policy] the first time

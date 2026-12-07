@@ -73,11 +73,17 @@ class CompileFlags(
             return staticLibs.map { it.parent }.toSet().joinToString(" ") { it.path }
         }
 
+    /** The `-I` roots: each header's directory, then the extra roots. */
+    val includePaths: List<String>
+        get() = (headerFiles.map { it.parent.path } + extraIncludeDirs).distinct()
+
+    /** The `-D` macros. */
+    val defines: List<String> get() = listOf("V8_COMPRESS_POINTERS")
+
     val includeDirs: String?
         get() {
             if (headerFiles.isEmpty()) return null
-            val headerParents = headerFiles.map { it.parent.path }
-            return (headerParents + extraIncludeDirs).toSet().joinToString(" ") { "-I$it" } +
-                " -DV8_COMPRESS_POINTERS"
+            return includePaths.joinToString(" ") { "-I$it" } +
+                defines.joinToString("") { " -D$it" }
         }
 }

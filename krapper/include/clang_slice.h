@@ -16,7 +16,10 @@
 #include <clang/Lex/Lexer.h>
 #include <clang/Basic/Diagnostic.h>
 #include <clang/Basic/SourceManager.h>
+#include <clang/Frontend/FrontendAction.h>
 #include <clang/Sema/Scope.h>
+#include <clang/Sema/Sema.h>
+#include <clang/Sema/SemaConsumer.h>
 #include <clang/Sema/TemplateInstCallback.h>
 #include <clang/Sema/TemplateDeduction.h>
 #include <llvm/ADT/STLExtras.h>
@@ -25,6 +28,7 @@
 #include <llvm/Support/FileSystem.h>
 
 #include <algorithm>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -364,6 +368,281 @@ inline std::string lastParseIncludes() { return detail::parseIncludes(); }
 //   * tabs and newlines inside a message are folded to spaces so the framing holds.
 // Decoded by com.monkopedia.krapper.generator.decodeParseDiagnostics.
 inline std::string lastParseDiagnostics() { return detail::parseDiagCollector().records; }
+
+namespace detail {
+// #383: what using a declaration makes clang instantiate or define, one step: for a function, what
+// its exception specification, body and member initializers call, construct, destroy, read the
+// default initializer of or pass the default argument of, with, for a constructor or destructor,
+// the destructors of its class's bases and fields and, for a constructor of a polymorphic class,
+// its virtual functions (the vtable it stores); for a field, what its default member initializer
+// uses; for a parameter, what its default argument uses.
+class DirectUses : public clang::RecursiveASTVisitor<DirectUses> {
+  public:
+    llvm::SmallVector<const clang::Decl *, 16> uses;
+
+    bool shouldVisitImplicitCode() const { return true; }
+    bool shouldVisitTemplateInstantiations() const { return true; }
+
+    void of(const clang::Decl *decl) {
+        if (const auto *field = llvm::dyn_cast<clang::FieldDecl>(decl)) {
+            TraverseStmt(field->getInClassInitializer());
+            return;
+        }
+        if (const auto *param = llvm::dyn_cast<clang::ParmVarDecl>(decl)) {
+            if (param->hasDefaultArg() && !param->hasUninstantiatedDefaultArg() &&
+                !param->hasUnparsedDefaultArg())
+                TraverseStmt(const_cast<clang::ParmVarDecl *>(param)->getDefaultArg());
+            return;
+        }
+        const auto *function = llvm::dyn_cast<clang::FunctionDecl>(decl);
+        if (!function) return;
+        if (const auto *proto = function->getType()->getAs<clang::FunctionProtoType>())
+            TraverseStmt(proto->getNoexceptExpr());
+        if (const clang::FunctionDecl *definition = function->getDefinition())
+            TraverseStmt(definition->getBody());
+        const auto *record = llvm::dyn_cast<clang::CXXRecordDecl>(function->getParent());
+        if (!record || !llvm::isa<clang::CXXConstructorDecl, clang::CXXDestructorDecl>(function))
+            return;
+        if (const auto *constructor = llvm::dyn_cast<clang::CXXConstructorDecl>(function)) {
+            for (const clang::CXXCtorInitializer *init : constructor->inits())
+                TraverseStmt(init->getInit());
+            if (record->isDynamicClass())
+                for (const clang::CXXMethodDecl *method : record->methods())
+                    if (method->isVirtual()) use(method);
+        }
+        for (const clang::CXXBaseSpecifier &base : record->bases()) destroys(base.getType());
+        for (const clang::FieldDecl *field : record->fields()) destroys(field->getType());
+    }
+
+    bool VisitDeclRefExpr(clang::DeclRefExpr *expr) { return use(expr->getDecl()); }
+    bool VisitMemberExpr(clang::MemberExpr *expr) { return use(expr->getMemberDecl()); }
+    bool VisitCXXConstructExpr(clang::CXXConstructExpr *expr) {
+        return use(expr->getConstructor());
+    }
+    bool VisitCXXDefaultInitExpr(clang::CXXDefaultInitExpr *expr) { return use(expr->getField()); }
+    bool VisitCXXDefaultArgExpr(clang::CXXDefaultArgExpr *expr) { return use(expr->getParam()); }
+    bool VisitCXXNewExpr(clang::CXXNewExpr *expr) {
+        return use(expr->getOperatorNew()) && use(expr->getOperatorDelete());
+    }
+    bool VisitCXXDeleteExpr(clang::CXXDeleteExpr *expr) {
+        return use(expr->getOperatorDelete()) && destroys(expr->getDestroyedType());
+    }
+    bool VisitCXXBindTemporaryExpr(clang::CXXBindTemporaryExpr *expr) {
+        return use(expr->getTemporary()->getDestructor());
+    }
+    bool VisitVarDecl(clang::VarDecl *variable) { return destroys(variable->getType()); }
+
+  private:
+    bool use(const clang::Decl *decl) {
+        if (llvm::isa_and_nonnull<clang::FunctionDecl, clang::FieldDecl, clang::ParmVarDecl>(decl))
+            uses.push_back(decl->getCanonicalDecl());
+        return true;
+    }
+
+    bool destroys(clang::QualType type) {
+        if (type.isNull() || type->isReferenceType()) return true;
+        const auto *record = type->getBaseElementTypeUnsafe()->getAsCXXRecordDecl();
+        const clang::CXXRecordDecl *definition = record ? record->getDefinition() : nullptr;
+        return !definition || use(definition->getDestructor());
+    }
+};
+
+// #383: each error of a compile, with where it is reported, what was being instantiated or
+// defined when it was (the entity of each context under way: the function, initializer or
+// argument it failed in, and what needed that), and the use that started each.
+class InstantiationErrorCollector : public clang::DiagnosticConsumer {
+  public:
+    struct Error {
+        std::string message;
+        std::vector<clang::SourceLocation> locations;
+        std::vector<const clang::Decl *> entities;
+    };
+    std::vector<Error> errors;
+    clang::Sema *sema = nullptr;
+    std::vector<std::string> records;
+
+    void HandleDiagnostic(clang::DiagnosticsEngine::Level level,
+                          const clang::Diagnostic &info) override {
+        DiagnosticConsumer::HandleDiagnostic(level, info);
+        if (level < clang::DiagnosticsEngine::Error) return;
+        Error error;
+        llvm::SmallString<256> message;
+        info.FormatDiagnostic(message);
+        error.message = message.str().str();
+        error.locations.push_back(info.getLocation());
+        if (sema)
+            for (const auto &active : sema->CodeSynthesisContexts) {
+                error.locations.push_back(active.PointOfInstantiation);
+                if (llvm::isa_and_nonnull<clang::FunctionDecl, clang::FieldDecl,
+                                          clang::ParmVarDecl>(active.Entity))
+                    error.entities.push_back(active.Entity->getCanonicalDecl());
+            }
+        errors.push_back(std::move(error));
+    }
+
+    // With the whole translation unit: one record per error and wrapper function (a function of
+    // the main file) it is attributed to. One is when it holds a location of the error. Clang
+    // instantiates a function a wrapper uses at the end of the translation unit, from where the
+    // use is, which need not be in the wrapper (the destructor of a member, used where the
+    // destructor of its class is implicitly defined), so one is also when it uses an entity of
+    // the error, directly or through what that uses (DirectUses).
+    void HandleTranslationUnit(clang::ASTContext &context) {
+        const clang::SourceManager &sources = context.getSourceManager();
+        MainFileFunctions wrappers(sources);
+        wrappers.TraverseDecl(context.getTranslationUnitDecl());
+        // The declarations each wrapper function reaches, with what uses each.
+        llvm::DenseMap<const clang::Decl *, llvm::SmallVector<const clang::Decl *, 4>> users;
+        llvm::SmallPtrSet<const clang::Decl *, 32> seen;
+        llvm::SmallVector<const clang::Decl *, 64> pending;
+        for (const clang::FunctionDecl *wrapper : wrappers.functions) {
+            if (seen.insert(wrapper->getCanonicalDecl()).second)
+                pending.push_back(wrapper->getCanonicalDecl());
+        }
+        while (!pending.empty()) {
+            const clang::Decl *decl = pending.pop_back_val();
+            DirectUses direct;
+            direct.of(decl);
+            for (const clang::Decl *used : direct.uses) {
+                users[used].push_back(decl);
+                if (seen.insert(used).second) pending.push_back(used);
+            }
+        }
+        for (const Error &error : errors) {
+            std::set<std::string> attributed;
+            for (clang::SourceLocation location : error.locations)
+                if (const clang::FunctionDecl *wrapper = wrappers.enclosing(location))
+                    attributed.insert(wrapper->getNameAsString());
+            llvm::SmallPtrSet<const clang::Decl *, 32> reached;
+            reached.insert(error.entities.begin(), error.entities.end());
+            llvm::SmallVector<const clang::Decl *, 64> walk(error.entities.begin(),
+                                                            error.entities.end());
+            while (!walk.empty()) {
+                const clang::Decl *decl = walk.pop_back_val();
+                if (wrappers.contains(decl))
+                    attributed.insert(llvm::cast<clang::FunctionDecl>(decl)->getNameAsString());
+                for (const clang::Decl *user : users.lookup(decl))
+                    if (reached.insert(user).second) walk.push_back(user);
+            }
+            std::string position;
+            clang::SourceLocation at = error.locations.front();
+            clang::PresumedLoc presumed = at.isValid() ? sources.getPresumedLoc(at)
+                                                       : clang::PresumedLoc();
+            if (presumed.isValid())
+                position = std::string(presumed.getFilename()) + ":" +
+                           std::to_string(presumed.getLine()) + ":" +
+                           std::to_string(presumed.getColumn());
+            std::string text = error.message;
+            std::replace(text.begin(), text.end(), '\t', ' ');
+            std::replace(text.begin(), text.end(), '\n', ' ');
+            if (attributed.empty()) attributed.insert(std::string());
+            for (const std::string &function : attributed)
+                records.push_back(function + "\t" + position + "\t" + text);
+        }
+    }
+
+  private:
+    // The functions defined in the main file, by their extent.
+    class MainFileFunctions : public clang::RecursiveASTVisitor<MainFileFunctions> {
+      public:
+        explicit MainFileFunctions(const clang::SourceManager &sources) : sources(sources) {}
+        std::vector<const clang::FunctionDecl *> functions;
+
+        bool VisitFunctionDecl(clang::FunctionDecl *function) {
+            if (function->doesThisDeclarationHaveABody() &&
+                sources.isInMainFile(sources.getExpansionLoc(function->getLocation())))
+                functions.push_back(function);
+            return true;
+        }
+
+        bool contains(const clang::Decl *decl) const {
+            return llvm::is_contained(functions, decl);
+        }
+
+        // The one whose extent holds [at], or null.
+        const clang::FunctionDecl *enclosing(clang::SourceLocation at) const {
+            if (at.isInvalid()) return nullptr;
+            at = sources.getExpansionLoc(at);
+            if (!sources.isInMainFile(at)) return nullptr;
+            for (const clang::FunctionDecl *function : functions) {
+                clang::SourceLocation begin = sources.getExpansionLoc(function->getBeginLoc());
+                clang::SourceLocation end = sources.getExpansionLoc(function->getEndLoc());
+                if (!sources.isBeforeInTranslationUnit(at, begin) &&
+                    !sources.isBeforeInTranslationUnit(end, at))
+                    return function;
+            }
+            return nullptr;
+        }
+
+      private:
+        const clang::SourceManager &sources;
+    };
+};
+
+// Hands the collector to the compile as its AST consumer, so it sees Sema and the finished
+// translation unit.
+class InstantiationErrorAction : public clang::ASTFrontendAction {
+  public:
+    explicit InstantiationErrorAction(InstantiationErrorCollector &collector)
+        : collector(collector) {}
+    std::unique_ptr<clang::ASTConsumer> CreateASTConsumer(clang::CompilerInstance &,
+                                                          llvm::StringRef) override {
+        struct Forward : clang::SemaConsumer {
+            InstantiationErrorCollector &to;
+            explicit Forward(InstantiationErrorCollector &to) : to(to) {}
+            void InitializeSema(clang::Sema &sema) override { to.sema = &sema; }
+            void ForgetSema() override { to.sema = nullptr; }
+            void HandleTranslationUnit(clang::ASTContext &context) override {
+                to.HandleTranslationUnit(context);
+            }
+        };
+        return std::make_unique<Forward>(collector);
+    }
+
+  private:
+    InstantiationErrorCollector &collector;
+};
+} // namespace detail
+
+// #383 BRIDGE: the errors compiling the generated wrapper [filename] (on disk, with the
+// '\n'-joined driver [joinedArgs]) gives, each with the wrapper function it is reached from.
+// Clang instantiates a template's member function body, exception specification and the default
+// member initializers a constructor reads only when one is used, which the header need not do;
+// the wrapper's calls do, and one may be ill-formed for the arguments it is bound with. Sema's
+// stack of what it was instantiating when the error was reported names the declarations it
+// failed in; the wrapper functions using one, directly or through what they use, are the ones it
+// is reached from (see InstantiationErrorCollector). No limit on the errors: each must be seen.
+//
+// WIRE FORMAT: one record per line and wrapper function an error is reached from,
+// `function \t file:line:col \t message`, sorted, so the order clang reports them in does not
+// matter. The function is EMPTY for an error reached from none; the location is the error's own
+// presumed position, or empty. Tabs and newlines inside a message are folded to spaces.
+inline std::string wrapperErrors(const char *filename, const char *joinedArgs) {
+    std::vector<std::string> command{"clang-tool", "-fsyntax-only", "-ferror-limit=0"};
+    std::string current;
+    for (const char *c = joinedArgs; *c; ++c) {
+        if (*c != '\n') {
+            current.push_back(*c);
+        } else if (!current.empty()) {
+            command.push_back(current);
+            current.clear();
+        }
+    }
+    if (!current.empty()) command.push_back(current);
+    command.push_back(filename);
+    detail::InstantiationErrorCollector collector;
+    llvm::IntrusiveRefCntPtr<clang::FileManager> files(
+        new clang::FileManager(clang::FileSystemOptions()));
+    clang::tooling::ToolInvocation invocation(
+        command, std::make_unique<detail::InstantiationErrorAction>(collector), files.get());
+    invocation.setDiagnosticConsumer(&collector);
+    invocation.run();
+    std::sort(collector.records.begin(), collector.records.end());
+    collector.records.erase(std::unique(collector.records.begin(), collector.records.end()),
+                            collector.records.end());
+    std::string out;
+    for (const std::string &record : collector.records) out += record + "\n";
+    return out;
+}
 
 // brick-3 BRIDGE (#45, instantiation forcing): mirror libclang's GetTemplateArguments
 // (CXType.cpp) — the template-argument read that PREFERS the sugared

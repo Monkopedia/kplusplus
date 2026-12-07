@@ -98,12 +98,24 @@ class CppWriter(
     // methods (or a future two-ranges-in-one-body) never collide on `__vec`/`__range`.
     private var rangeCounter: Int = 0
 
+    /**
+     * Each function the last [generate] defined, by name, with the element it wraps (#383): a
+     * method's or a field's accessor, or for a cast helper the class it casts. What lets an
+     * error compiling the wrapper be traced back to the element to drop.
+     */
+    val functions = mutableMapOf<String, WrappedBy>()
+
+    private fun wraps(function: String?, by: WrappedBy) {
+        if (function != null) functions[function] = by
+    }
+
     override fun generate(
         moduleName: String,
         headers: List<String>,
         classes: List<ResolvedElement>
     ) {
         lookup = ClassLookup(classes.filterIsInstance<ResolvedClass>())
+        functions.clear()
         needsLlvmCasting = lookup.allClasses.any { base ->
             downCastTargetsFor(base, lookup.allClasses) { lookup[it] }.any { it.useLlvmDynCast }
         }
@@ -143,6 +155,7 @@ class CppWriter(
             function {
                 retType = type(VOID_PTR)
                 name = target.cHelperName
+                wraps(name, WrappedBy(null, cls))
                 val p = define("p", VOID_PTR)
                 body {
                     +Return(
@@ -172,6 +185,7 @@ class CppWriter(
             function {
                 retType = type(VOID_PTR)
                 name = target.cHelperName
+                wraps(name, WrappedBy(null, cls))
                 val p = define("p", VOID_PTR)
                 body {
                     +Return(
@@ -272,6 +286,7 @@ class CppWriter(
     }
 
     override fun CppCodeBuilder.onGenerate(cls: ResolvedClass, method: ResolvedMethod) {
+        wraps(method.uniqueCName, WrappedBy(cls, method))
         function {
             generateMethodSignature(method)
             val args = addArgs(method)
@@ -283,6 +298,8 @@ class CppWriter(
     }
 
     override fun CppCodeBuilder.onGenerate(cls: ResolvedClass, field: ResolvedField) {
+        wraps(field.getter.uniqueCName, WrappedBy(cls, field))
+        wraps(field.setter.uniqueCName, WrappedBy(cls, field))
         function {
             val args = generateFieldGet(field)
             body {
@@ -307,6 +324,7 @@ class CppWriter(
     }
 
     override fun CppCodeBuilder.onGenerate(method: ResolvedMethod) {
+        wraps(method.uniqueCName, WrappedBy(null, method))
         function {
             generateMethodSignature(method)
             val args = addArgs(method)
@@ -700,3 +718,6 @@ private fun String.removeTemplate(): String {
     if (!contains("<")) return this
     return substring(0, indexOf('<'))
 }
+
+/** The element a wrapper function was generated for, and the class it is a member of. */
+class WrappedBy(val cls: ResolvedClass?, val element: ResolvedElement)

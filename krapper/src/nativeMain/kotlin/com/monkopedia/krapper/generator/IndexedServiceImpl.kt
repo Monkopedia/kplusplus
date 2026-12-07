@@ -306,6 +306,11 @@ class IndexedServiceImpl(private val config: KrapperConfig, private val request:
         val cppFile = File(outputBase, "${config.moduleName}.cc")
         val srcDir = File(outputBase, "src")
         val pkg = config.pkg
+        val compiler = CppCompiler(
+            File(outputBase, "lib${config.moduleName}.a"),
+            config.compiler,
+            config.cppStandard
+        )
         val bindings = generateBindings(
             config.moduleName!!,
             headers,
@@ -315,9 +320,19 @@ class IndexedServiceImpl(private val config: KrapperConfig, private val request:
             srcDir,
             config.errorPolicy.policy,
             config.referencePolicy
-        )
-        File(outputBase, "${config.moduleName}.h").writeText(bindings.header)
-        cppFile.writeText(bindings.wrapper)
+        ) { bindings ->
+            File(outputBase, "${config.moduleName}.h").writeText(bindings.header)
+            cppFile.writeText(bindings.wrapper)
+            Log.i("Compiling native wrapper library")
+            compiler.compile(
+                cppFile,
+                headers,
+                request.libraries,
+                // Cross-directory quote-includes (e.g. v8's cppgc/*.h reaching v8config.h)
+                // resolve only if the module's headerDirectory(...) roots are on -I.
+                request.headerDirectories
+            )
+        }
         File(outputBase, "${config.moduleName}.def").writeText(
             DefWriter(namer).generateDef(
                 outputBase,
@@ -329,19 +344,6 @@ class IndexedServiceImpl(private val config: KrapperConfig, private val request:
                 // compilerOpts carry the same -I set the wrapper compile needs.
                 request.headerDirectories
             )
-        )
-        Log.i("Compiling native wrapper library")
-        CppCompiler(
-            File(outputBase, "lib${config.moduleName}.a"),
-            config.compiler,
-            config.cppStandard
-        ).compile(
-            cppFile,
-            headers,
-            request.libraries,
-            // Cross-directory quote-includes (e.g. v8's cppgc/*.h reaching v8config.h)
-            // resolve only if the module's headerDirectory(...) roots are on -I.
-            request.headerDirectories
         )
         val bound = bindings.emitted.filterIsInstance<ResolvedClass>().map { it.type.toString() }
         // #363: a growth cut another resolve of the run went on to bind is not a drop.
