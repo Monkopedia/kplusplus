@@ -531,14 +531,16 @@ class PointerSpecializationTest {
 
     // #383: more members needing the failed `PV<int>` than the rounds a wrapper may fail: clang
     // reports the failure once, and every other use is left ill-formed by it, so all of them drop
-    // in the same round.
+    // in the same round. Members only pointing at it are well-formed, and bind.
     @Test
     fun every_member_needing_a_failed_specialization_drops_in_one_round() {
         val members = (0..MAX_FAILED_COMPILES).joinToString(" ") {
             "int f$it() { return sizeof(PV<T>); }"
         }
         val decls = "template<class T> struct PV { int c; PV<T*> next; };\n" +
-            "template<class T> struct Dr { $members int k; };\n"
+            "template<class T> struct Dr { $members int k;\n" +
+            "  int g() { PV<T>* q = nullptr; return q == nullptr; }\n" +
+            "  int h() { return sizeof(PV<T>*); } };\n"
         val out = generateBounded("Dr<int> *d; Tm<float*> *ptr;", decls)
         for (i in 0..MAX_FAILED_COMPILES) {
             val row = out.drops.singleOrNull { it.symbol == "p::Dr<int>::f$i" }
@@ -549,7 +551,25 @@ class PointerSpecializationTest {
                 row.message
             )
         }
-        assertTrue("var k: Int" in out.bindingOf("p::Dr<int>"))
+        val binding = out.bindingOf("p::Dr<int>")
+        assertTrue("var k: Int" in binding && "fun g(" in binding && "fun h(" in binding, binding)
+    }
+
+    // #383: a chain too deep that branches (`BR<T>` holds two of the next level) is a tree of
+    // 2^depth instantiations. The compile fails fast on the first, as clang makes it fatal; the
+    // recovery must too, not explore the tree.
+    @Test
+    fun a_member_needing_a_branching_chain_drops_without_exploring_it() {
+        val decls = "template<class T> struct W1 {}; template<class T> struct W2 {};\n" +
+            "template<class T> struct BR { BR<W1<T>> a; BR<W2<T>> b; int c; };\n" +
+            "template<class T> struct Ub { int f() { return sizeof(BR<T>); }\n" +
+            "  int g() { return 1; } int k; };\n"
+        val out = generateBounded("Ub<int> *u; Tm<float*> *ptr;", decls)
+        val row = out.drops.singleOrNull { it.symbol == "p::Ub<int>::f" }
+            ?: error("no f in ${out.drops}")
+        assertTrue("recursive template instantiation exceeded" in row.message, row.message)
+        val binding = out.bindingOf("p::Ub<int>")
+        assertTrue("fun g(" in binding && "fun f(" !in binding, binding)
     }
 
     // #371: a chain that ends, but deeper than the parse's limit, is cut there too. Past the

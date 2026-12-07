@@ -170,6 +170,40 @@ class WrapperCompileRecoveryTest {
         }
     }
 
+    // What a failed chain leaves invalid drops only the members needing it complete: a value of
+    // it, or its size. A pointer to it, its pointer's size, or a reference to it do not.
+    @Test
+    fun a_failed_chain_drops_only_the_uses_needing_it_complete() {
+        val dir = File.createTempDir("krapper_wrapper_errors")
+        try {
+            File(dir, "p.h").writeText(
+                "#pragma once\nnamespace p {\n" +
+                    "template<class T> struct PV { int c; PV<T*> next; };\n" +
+                    "template<class T> struct Dp { int f() { return sizeof(PV<T>); }\n" +
+                    "  int g() { PV<T>* q = nullptr; return q == nullptr; }\n" +
+                    "  int h() { return sizeof(PV<T>*); }\n" +
+                    "  int r(PV<T>& x) { return 1; }\n" +
+                    "  int s() { PV<T>* q = nullptr; return sizeof(*q); } };\n" +
+                    "}\n"
+            )
+            val call = { name: String, args: String ->
+                "int w_$name(void* t) { return ((p::Dp<int>*)t)->$name($args); }\n"
+            }
+            val cc = File(dir, "w.cc").also {
+                it.writeText(
+                    "#include \"p.h\"\nextern \"C\" {\n" + call("f", "") + call("g", "") +
+                        call("h", "") + call("r", "*(p::PV<int>*)t") + call("s", "") + "}\n"
+                )
+            }
+            val errors = decodeWrapperErrors(
+                wrapperErrors(cc.path, CppParser.driverArgs("c++14", listOf(dir.path))).orEmpty()
+            )
+            assertEquals(listOf("w_f", "w_s"), errors.map { it.function }, "$errors")
+        } finally {
+            dir.rmR()
+        }
+    }
+
     // A wrapper the compiler rejects but clang compiles cleanly has nothing to drop.
     @Test
     fun a_failure_clang_finds_no_error_in_fails_the_run() {

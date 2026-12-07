@@ -449,25 +449,31 @@ class DirectUses : public clang::RecursiveASTVisitor<DirectUses> {
 };
 
 // #383: whether [decl] is left ill-formed: invalid, or holding an expression clang could not
-// build or naming a class an error left invalid (what is left of a use of a declaration an
-// earlier error made invalid, which reports nothing more).
+// build or needing a class an error left invalid to be complete (what is left of a use of a
+// declaration an earlier error made invalid, which reports nothing more). Only what needs the
+// class complete counts: a value of it (a prvalue, a variable), `sizeof`/`alignof` of it, a
+// `new` of it. A pointer or reference to it, or a template argument naming it, does not.
 inline bool leftIllFormed(const clang::Decl *decl) {
     struct FindsErrors : clang::RecursiveASTVisitor<FindsErrors> {
         bool found = false;
         bool shouldVisitImplicitCode() const { return true; }
         bool VisitExpr(clang::Expr *expr) {
-            found = expr->containsErrors() || invalid(expr->getType());
-            return !found;
+            return !(found = expr->containsErrors() ||
+                             (expr->isPRValue() && invalid(expr->getType())));
         }
-        bool VisitTypeLoc(clang::TypeLoc type) {
-            found = invalid(type.getType());
-            return !found;
+        bool VisitVarDecl(clang::VarDecl *variable) {
+            return !(found = invalid(variable->getType()));
         }
+        bool VisitUnaryExprOrTypeTraitExpr(clang::UnaryExprOrTypeTraitExpr *expr) {
+            return !(found = invalid(expr->getTypeOfArgument()));
+        }
+        bool VisitCXXNewExpr(clang::CXXNewExpr *expr) {
+            return !(found = invalid(expr->getAllocatedType()));
+        }
+        // Whether [type] is a class (or an array of one) an error left invalid.
         static bool invalid(clang::QualType type) {
-            if (type.isNull()) return false;
-            // A pointer or reference to it is well-formed.
-            const clang::CXXRecordDecl *record =
-                type.getNonReferenceType()->getBaseElementTypeUnsafe()->getAsCXXRecordDecl();
+            if (type.isNull() || type->isReferenceType()) return false;
+            const auto *record = type->getBaseElementTypeUnsafe()->getAsCXXRecordDecl();
             return record && record->isInvalidDecl();
         }
         bool in(const clang::Stmt *stmt) {
@@ -492,7 +498,10 @@ inline bool leftIllFormed(const clang::Decl *decl) {
 // argument it failed in, and what needed that), and the use that started each. Only an error
 // clang reports while instantiating or defining a declaration of the headers is one a template's
 // arguments can explain ([instantiating]); any other, such as one in the wrapper's own text, is
-// a defect of the generated code and reaches no wrapper function, so it fails the run.
+// a defect of the generated code and reaches no wrapper function, so it fails the run. (Not
+// caught: a wrapper passing a header function template that deduces its arguments a wrong type
+// fails instantiating it, as an ill-formed member would, so that defect would drop the
+// function rather than fail the run. See #389.)
 class InstantiationErrorCollector : public clang::DiagnosticConsumer {
   public:
     struct Error {
@@ -505,10 +514,28 @@ class InstantiationErrorCollector : public clang::DiagnosticConsumer {
     clang::Sema *sema = nullptr;
     std::vector<std::string> records;
 
+    // A chain too deep is fatal to clang by default: it checks nothing after it, so the first
+    // such chain would hide every other error, one per round. Recoverable, it would explore a
+    // chain that branches (`BR<T>` holding `BR<W1<T>>` and `BR<W2<T>>`) as a tree, all 2^depth
+    // of it. So the first [recoverableDepthErrors] are recoverable, then they are fatal again;
+    // what that hides, the next round finds.
+    static constexpr int recoverableDepthErrors = 4;
+    int depthErrors = 0;
+
+    void setDepthErrorsFatal(bool fatal) {
+        sema->getDiagnostics().setSeverity(
+            clang::diag::err_template_recursion_depth_exceeded,
+            fatal ? clang::diag::Severity::Fatal : clang::diag::Severity::Error,
+            clang::SourceLocation());
+    }
+
     void HandleDiagnostic(clang::DiagnosticsEngine::Level level,
                           const clang::Diagnostic &info) override {
         DiagnosticConsumer::HandleDiagnostic(level, info);
         if (level < clang::DiagnosticsEngine::Error) return;
+        if (info.getID() == clang::diag::err_template_recursion_depth_exceeded && sema &&
+            ++depthErrors == recoverableDepthErrors)
+            setDepthErrorsFatal(true);
         Error error;
         llvm::SmallString<256> message;
         info.FormatDiagnostic(message);
@@ -669,11 +696,7 @@ class InstantiationErrorAction : public clang::ASTFrontendAction {
             explicit Forward(InstantiationErrorCollector &to) : to(to) {}
             void InitializeSema(clang::Sema &sema) override {
                 to.sema = &sema;
-                // Fatal by default, so clang would check nothing after the first: a failed
-                // chain would hide every other error, one per round.
-                sema.getDiagnostics().setSeverity(
-                    clang::diag::err_template_recursion_depth_exceeded,
-                    clang::diag::Severity::Error, clang::SourceLocation());
+                to.setDepthErrorsFatal(false);
             }
             void ForgetSema() override { to.sema = nullptr; }
             void HandleTranslationUnit(clang::ASTContext &context) override {
