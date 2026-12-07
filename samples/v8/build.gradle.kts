@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 import com.monkopedia.klinker.klinkedExecutable
+import java.util.Properties
 
 buildscript {
     repositories {
@@ -253,12 +254,41 @@ tasks.withType<org.jetbrains.kotlin.gradle.tasks.KotlinCompile>().all {
     }
 }
 
-// #392: this sample exists to exercise the IN-TREE plugin, FIR jar included. Resolved to a
-// published jar it still configures and compiles, only against last release's checker, so CI
-// asserts where the jar comes from. Resolving the classpath only names the file; nothing builds.
+// #392: compile against the IN-TREE FIR jar. The plugin names that jar as a module coordinate
+// (com.monkopedia.kplusplus:kplusplus-compiler-plugin:<version>), and settings.gradle.kts
+// includes compiler/ only in pluginManagement, which supplies plugins but substitutes no module
+// dependencies. So the coordinate went to a repository: the last PUBLISHED jar while the version
+// was released, and nothing at all once a release prep bumped it. A top-level
+// includeBuild("../../compiler") would substitute it, but would also hand the in-tree
+// (unbundled) plugin to every build in the composite, the repo root's :krapper included, whose
+// self-host sync then depends on its own link task: a task cycle. So swap the coordinate here,
+// in the one build that wants it, for the jar compiler/ builds.
+run {
+    val compiler = gradle.includedBuild("compiler")
+    // compiler/ versions its jars from the repo root's gradle.properties.
+    val version = Properties().apply {
+        rootDir.resolve("../../gradle.properties").inputStream().use { load(it) }
+    }.getProperty("version")
+    val firJar = files(
+        compiler.projectDir.resolve("plugin/build/libs/kplusplus-compiler-plugin-$version.jar")
+    ).builtBy(compiler.task(":kplusplus-compiler-plugin:jar"))
+    configurations.configureEach {
+        withDependencies {
+            val swapped = removeIf {
+                it.group == "com.monkopedia.kplusplus" && it.name == "kplusplus-compiler-plugin"
+            }
+            if (swapped) add(project.dependencies.create(firJar))
+        }
+    }
+}
+
+// #392: resolved to a published jar this sample still configures and compiles, only against
+// last release's checker, so CI asserts where the jar comes from. Resolving the classpath only
+// names the file; nothing builds.
 tasks.register("verifyInTreeFirJar") {
     val classpath = configurations.named("kotlinCompilerPluginClasspathNativeMain")
-    val compilerBuild = rootDir.resolve("../../compiler").canonicalFile
+        .map { it.incoming.files }
+    val compilerBuild = gradle.includedBuild("compiler").projectDir.canonicalFile
     doLast {
         val fir = classpath.get().files.filter { it.name.startsWith("kplusplus-compiler-plugin") }
         check(fir.isNotEmpty() && fir.all { it.canonicalFile.startsWith(compilerBuild) }) {

@@ -11,7 +11,6 @@ import java.security.MessageDigest
 import java.util.concurrent.Callable
 import org.gradle.api.GradleException
 import org.gradle.api.Project
-import org.gradle.api.artifacts.ExternalModuleDependency
 import org.gradle.api.provider.Provider
 import org.gradle.api.tasks.PathSensitivity
 import org.jetbrains.kotlin.gradle.plugin.KotlinBasePlugin
@@ -47,42 +46,7 @@ class KPlusPlusCompilerGradlePlugin : KotlinCompilerPluginSupportPlugin {
         // template-instantiation" path that has worked since M7.
         target.extensions.create("kplusplus", KPlusPlusExtension::class.java)
 
-        useInTreeFirJar(target)
         registerSyncTask(target)
-    }
-
-    /**
-     * #392: a consumer that includes the kplusplus `compiler` build (samples/v8) applies the
-     * in-tree plugin, so it must also get the in-tree FIR jar. [getPluginArtifact] names that jar
-     * as a module coordinate, and a `pluginManagement { includeBuild(...) }` substitutes no
-     * module dependencies, so the coordinate went to a repository: the consumer compiled against
-     * the last PUBLISHED FIR jar, and could not resolve at all once the repo version was bumped
-     * past it. Including `compiler` at the top level instead would substitute it, but would also
-     * hand the in-tree (unbundled) plugin to every build in the composite, `:krapper` included,
-     * whose self-host sync then depends on its own link task. So swap the coordinate here for
-     * the jar the included build produces, built on demand.
-     *
-     * Only the consumer's OWN included builds are looked at, so a build that merely sits in
-     * the same composite (the repo root, which applies the published plugin) is untouched.
-     */
-    private fun useInTreeFirJar(target: Project) {
-        val compiler = target.gradle.includedBuilds.firstOrNull { build ->
-            File(build.projectDir, "settings.gradle.kts").let {
-                it.isFile && it.readText().contains("include(\":$PLUGIN_NAME\")")
-            }
-        } ?: return
-        val firJar = target.files(
-            File(compiler.projectDir, "plugin/build/libs/$PLUGIN_NAME-$PLUGIN_VERSION.jar")
-        ).builtBy(compiler.task(":$PLUGIN_NAME:jar"))
-        target.configurations.configureEach { configuration ->
-            configuration.withDependencies { dependencies ->
-                val swapped = dependencies.removeIf {
-                    it is ExternalModuleDependency && it.group == PLUGIN_GROUP &&
-                        it.name == PLUGIN_NAME
-                }
-                if (swapped) dependencies.add(target.dependencies.create(firJar))
-            }
-        }
     }
 
     /**
