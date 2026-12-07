@@ -14,7 +14,7 @@ pluginManagement {
     // PLUGIN development happens in an example (samples/*) that includeBuilds compiler. Bump
     // this version on each release.
     plugins {
-        id("com.monkopedia.kplusplus.compiler") version "0.3.7"
+        id("com.monkopedia.kplusplus.compiler") version "0.3.8"
     }
     // Typed build logic (the feature matrix's matrixReport, #299). Its group is not
     // com.monkopedia.kplusplus, so it substitutes none of our coordinates.
