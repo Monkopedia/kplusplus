@@ -17,6 +17,7 @@ package com.monkopedia.krapper.generator.builders
 
 import com.monkopedia.krapper.generator.DropPhase
 import com.monkopedia.krapper.generator.Utils.printerrln
+import com.monkopedia.krapper.generator.codegen.WrapperCompileError
 import com.monkopedia.krapper.generator.dropLedger
 import com.monkopedia.krapper.generator.resolvedmodel.ResolvedClass
 import com.monkopedia.krapper.generator.resolvedmodel.ResolvedElement
@@ -79,6 +80,14 @@ object LogPolicy : CodeGenerationPolicy {
         drop(cls.type.toString(), t)
 
     private fun drop(symbol: String, t: Throwable) {
+        // #383: an error compiling the wrapper is clang's, at a place in the header; no
+        // generator stack trace says anything about it.
+        val compile = generateSequence(t) { it.cause }.filterIsInstance<WrapperCompileError>()
+            .firstOrNull()
+        if (compile != null) {
+            dropLedger.record(symbol, t.message!!, DropPhase.GENERATE, compile.error.location)
+            return
+        }
         printerrln("Error while generating $symbol")
         printerrln(t.stackTraceToString())
         dropLedger.record(symbol, "Code generation failed: ${t.message}", DropPhase.GENERATE)

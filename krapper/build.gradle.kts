@@ -300,6 +300,9 @@ kplusplus {
         // #297: the files that parse opened, so the sync can track the headers it reached
         // only transitively. The SourceManager walk is C++-side; one string comes back.
         "kppbridge::lastParseIncludes",
+        // #383: the generated wrapper's compile errors, each with the wrapper function its
+        // instantiation chain starts from (DiagnosticConsumer/SourceManager are unbound).
+        "kppbridge::wrapperErrors",
         // The CIndex GetTemplateArguments mirror — written-args preference + dependent-
         // specialization decode (see clang_slice.h).
         "kppbridge::numTemplateArgs",

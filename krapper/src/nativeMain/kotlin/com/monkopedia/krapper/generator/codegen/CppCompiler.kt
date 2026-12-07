@@ -20,6 +20,8 @@ import com.monkopedia.krapper.DiagnosticPhase
 import com.monkopedia.krapper.Severity
 import com.monkopedia.krapper.SourceLocation
 import com.monkopedia.krapper.generator.Log
+import com.monkopedia.krapper.parser.CppParser
+import kppbridge.wrapperErrors
 import platform.posix.remove
 import platform.posix.system
 
@@ -29,13 +31,14 @@ class CppCompiler(
     private val cppStandard: String = "c++14"
 ) {
 
-    suspend fun compile(
+    /** Compile [cppFile] into the output library; the [Failure] when it does not compile. */
+    fun compile(
         cppFile: File,
         header: List<String>,
         library: List<String>,
         // Extra -I roots from the module's headerDirectory(...); see CompileFlags.
         extraIncludeDirs: List<String> = emptyList()
-    ) {
+    ): Failure? {
         val flags = CompileFlags(
             header,
             library,
@@ -55,19 +58,45 @@ class CppCompiler(
             ""
         }
         remove(logFile)
-        if (result == 0) return
-        // #185: the wrapper compile is where a binding gap actually BITES, and the compiler
-        // already told us exactly where. Report the parsed positions as diagnostics and keep
-        // the failure ITSELF short — the raw log drops to info, where it is still one `--info`
-        // away (and still printed outright on the CLI, whose logger is stdout).
-        val diagnostics = parseCompilerOutput(output)
-        Log.i("Wrapper compile failed. Command:\n$command\n\nOutput:\n$output")
-        Log.diagnostics(diagnostics)
-        val errors = diagnostics.count { it.severity == Severity.ERROR }
-        error(
-            "the generated C++ wrapper failed to compile (exit $result, $errors error(s)); " +
-                "the full compiler output is logged at info level"
-        )
+        if (result == 0) return null
+        return Failure(command, result, output) {
+            val args = CppParser.driverArgs(cppStandard, flags.includePaths) +
+                flags.defines.joinToString("") { "\n-D$it" }
+            decodeWrapperErrors(wrapperErrors(cppFile.path, args).orEmpty())
+        }
+    }
+
+    /** A failed wrapper compile: its [command], [exit] status and [output]. */
+    class Failure(
+        val command: String,
+        val exit: Int,
+        val output: String,
+        findErrors: () -> List<WrapperError>
+    ) {
+        /**
+         * The errors clang gives compiling the wrapper, each with the wrapper function it is
+         * reached from (#383, see `kppbridge::wrapperErrors`). Clang compiles it again, in
+         * process, to find them.
+         */
+        val errors: List<WrapperError> by lazy(findErrors)
+
+        /** Fail the run with this failure, and [why] it could not be recovered from. */
+        suspend fun raise(why: String? = null): Nothing {
+            // #185: the wrapper compile is where a binding gap actually BITES, and the
+            // compiler already told us exactly where. Report the parsed positions as
+            // diagnostics and keep the failure ITSELF short — the raw log drops to info, where
+            // it is still one `--info` away (and still printed outright on the CLI, whose
+            // logger is stdout).
+            val diagnostics = parseCompilerOutput(output)
+            Log.i("Wrapper compile failed. Command:\n$command\n\nOutput:\n$output")
+            Log.diagnostics(diagnostics)
+            val errors = diagnostics.count { it.severity == Severity.ERROR }
+            error(
+                "the generated C++ wrapper failed to compile (exit $exit, $errors error(s))" +
+                    (why?.let { "; $it" } ?: "") +
+                    "; the full compiler output is logged at info level"
+            )
+        }
     }
 
     internal companion object {
@@ -99,3 +128,18 @@ class CppCompiler(
             }.toList()
     }
 }
+
+/**
+ * An error compiling the generated wrapper: its [message], where it is reported ([location], or
+ * null), and the name of the wrapper [function] it is reached from (empty when none).
+ */
+data class WrapperError(val function: String, val location: SourceLocation?, val message: String) {
+    override fun toString() = "${function.ifEmpty { "<no wrapper function>" }}: $location: $message"
+}
+
+/** Decodes `kppbridge::wrapperErrors`' records. */
+internal fun decodeWrapperErrors(raw: String): List<WrapperError> =
+    raw.lineSequence().filter { it.isNotBlank() }.map { line ->
+        val (function, location, message) = line.split('\t', limit = 3)
+        WrapperError(function, SourceLocation.parse(location), message)
+    }.toList()

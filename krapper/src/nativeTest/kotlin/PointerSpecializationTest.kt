@@ -25,6 +25,7 @@ import com.monkopedia.krapper.IndexRequest
 import com.monkopedia.krapper.KrapperConfig
 import com.monkopedia.krapper.ReferencePolicy
 import com.monkopedia.krapper.generator.codegen.File
+import com.monkopedia.krapper.generator.codegen.MAX_FAILED_COMPILES
 import com.monkopedia.krapper.parser.maxSpecializationDepth
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -198,13 +199,18 @@ class PointerSpecializationTest {
 
     // Asserts [spec] is not bound, the User member [field] that names it is dropped, and
     // [spec] is ledgered once, at parse.
-    private fun assertDropped(out: Output, spec: String, field: String) {
+    private fun assertDropped(
+        out: Output,
+        spec: String,
+        field: String,
+        phase: DiagnosticPhase = DiagnosticPhase.PARSE
+    ) {
         assertPartial(out)
         assertFalse(out.kotlin.values.any { "@krapper.CppBinding(\"$spec\")" in it })
         val user = out.bindingOf("p::User")
         assertFalse("var $field" in user, user)
         assertEquals(
-            listOf(DiagnosticPhase.PARSE),
+            listOf(phase),
             out.drops.filter { it.symbol == spec }.map { it.phase },
             "${out.drops}"
         )
@@ -420,6 +426,151 @@ class PointerSpecializationTest {
 
     @Test
     fun a_record_aligned_as_such_a_chain_is_dropped_in_either_order() = assertSizingDropped("Ar")
+
+    // #383: clang instantiates a member function's body and exception specification, and the
+    // default member initializers a constructor reads, only when one is used. The header uses
+    // none of these, so it is valid, but each is ill-formed for `int` (or needs `PV<int>`, whose
+    // chain never completes), and the wrapper's compile instantiates it. The member alone drops,
+    // ledgered with clang's error, and the rest of the specialization binds, whichever is named
+    // first.
+    private val lazyMembers = "template<class T> struct PV { int c; PV<T*> next; };\n" +
+        "template<class T> struct Mf { int f() { return BAD; } int g() { return 1; } int k; };\n" +
+        "template<class T> struct Mc { Mc() { (void)BAD; } Mc(int) {} int k; };\n" +
+        "template<class T> struct Mi { int s = BAD; int k; };\n" +
+        "template<class T> struct Mn { void f() noexcept(BAD > 0) {} int g() { return 2; }\n" +
+        "  int k; };\n"
+
+    private fun assertMembersDropped(bad: String, vararg errors: String) {
+        val decls = lazyMembers.replace("BAD", bad)
+        val members = listOf("Mf" to "f", "Mc" to "Mc<T>", "Mi" to "new", "Mn" to "f")
+        for (order in listOf("PV<int> *z; ALL", "ALL PV<int> *z;")) {
+            val all = members.joinToString(" ") { (template, _) ->
+                "$template<int> *${template.lowercase()};"
+            }
+            val user = order.replace("ALL", all)
+            val out = generateBounded("$user Tm<float*> *ptr;", decls)
+            assertPartial(out)
+            for ((template, member) in members) {
+                val symbol = "p::$template<int>::$member"
+                val row =
+                    out.drops.singleOrNull { it.symbol == symbol }
+                        ?: error("$user: no $symbol in ${out.drops}")
+                assertEquals(DiagnosticPhase.GENERATE, row.phase)
+                assertTrue(
+                    row.message.startsWith("does not compile in the wrapper: ") &&
+                        errors.any { it in row.message },
+                    "$user: ${row.message}"
+                )
+                assertTrue(row.location?.file?.endsWith("p.h") == true, "$user: $row")
+                val binding = out.bindingOf("p::$template<int>")
+                assertTrue("var k: Int" in binding, binding)
+                assertTrue("var ${template.lowercase()}" in out.bindingOf("p::User"), user)
+            }
+            for (spec in listOf("p::Mf<int>", "p::Mn<int>")) {
+                val binding = out.bindingOf(spec)
+                assertTrue("fun g(" in binding && "fun f(" !in binding, binding)
+            }
+            // `Mc(int)` stays; `Mc()` and `Mi`'s implicit default constructor do not.
+            assertTrue("p::Mc<int>(_arg_0)" in out.wrapper, out.wrapper)
+            assertFalse("p::Mc<int>()" in out.wrapper || "p::Mi<int>()" in out.wrapper, out.wrapper)
+        }
+    }
+
+    @Test
+    fun a_member_ill_formed_for_its_arguments_drops_alone_in_either_order() =
+        assertMembersDropped("T::foo()", "type 'int' cannot be used prior to '::'")
+
+    // Clang reports `PV<int>`'s failure once, for the first use; the others are left ill-formed
+    // by it, and drop with it.
+    @Test
+    fun a_member_needing_a_chain_growing_without_end_drops_alone_in_either_order() =
+        assertMembersDropped(
+            "sizeof(PV<T>)",
+            "recursive template instantiation exceeded",
+            "is left ill-formed by an error reported for another use"
+        )
+
+    // #383: a member needing another that is ill-formed drops too, whichever is instantiated
+    // first: clang reports the error once, in the instantiation of `g` the first use started.
+    @Test
+    fun a_member_calling_an_ill_formed_one_drops_with_it_in_either_order() {
+        val decls = "template<class T> struct Cf { int f() { return g(); }\n" +
+            "  int g() { return T::foo(); } int k; };\n" +
+            "template<class T> struct Cg { int g() { return T::foo(); }\n" +
+            "  int f() { return g(); } int k; };\n"
+        val out = generate("Cf<int> *cf; Cg<int> *cg; Tm<float*> *ptr;", decls)
+        for (symbol in listOf("p::Cf<int>::f", "p::Cf<int>::g", "p::Cg<int>::f", "p::Cg<int>::g")) {
+            assertTrue(out.drops.any { it.symbol == symbol }, "$symbol: ${out.drops}")
+        }
+        for (spec in listOf("p::Cf<int>", "p::Cg<int>")) {
+            assertTrue("var k: Int" in out.bindingOf(spec), spec)
+        }
+    }
+
+    // #383: every binding destroys what it allocates, so a destructor that does not compile drops
+    // the specialization, in either order. A holder binds no destructor of its own (it is
+    // implicit), but its implicit constructor destroys its member if it throws: clang
+    // instantiates `~Hd` from where it defines it, which the wrapper's constructor uses, so that
+    // constructor drops too.
+    @Test
+    fun an_ill_formed_destructor_drops_its_specialization_and_holder_in_either_order() {
+        val decls = "template<class T> struct Hd { ~Hd() { T::foo(); } int k; };\n" +
+            "template<class T> struct Hh { Hd<T> h; int k; };\n"
+        val error = "does not compile in the wrapper: type 'int' cannot be used"
+        for (user in listOf("Hd<int> *d; Hh<int> *h;", "Hh<int> *h; Hd<int> *d;")) {
+            val out = generate("$user Tm<float*> *ptr;", decls)
+            assertDropped(out, "p::Hd<int>", "d", DiagnosticPhase.GENERATE)
+            val reason = out.drops.single { it.symbol == "p::Hd<int>" }.message
+            assertTrue("~Hd<T>: $error" in reason, "$user: $reason")
+            val constructor = out.drops.single { it.symbol == "p::Hh<int>::new" }.message
+            assertTrue(error in constructor, "$user: $constructor")
+            assertFalse("p::Hh<int>(" in out.wrapper, out.wrapper)
+            assertTrue("var k: Int" in out.bindingOf("p::Hh<int>"))
+        }
+    }
+
+    // #383: more members needing the failed `PV<int>` than the rounds a wrapper may fail: clang
+    // reports the failure once, and every other use is left ill-formed by it, so all of them drop
+    // in the same round. Members only pointing at it are well-formed, and bind.
+    @Test
+    fun every_member_needing_a_failed_specialization_drops_in_one_round() {
+        val members = (0..MAX_FAILED_COMPILES).joinToString(" ") {
+            "int f$it() { return sizeof(PV<T>); }"
+        }
+        val decls = "template<class T> struct PV { int c; PV<T*> next; };\n" +
+            "template<class T> struct Dr { $members int k;\n" +
+            "  int g() { PV<T>* q = nullptr; return q == nullptr; }\n" +
+            "  int h() { return sizeof(PV<T>*); } };\n"
+        val out = generateBounded("Dr<int> *d; Tm<float*> *ptr;", decls)
+        for (i in 0..MAX_FAILED_COMPILES) {
+            val row = out.drops.singleOrNull { it.symbol == "p::Dr<int>::f$i" }
+                ?: error("no f$i in ${out.drops}")
+            assertTrue(
+                "recursive template instantiation exceeded" in row.message ||
+                    "p::Dr<int>::f$i is left ill-formed by an error" in row.message,
+                row.message
+            )
+        }
+        val binding = out.bindingOf("p::Dr<int>")
+        assertTrue("var k: Int" in binding && "fun g(" in binding && "fun h(" in binding, binding)
+    }
+
+    // #383: a chain too deep that branches (`BR<T>` holds two of the next level) is a tree of
+    // 2^depth instantiations. The compile fails fast on the first, as clang makes it fatal; the
+    // recovery must too, not explore the tree.
+    @Test
+    fun a_member_needing_a_branching_chain_drops_without_exploring_it() {
+        val decls = "template<class T> struct W1 {}; template<class T> struct W2 {};\n" +
+            "template<class T> struct BR { BR<W1<T>> a; BR<W2<T>> b; int c; };\n" +
+            "template<class T> struct Ub { int f() { return sizeof(BR<T>); }\n" +
+            "  int g() { return 1; } int k; };\n"
+        val out = generateBounded("Ub<int> *u; Tm<float*> *ptr;", decls)
+        val row = out.drops.singleOrNull { it.symbol == "p::Ub<int>::f" }
+            ?: error("no f in ${out.drops}")
+        assertTrue("recursive template instantiation exceeded" in row.message, row.message)
+        val binding = out.bindingOf("p::Ub<int>")
+        assertTrue("fun g(" in binding && "fun f(" !in binding, binding)
+    }
 
     // #371: a chain that ends, but deeper than the parse's limit, is cut there too. Past the
     // limit clang falls back to the primary, so it drops with the limit as its reason rather
