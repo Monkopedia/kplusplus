@@ -59,10 +59,11 @@ class GeneratedBindings(val header: String, val wrapper: String, val emitted: Li
  * arguments it is bound with. Each error is traced, through clang's own record of what it was
  * instantiating and why, to the wrapper functions it is reached from, and [CppWriter.functions]
  * says which element each was generated for. What fails is ledgered with the error, and the
- * outputs are generated again and recompiled. An error that reaches no wrapper function fails
- * the run, as does a wrapper still failing after [MAX_FAILED_COMPILES] rounds; one failure can
- * hide another (a type whose instantiation already failed fails nothing more), so a round need
- * not find them all. A wrapper that compiles costs one compile, as it always did.
+ * outputs are generated again and recompiled. An error that reaches no wrapper function (one
+ * outside any instantiation of the headers' declarations: a defect of the generated code) fails
+ * the run, as does a wrapper still failing after [maxFailedCompiles] rounds. A use of what an
+ * error left ill-formed is dropped with it, so one round normally finds them all; the bound is a
+ * backstop. A wrapper that compiles costs one compile, as it always did.
  *
  * Every failure names an element of the model, so each failing pass removes at least one and
  * this terminates.
@@ -76,6 +77,7 @@ suspend fun generateBindings(
     srcDir: File,
     policy: CodeGenerationPolicy,
     referencePolicy: ReferencePolicy,
+    maxFailedCompiles: Int = MAX_FAILED_COMPILES,
     compile: suspend (GeneratedBindings) -> CppCompiler.Failure? = { null }
 ): GeneratedBindings {
     var model = classes
@@ -97,9 +99,9 @@ suspend fun generateBindings(
         if (failures.failed.isEmpty()) {
             val bindings = GeneratedBindings(header, wrapper, model)
             val failure = compile(bindings) ?: return bindings
-            if (++failedCompiles > MAX_FAILED_COMPILES) {
+            if (++failedCompiles > maxFailedCompiles) {
                 failure.raise(
-                    "still failing after dropping what failed $MAX_FAILED_COMPILES times: " +
+                    "still failing after dropping what failed $maxFailedCompiles times: " +
                         failure.errors.joinToString("; ")
                 )
             }

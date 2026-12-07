@@ -440,7 +440,7 @@ class PointerSpecializationTest {
         "template<class T> struct Mn { void f() noexcept(BAD > 0) {} int g() { return 2; }\n" +
         "  int k; };\n"
 
-    private fun assertMembersDropped(bad: String, error: String) {
+    private fun assertMembersDropped(bad: String, vararg errors: String) {
         val decls = lazyMembers.replace("BAD", bad)
         val members = listOf("Mf" to "f", "Mc" to "Mc<T>", "Mi" to "new", "Mn" to "f")
         for (order in listOf("PV<int> *z; ALL", "ALL PV<int> *z;")) {
@@ -457,7 +457,8 @@ class PointerSpecializationTest {
                         ?: error("$user: no $symbol in ${out.drops}")
                 assertEquals(DiagnosticPhase.GENERATE, row.phase)
                 assertTrue(
-                    "does not compile in the wrapper: $error" in row.message,
+                    row.message.startsWith("does not compile in the wrapper: ") &&
+                        errors.any { it in row.message },
                     "$user: ${row.message}"
                 )
                 assertTrue(row.location?.file?.endsWith("p.h") == true, "$user: $row")
@@ -479,11 +480,15 @@ class PointerSpecializationTest {
     fun a_member_ill_formed_for_its_arguments_drops_alone_in_either_order() =
         assertMembersDropped("T::foo()", "type 'int' cannot be used prior to '::'")
 
-    // Clang fails `PV<int>` once per compile, and a later use of it reports nothing, so these
-    // drop one per round.
+    // Clang reports `PV<int>`'s failure once, for the first use; the others are left ill-formed
+    // by it, and drop with it.
     @Test
     fun a_member_needing_a_chain_growing_without_end_drops_alone_in_either_order() =
-        assertMembersDropped("sizeof(PV<T>)", "recursive template instantiation exceeded")
+        assertMembersDropped(
+            "sizeof(PV<T>)",
+            "recursive template instantiation exceeded",
+            "is left ill-formed by an error reported for another use"
+        )
 
     // #383: a member needing another that is ill-formed drops too, whichever is instantiated
     // first: clang reports the error once, in the instantiation of `g` the first use started.
@@ -524,38 +529,27 @@ class PointerSpecializationTest {
         }
     }
 
-    // #383: an error can hide another. `f` and `g` both need `PV<int>`, whose instantiation fails
-    // once per compile, so only the first use is reported: `g` fails only once `f` is gone.
+    // #383: more members needing the failed `PV<int>` than the rounds a wrapper may fail: clang
+    // reports the failure once, and every other use is left ill-formed by it, so all of them drop
+    // in the same round.
     @Test
-    fun members_failing_in_different_rounds_both_drop() {
-        val decls = "template<class T> struct PV { int c; PV<T*> next; };\n" +
-            "template<class T> struct Dr { int f() { return sizeof(PV<T>); }\n" +
-            "  int g() { return sizeof(PV<T>); } int k; };\n"
-        val out = generateBounded("Dr<int> *d; Tm<float*> *ptr;", decls)
-        for (symbol in listOf("p::Dr<int>::f", "p::Dr<int>::g")) {
-            val row = out.drops.singleOrNull { it.symbol == symbol }
-                ?: error("no $symbol in ${out.drops}")
-            assertTrue("recursive template instantiation exceeded" in row.message, row.message)
-        }
-        assertTrue("var k: Int" in out.bindingOf("p::Dr<int>"))
-    }
-
-    // #383: a wrapper still failing after the last round fails the run, with what still fails.
-    @Test
-    fun a_wrapper_still_failing_after_the_last_round_fails_the_run() {
+    fun every_member_needing_a_failed_specialization_drops_in_one_round() {
         val members = (0..MAX_FAILED_COMPILES).joinToString(" ") {
             "int f$it() { return sizeof(PV<T>); }"
         }
         val decls = "template<class T> struct PV { int c; PV<T*> next; };\n" +
             "template<class T> struct Dr { $members int k; };\n"
-        val message = assertFails {
-            generateBounded("Dr<int> *d; Tm<float*> *ptr;", decls)
-        }.message.orEmpty()
-        assertTrue(
-            "still failing after dropping what failed $MAX_FAILED_COMPILES times" in message,
-            message
-        )
-        assertTrue("recursive template instantiation exceeded" in message, message)
+        val out = generateBounded("Dr<int> *d; Tm<float*> *ptr;", decls)
+        for (i in 0..MAX_FAILED_COMPILES) {
+            val row = out.drops.singleOrNull { it.symbol == "p::Dr<int>::f$i" }
+                ?: error("no f$i in ${out.drops}")
+            assertTrue(
+                "recursive template instantiation exceeded" in row.message ||
+                    "p::Dr<int>::f$i is left ill-formed by an error" in row.message,
+                row.message
+            )
+        }
+        assertTrue("var k: Int" in out.bindingOf("p::Dr<int>"))
     }
 
     // #371: a chain that ends, but deeper than the parse's limit, is cut there too. Past the

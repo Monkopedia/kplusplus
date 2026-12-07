@@ -15,6 +15,7 @@
 #include <clang/Tooling/Tooling.h>
 #include <clang/Lex/Lexer.h>
 #include <clang/Basic/Diagnostic.h>
+#include <clang/Basic/DiagnosticSema.h>
 #include <clang/Basic/SourceManager.h>
 #include <clang/Frontend/FrontendAction.h>
 #include <clang/Sema/Scope.h>
@@ -447,15 +448,58 @@ class DirectUses : public clang::RecursiveASTVisitor<DirectUses> {
     }
 };
 
+// #383: whether [decl] is left ill-formed: invalid, or holding an expression clang could not
+// build or naming a class an error left invalid (what is left of a use of a declaration an
+// earlier error made invalid, which reports nothing more).
+inline bool leftIllFormed(const clang::Decl *decl) {
+    struct FindsErrors : clang::RecursiveASTVisitor<FindsErrors> {
+        bool found = false;
+        bool shouldVisitImplicitCode() const { return true; }
+        bool VisitExpr(clang::Expr *expr) {
+            found = expr->containsErrors() || invalid(expr->getType());
+            return !found;
+        }
+        bool VisitTypeLoc(clang::TypeLoc type) {
+            found = invalid(type.getType());
+            return !found;
+        }
+        static bool invalid(clang::QualType type) {
+            if (type.isNull()) return false;
+            // A pointer or reference to it is well-formed.
+            const clang::CXXRecordDecl *record =
+                type.getNonReferenceType()->getBaseElementTypeUnsafe()->getAsCXXRecordDecl();
+            return record && record->isInvalidDecl();
+        }
+        bool in(const clang::Stmt *stmt) {
+            TraverseStmt(const_cast<clang::Stmt *>(stmt));
+            return found;
+        }
+    };
+    if (decl->isInvalidDecl()) return true;
+    if (const auto *field = llvm::dyn_cast<clang::FieldDecl>(decl))
+        return FindsErrors().in(field->getInClassInitializer());
+    if (const auto *param = llvm::dyn_cast<clang::ParmVarDecl>(decl))
+        return param->hasDefaultArg() && !param->hasUninstantiatedDefaultArg() &&
+               !param->hasUnparsedDefaultArg() && FindsErrors().in(param->getDefaultArg());
+    const auto *function = llvm::dyn_cast<clang::FunctionDecl>(decl);
+    const clang::FunctionDecl *definition = function ? function->getDefinition() : nullptr;
+    return definition &&
+           (definition->isInvalidDecl() || FindsErrors().in(definition->getBody()));
+}
+
 // #383: each error of a compile, with where it is reported, what was being instantiated or
 // defined when it was (the entity of each context under way: the function, initializer or
-// argument it failed in, and what needed that), and the use that started each.
+// argument it failed in, and what needed that), and the use that started each. Only an error
+// clang reports while instantiating or defining a declaration of the headers is one a template's
+// arguments can explain ([instantiating]); any other, such as one in the wrapper's own text, is
+// a defect of the generated code and reaches no wrapper function, so it fails the run.
 class InstantiationErrorCollector : public clang::DiagnosticConsumer {
   public:
     struct Error {
         std::string message;
         std::vector<clang::SourceLocation> locations;
         std::vector<const clang::Decl *> entities;
+        bool instantiating = false;
     };
     std::vector<Error> errors;
     clang::Sema *sema = nullptr;
@@ -470,22 +514,34 @@ class InstantiationErrorCollector : public clang::DiagnosticConsumer {
         info.FormatDiagnostic(message);
         error.message = message.str().str();
         error.locations.push_back(info.getLocation());
-        if (sema)
+        if (sema && !sema->CodeSynthesisContexts.empty()) {
             for (const auto &active : sema->CodeSynthesisContexts) {
                 error.locations.push_back(active.PointOfInstantiation);
                 if (llvm::isa_and_nonnull<clang::FunctionDecl, clang::FieldDecl,
                                           clang::ParmVarDecl>(active.Entity))
                     error.entities.push_back(active.Entity->getCanonicalDecl());
             }
+            const clang::Decl *innermost = sema->CodeSynthesisContexts.back().Entity;
+            const clang::SourceManager &sources = sema->getSourceManager();
+            error.instantiating =
+                innermost &&
+                !sources.isInMainFile(sources.getExpansionLoc(innermost->getLocation()));
+        }
         errors.push_back(std::move(error));
     }
 
     // With the whole translation unit: one record per error and wrapper function (a function of
-    // the main file) it is attributed to. One is when it holds a location of the error. Clang
-    // instantiates a function a wrapper uses at the end of the translation unit, from where the
-    // use is, which need not be in the wrapper (the destructor of a member, used where the
-    // destructor of its class is implicitly defined), so one is also when it uses an entity of
-    // the error, directly or through what that uses (DirectUses).
+    // the main file) it is attributed to; an error that is not [Error.instantiating] is
+    // attributed to none. Clang instantiates a function a wrapper uses at the end of the
+    // translation unit, from where the use is, which need not be in the wrapper (the destructor
+    // of a member, used where the destructor of its class is implicitly defined), so an error is
+    // attributed to the wrapper functions that hold a location of it, and to those that use an
+    // entity of it, directly or through what that uses (DirectUses).
+    //
+    // Clang reports a declaration's failure once: a later use of it (a second member sizing the
+    // same failed specialization) reports nothing, and is left ill-formed (leftIllFormed). So,
+    // once an error is attributed, each wrapper function using a declaration of the headers so
+    // left, and attributed to no error, is too, with a record of its own.
     void HandleTranslationUnit(clang::ASTContext &context) {
         const clang::SourceManager &sources = context.getSourceManager();
         MainFileFunctions wrappers(sources);
@@ -493,50 +549,72 @@ class InstantiationErrorCollector : public clang::DiagnosticConsumer {
         // The declarations each wrapper function reaches, with what uses each.
         llvm::DenseMap<const clang::Decl *, llvm::SmallVector<const clang::Decl *, 4>> users;
         llvm::SmallPtrSet<const clang::Decl *, 32> seen;
-        llvm::SmallVector<const clang::Decl *, 64> pending;
+        std::vector<const clang::Decl *> reachable;
         for (const clang::FunctionDecl *wrapper : wrappers.functions) {
             if (seen.insert(wrapper->getCanonicalDecl()).second)
-                pending.push_back(wrapper->getCanonicalDecl());
+                reachable.push_back(wrapper->getCanonicalDecl());
         }
-        while (!pending.empty()) {
-            const clang::Decl *decl = pending.pop_back_val();
+        for (size_t i = 0; i < reachable.size(); ++i) {
             DirectUses direct;
-            direct.of(decl);
+            direct.of(reachable[i]);
             for (const clang::Decl *used : direct.uses) {
-                users[used].push_back(decl);
-                if (seen.insert(used).second) pending.push_back(used);
+                users[used].push_back(reachable[i]);
+                if (seen.insert(used).second) reachable.push_back(used);
             }
         }
-        for (const Error &error : errors) {
-            std::set<std::string> attributed;
-            for (clang::SourceLocation location : error.locations)
-                if (const clang::FunctionDecl *wrapper = wrappers.enclosing(location))
-                    attributed.insert(wrapper->getNameAsString());
+        // The wrapper functions using any of [entities], directly or not.
+        auto usersOf = [&](const std::vector<const clang::Decl *> &entities) {
+            std::set<std::string> found;
             llvm::SmallPtrSet<const clang::Decl *, 32> reached;
-            reached.insert(error.entities.begin(), error.entities.end());
-            llvm::SmallVector<const clang::Decl *, 64> walk(error.entities.begin(),
-                                                            error.entities.end());
+            reached.insert(entities.begin(), entities.end());
+            std::vector<const clang::Decl *> walk(entities.begin(), entities.end());
             while (!walk.empty()) {
-                const clang::Decl *decl = walk.pop_back_val();
+                const clang::Decl *decl = walk.back();
+                walk.pop_back();
                 if (wrappers.contains(decl))
-                    attributed.insert(llvm::cast<clang::FunctionDecl>(decl)->getNameAsString());
+                    found.insert(llvm::cast<clang::FunctionDecl>(decl)->getNameAsString());
                 for (const clang::Decl *user : users.lookup(decl))
                     if (reached.insert(user).second) walk.push_back(user);
             }
+            return found;
+        };
+        auto record = [&](const std::string &function, clang::SourceLocation at,
+                          std::string text) {
             std::string position;
-            clang::SourceLocation at = error.locations.front();
-            clang::PresumedLoc presumed = at.isValid() ? sources.getPresumedLoc(at)
-                                                       : clang::PresumedLoc();
+            clang::PresumedLoc presumed =
+                at.isValid() ? sources.getPresumedLoc(at) : clang::PresumedLoc();
             if (presumed.isValid())
                 position = std::string(presumed.getFilename()) + ":" +
                            std::to_string(presumed.getLine()) + ":" +
                            std::to_string(presumed.getColumn());
-            std::string text = error.message;
             std::replace(text.begin(), text.end(), '\t', ' ');
             std::replace(text.begin(), text.end(), '\n', ' ');
+            records.push_back(function + "\t" + position + "\t" + text);
+        };
+        std::set<std::string> failed;
+        for (const Error &error : errors) {
+            std::set<std::string> attributed;
+            if (error.instantiating) {
+                attributed = usersOf(error.entities);
+                for (clang::SourceLocation location : error.locations)
+                    if (const clang::FunctionDecl *wrapper = wrappers.enclosing(location))
+                        attributed.insert(wrapper->getNameAsString());
+            }
+            failed.insert(attributed.begin(), attributed.end());
             if (attributed.empty()) attributed.insert(std::string());
             for (const std::string &function : attributed)
-                records.push_back(function + "\t" + position + "\t" + text);
+                record(function, error.locations.front(), error.message);
+        }
+        if (failed.empty()) return;
+        for (const clang::Decl *decl : reachable) {
+            if (sources.isInMainFile(sources.getExpansionLoc(decl->getLocation())) ||
+                !leftIllFormed(decl))
+                continue;
+            std::string name = llvm::cast<clang::NamedDecl>(decl)->getQualifiedNameAsString();
+            for (const std::string &function : usersOf({decl}))
+                if (!failed.count(function))
+                    record(function, decl->getLocation(),
+                           name + " is left ill-formed by an error reported for another use");
         }
     }
 
@@ -589,7 +667,14 @@ class InstantiationErrorAction : public clang::ASTFrontendAction {
         struct Forward : clang::SemaConsumer {
             InstantiationErrorCollector &to;
             explicit Forward(InstantiationErrorCollector &to) : to(to) {}
-            void InitializeSema(clang::Sema &sema) override { to.sema = &sema; }
+            void InitializeSema(clang::Sema &sema) override {
+                to.sema = &sema;
+                // Fatal by default, so clang would check nothing after the first: a failed
+                // chain would hide every other error, one per round.
+                sema.getDiagnostics().setSeverity(
+                    clang::diag::err_template_recursion_depth_exceeded,
+                    clang::diag::Severity::Error, clang::SourceLocation());
+            }
             void ForgetSema() override { to.sema = nullptr; }
             void HandleTranslationUnit(clang::ASTContext &context) override {
                 to.HandleTranslationUnit(context);
@@ -610,12 +695,15 @@ class InstantiationErrorAction : public clang::ASTFrontendAction {
 // the wrapper's calls do, and one may be ill-formed for the arguments it is bound with. Sema's
 // stack of what it was instantiating when the error was reported names the declarations it
 // failed in; the wrapper functions using one, directly or through what they use, are the ones it
-// is reached from (see InstantiationErrorCollector). No limit on the errors: each must be seen.
+// is reached from (see InstantiationErrorCollector). An error raised outside any instantiation
+// of the headers' declarations (the wrapper's own text) is reached from none. No limit on the
+// errors: each must be seen.
 //
 // WIRE FORMAT: one record per line and wrapper function an error is reached from,
 // `function \t file:line:col \t message`, sorted, so the order clang reports them in does not
 // matter. The function is EMPTY for an error reached from none; the location is the error's own
-// presumed position, or empty. Tabs and newlines inside a message are folded to spaces.
+// presumed position (for a function only left ill-formed, the declaration's), or empty. Tabs and
+// newlines inside a message are folded to spaces.
 inline std::string wrapperErrors(const char *filename, const char *joinedArgs) {
     std::vector<std::string> command{"clang-tool", "-fsyntax-only", "-ferror-limit=0"};
     std::string current;
