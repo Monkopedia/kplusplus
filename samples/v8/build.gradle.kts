@@ -252,3 +252,18 @@ tasks.withType<org.jetbrains.kotlin.gradle.tasks.KotlinCompile>().all {
         jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_11)
     }
 }
+
+// #392: this sample exists to exercise the IN-TREE plugin, FIR jar included. Resolved to a
+// published jar it still configures and compiles, only against last release's checker, so CI
+// asserts where the jar comes from. Resolving the classpath only names the file; nothing builds.
+tasks.register("verifyInTreeFirJar") {
+    val classpath = configurations.named("kotlinCompilerPluginClasspathNativeMain")
+    val compilerBuild = rootDir.resolve("../../compiler").canonicalFile
+    doLast {
+        val fir = classpath.get().files.filter { it.name.startsWith("kplusplus-compiler-plugin") }
+        check(fir.isNotEmpty() && fir.all { it.canonicalFile.startsWith(compilerBuild) }) {
+            "The compiler-plugin classpath names FIR jar(s) $fir, not the one $compilerBuild makes."
+        }
+        logger.lifecycle("In-tree FIR jar: $fir")
+    }
+}

@@ -170,3 +170,8 @@ jobs:
 
       - name: Configure samples/v8 against the in-tree plugin
         run: ./gradlew -p samples/v8 --dry-run runDebugExecutableKlinker --no-daemon
+
+      # #392: configuring is not enough. A published FIR jar configures too, so prove the
+      # sample's compiler-plugin classpath names the jar the in-tree compiler build makes.
+      - name: Check samples/v8 compiles with the in-tree FIR jar
+        run: ./gradlew -p samples/v8 verifyInTreeFirJar --no-daemon
