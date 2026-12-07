@@ -346,35 +346,53 @@ class KotlinWriter(private val pkg: String, policy: CodeGenerationPolicy = Throw
      * The `deferDispose` every generated binding registers its C++ deletes with, in [pkg] (#355).
      *
      * Kotlin/Native runs a scope's defers as a chain: each one calls the one registered before
-     * it, so closing a scope that holds N of them recurses N deep. One defer per object made a
-     * loop over by-value returns in one `memScoped` overflow the stack. Instead, each scope's
-     * deletes go on one list, which a single defer, registered with the first, runs in a loop
-     * when the scope closes. They still run in reverse order of registration, at scope close.
-     * They run together, at the point the scope's first delete was registered: a plain `defer`
-     * registered between two generated objects now runs before both are deleted, not between.
+     * it, so closing a scope that holds N of them recurses N deep, and a loop over by-value
+     * returns in one `memScoped` overflowed the stack. Here a delete joins that same chain, but
+     * consecutive deletes share one link: if the scope's newest defer is already a
+     * `ScopeDisposals`, the delete goes on its list; otherwise a new one is pushed. A link runs
+     * its list newest first, then the link below it, so everything on the chain — deletes, a
+     * plain `defer` between them, another bindings module's deletes — unwinds in exact reverse
+     * order of registration, as C++ destroys locals, and the depth grows only where something
+     * else interleaves.
      *
-     * The list is per thread, so a scope used from two threads gets one list on each.
+     * Peeking at the chain needs `DeferScope.topDeferred`, which is `@PublishedApi internal`:
+     * every inlined `defer` already reads and writes it, so it is stable in practice, but the
+     * suppression it takes is not a supported API.
+     *
+     * A throwing delete does not skip the rest: the link runs all of them and the link below,
+     * then rethrows the first failure with the others suppressed onto it.
      */
     private fun renderDisposals(): String = """
+        |@file:Suppress("INVISIBLE_REFERENCE", "INVISIBLE_MEMBER")
+        |
         |package $pkg
         |
-        |import kotlin.native.concurrent.ThreadLocal
         |import kotlinx.cinterop.MemScope
         |
         |// BEGIN KRAPPER GEN for scope disposals
-        |@ThreadLocal
-        |private val pendingDisposals = HashMap<MemScope, MutableList<() -> Unit>>()
+        |private class ScopeDisposals(private val next: (() -> Unit)?) : () -> Unit {
+        |    val disposals = ArrayList<() -> Unit>()
+        |
+        |    override fun invoke() {
+        |        var failure: Throwable? = null
+        |        fun attempt(step: () -> Unit) {
+        |            try {
+        |                step()
+        |            } catch (t: Throwable) {
+        |                failure?.addSuppressed(t) ?: run { failure = t }
+        |            }
+        |        }
+        |        for (i in disposals.indices.reversed()) attempt(disposals[i])
+        |        next?.let(::attempt)
+        |        failure?.let { throw it }
+        |    }
+        |}
         |
         |@PublishedApi
         |internal fun MemScope.deferDispose(dispose: () -> Unit) {
-        |    pendingDisposals.getOrPut(this) {
-        |        mutableListOf<() -> Unit>().also { disposals ->
-        |            defer {
-        |                pendingDisposals.remove(this)
-        |                for (i in disposals.indices.reversed()) disposals[i]()
-        |            }
-        |        }
-        |    }.add(dispose)
+        |    val top = topDeferred
+        |    val link = top as? ScopeDisposals ?: ScopeDisposals(top).also { topDeferred = it }
+        |    link.disposals.add(dispose)
         |}
         |// END KRAPPER GEN for scope disposals
         |
