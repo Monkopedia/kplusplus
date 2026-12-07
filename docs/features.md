@@ -8,15 +8,21 @@ into `feature-tests/` by the scaffold-feature-row skill.
 the contract — each bullet becomes an `@Test` in `Cases.kt`.
 
 **How the harness sets Status.** `./gradlew :feature-tests:matrixReport` runs
-`:feature-tests` and `:featuregen`, writes every row of a table that has a
-`Test cases` column, and fails if the matrix and the tests disagree. CI runs it
-on every PR (root-build.yml) and fails if the committed file is out of date. A
-row's tests are the `` `FooTest` `` classes it cites in backticks, otherwise the
-class derived from its ID (`PR-int-rt` → `PrIntRtTest`). It fails on a failing
-or all-skipped test, and on a 🟢/🟡 row with no test results. A ⚪ or 🔴 row with
-no test is left alone, since neither claims support. Tables without a
-`Test cases` column have hand-set Status; their citations name the covering
-tests.
+`:feature-tests` and `:featuregen` and writes the Status of every row of every
+table with an `ID` and a `Status` column. It fails if the matrix and the tests
+disagree. CI runs it on every PR (root-build.yml) and fails if the committed file
+is out of date. A row's tests are the `` `FooTest` `` classes it cites in
+backticks, otherwise the class derived from its ID (`PR-int-rt` → `PrIntRtTest`).
+It fails on a failing or all-skipped test, and on a 🟢, 🟡 or `🔴 pinned` row with
+no test results. A ⚪ or plain 🔴 row with no test is left alone, since neither
+claims a measurement. The only hand-set parts are the qualifiers a passing run
+keeps: 🟡 and `🔴 pinned`.
+
+**Measured rows only shrink by hand.** `feature-tests/measured-rows.txt` lists
+every row the harness measured. matrixReport adds newly measured rows to it, and
+fails when a listed row is no longer measured (its citation dropped, its table's
+`Status` column renamed, the row deleted). To retire a row on purpose, delete its
+line from that file in the same change.
 
 | Status legend | |
 |---|---|
@@ -24,6 +30,7 @@ tests.
 | 🟢 | scaffolded and all cases pass |
 | 🟡 | scaffolded; some cases pass with documented workaround |
 | 🔴 | scaffolded; cases fail and need engineering |
+| 🔴 pinned | scaffolded; the passing tests assert the current limitation, which needs engineering |
 
 ## Primitives
 
@@ -136,7 +143,7 @@ it needs nested iterator-class wrapping (a genuinely deep, separate feature).
 | CU-map | `std::unordered_map<K,V>` | `cppUnorderedMap<K,V>()` | construct, `at`/`operator[]`/`count`/`erase`, `size`/`clear`/… | 🟢 | `std::map` parity for the lookup surface: a `mappedTypedefElement` reducer reconstructs unordered's collapsed `key_type`→param0 / `mapped_type`→param1 (libclang reports them as unresolvable `typename _Hashtable::…` since unordered has no base of its own), so `at`/`operator[]`/`count`/`erase` resolve. Earlier crash (uncompilable `initializer_list` ctor) also fixed. `find`/`insert`/`begin`/`end` still dropped (need iterator wrapping + the real `pair` value_type). `CuUnorderedMapTest` |
 | CU-set | `std::unordered_set<T>` | `cppUnorderedSet<T>()` | `insert`/`count`/`size`/`erase`/`clear` | 🟢 | usable like `std::set` — the set-style value_type reducer + `pair<iterator,bool>`→`bool` rewrite landed for `std::set` also unblocked unordered_set (same shape). `insert(7): Boolean`, `count`, `erase`. `find`/iteration still 🔴. `CuUnorderedSetTest` |
 
-## Smart pointers (unique_ptr partial 🟢; shared_ptr deeper 🔴)
+## Smart pointers (unique_ptr partial 🟡; shared_ptr deeper 🔴)
 
 Probed by direct instantiation; not scaffolded. The typedef-reducer pattern that
 unblocked container accessors/size doesn't reach these — smart pointers route
@@ -145,7 +152,7 @@ substitution, not just sibling-typedef reduction.
 
 | ID | Feature | C++ | Desired Kotlin | Status | Notes |
 |---|---|---|---|---|---|
-| SP-unique | `std::unique_ptr<T>` | `cppUniquePtr<T>()` | `get`/`release`/`pointer_reference` (operator->) | 🟢 partial | `get`/`release`/`operator->` + the pointer-taking `reset` now resolve: a `pointerTypedefElement` reducer maps the `pointer` C++11 alias → `_Tp*` via sibling `element_type`, then the existing `_Tp`→concrete engine substitutes. `operator*` (a dependent `add_lvalue_reference<element_type>::type` expr) and constructing a non-null `unique_ptr` from Kotlin (the `unique_ptr(pointer)` ctor) are follow-ups. `SpUniquePtrTest` |
+| SP-unique | `std::unique_ptr<T>` | `cppUniquePtr<T>()` | `get`/`release`/`pointer_reference` (operator->) | 🟡 | `get`/`release`/`operator->` + the pointer-taking `reset` now resolve: a `pointerTypedefElement` reducer maps the `pointer` C++11 alias → `_Tp*` via sibling `element_type`, then the existing `_Tp`→concrete engine substitutes. `operator*` (a dependent `add_lvalue_reference<element_type>::type` expr) and constructing a non-null `unique_ptr` from Kotlin (the `unique_ptr(pointer)` ctor) are follow-ups, so the support is partial. `SpUniquePtrTest` |
 | SP-shared | `std::shared_ptr<T>` | `cppSharedPtr<T>()` | — | 🔴 | generates **nothing** — base-class resolution fails: `shared_ptr` → `__shared_ptr<_Tp,_Lp>` → `__shared_ptr_access<...>` carry an unsubstituted `_Tp` plus an `unresolveable` `_Lp` lock-policy (a non-type/enum template param). Needs base-class template-arg substitution **and** non-type-param handling — strictly deeper than unique_ptr. Same base-class gap blocks the unordered accessors |
 | SP-weak | `std::weak_ptr<T>` | `cppWeakPtr<T>()` | — | 🔴 | not probed; expected to share shared_ptr's blockers |
 
@@ -234,25 +241,24 @@ OP-compare.)
 ## Operators on user value types
 
 A `Vec2` value type with overloaded operators, scaffolded into `:featuregen`
-(`OpArithmeticTest`, `OpRelationalTest`, `OpAssignTest`). krapper maps most
-operators (see `Operators.kt`); the gaps are `Vec2&`-returning compound ops and
-`operator()`/conversion operators.
+(`OpArithmeticTest`, `OpRelationalTest`, `OpAssignTest`, `OpCallTest`,
+`OpConvertTest`). krapper maps the operators through `Operators.kt`.
 
 | ID | C++ | Generated Kotlin | Status | Notes |
 |---|---|---|---|---|
 | OP-eq | `operator==` (hand-written) | `override fun equals` (IDENTITY on ptr) + `override fun hashCode` (`ptr.hashCode()`) + `valueEquals(o)` | 🟢 | Vec2's `==` is hand-written → Kotlin `==` is identity; the C++ value comparison is `valueEquals`; contract-sound. `OpRelationalTest` |
 | OP-eq-defaulted | `operator== = default` | `override fun equals(other: Any?)` (delegating) + `override fun hashCode()` (field-fold) | 🟢 | a C++20 defaulted `==` is memberwise, so `a == b` runs the C++ `==` and the field-fold hashCode is sound (equal ⇒ equal hash). VecEq, `OpRelationalTest` |
-| OP-neq | `operator!=` | `infix fun neq(o): Boolean` | 🟢 | |
-| OP-plus | `operator+` | `operator fun plus(o): Vec2` | 🟢 | real `a + b`; return-by-value via Holder |
-| OP-minus | `operator-` (binary) | `operator fun minus(o): Vec2` | 🟢 | |
-| OP-scale | `operator*(double)` | `operator fun times(scalar: Double): Vec2` | 🟢 | heterogeneous rhs resolves cleanly |
-| OP-index | `operator[](int)` | `operator fun get(i: Int): Double` | 🟢 | real `v[i]`; rhs is `Int` (the C++ `int`), unlike vector's `ULong` |
+| OP-neq | `operator!=` | `infix fun neq(o): Boolean` | 🟢 | `OpRelationalTest` |
+| OP-plus | `operator+` | `operator fun plus(o): Vec2` | 🟢 | real `a + b`; return-by-value via Holder. `OpArithmeticTest` |
+| OP-minus | `operator-` (binary) | `operator fun minus(o): Vec2` | 🟢 | `OpArithmeticTest` |
+| OP-scale | `operator*(double)` | `operator fun times(scalar: Double): Vec2` | 🟢 | heterogeneous rhs resolves cleanly. `OpArithmeticTest` |
+| OP-index | `operator[](int)` | `operator fun get(i: Int): Double` | 🟢 | real `v[i]`; rhs is `Int` (the C++ `int`), unlike vector's `ULong`. `OpRelationalTest` |
 | OP-compare | `operator<` | `operator fun compareTo(o): Int` (+ `: Comparable<Self>`) | 🟢 | maps to a real Kotlin `compareTo` synthesized from the single `<` (`this<o → -1`, `o<this → 1`, else `0`), so `a < b`/`a > b`/`sorted()` all work. GT/LTEQ/GTEQ stay infix (Kotlin derives them from compareTo). `OpRelationalTest` |
-| OP-unary-minus | `operator-()` | `operator fun unaryMinus(): Vec2` | 🟢 | real prefix `-v` |
+| OP-unary-minus | `operator-()` | `operator fun unaryMinus(): Vec2` | 🟢 | real prefix `-v`. `OpArithmeticTest` |
 | OP-assign | `Vec2& operator=` | `infix fun assign(o): Vec2?` | 🟢 | in-place copy works AND the `Vec2&` self-reference surfaces as a non-owning `Vec2?` (same OB-return-ref path), so the result is usable and chains. `OpAssignTest` |
 | OP-pluseq | `Vec2& operator+=` | `infix fun plusEquals(o): Vec2?` | 🟢 | mutation works AND returns the receiver wrapper (non-owning `Vec2?`), so `(a plusEquals b)!! plusEquals c` chains onto the same storage. `OpAssignTest` |
 | OP-call | `operator()` | `operator fun invoke(s: Double): Double` | 🟢 | idiomatic — `v(s)`. A `CALL` operator (matches `operator()` of any arity) → `KotlinOperator("invoke")`. (Was a SIGABRT, briefly a `_call` fallback, now real `invoke`.) |
-| OP-convert | `explicit operator double()` | — | 🔴 | conversion operators silently dropped (no `toDouble`); not in `ALL_OPERATORS` |
+| OP-convert | `explicit operator double()` | `fun toDouble(): Double` | 🟢 | a conversion operator surfaces as `to<Type>()` named after the destination scalar type; the C wrapper does `(double)*self`. `OpConvertTest` |
 
 ## Passing & returning user objects
 
@@ -265,15 +271,15 @@ neither double-free nor auto-free; only **by-value** returns get a `_Holder`
 
 | ID | Convention | Generated Kotlin | Status | Notes |
 |---|---|---|---|---|
-| OB-byval-arg | by-value arg | `describePoint(p: Point2): Unit` | 🟢 | real copy-on-entry; C++ mutating its copy doesn't touch the caller's |
-| OB-constref-arg | `const T&` arg | `sumCoords(p: Point2): Int` | 🟢 | |
-| OB-ptr-arg | `T*` arg (mutating) | `shiftPoint(p: Point2?, …)` | 🟢 | nullable; in-place mutation visible + accumulates |
-| OB-mutate-ref | `T&` out-param | `zeroPoint(p: Point2): Unit` | 🟢 | **no defensive copy** — write-back lands on the caller's struct |
-| OB-return-byval | return by value | `makePoint(x,y): Point2` | 🟢 | placement-new into `Point2_Holder()` |
-| OB-return-ptr-borrowed | borrowed `T*` return | `borrowGlobal(): Point2?` | 🟢 | non-owning wrapper, no dispose — safe |
+| OB-byval-arg | by-value arg | `describePoint(p: Point2): Unit` | 🟢 | real copy-on-entry; C++ mutating its copy doesn't touch the caller's. `ObArgTest` |
+| OB-constref-arg | `const T&` arg | `sumCoords(p: Point2): Int` | 🟢 | `ObArgTest` |
+| OB-ptr-arg | `T*` arg (mutating) | `shiftPoint(p: Point2?, …)` | 🟢 | nullable; in-place mutation visible + accumulates. `ObArgTest` |
+| OB-mutate-ref | `T&` out-param | `zeroPoint(p: Point2): Unit` | 🟢 | **no defensive copy** — write-back lands on the caller's struct. `ObArgTest` |
+| OB-return-byval | return by value | `makePoint(x,y): Point2` | 🟢 | placement-new into `Point2_Holder()`. `ObReturnTest` |
+| OB-return-ptr-borrowed | borrowed `T*` return | `borrowGlobal(): Point2?` | 🟢 | non-owning wrapper, no dispose — safe. `ObReturnTest` |
 | OB-return-ptr-owned | owned `T*` return | `allocPoint()?.owned()` or `.dispose()` | 🟢 | returns a non-owning wrapper (default = borrowed, safer); caller opts into destruction via the generated `.owned()` (defers `~T()` to scope end, returns `this`) or `.dispose()` (now). Surfaces the existing dispose C fn; virtual-aware. `ObOwnedTest` |
-| OB-return-ref | `T&` return | `globalRef(): Point2?` | 🟢 | non-owning; **write-through the binding's setters mutates the underlying object** (predicted 🔴, actually works) |
-| OB-null-return | nullable `T*` return | `maybePoint(give): Point2?` | 🟢 | `false`→null, `true`→non-null |
+| OB-return-ref | `T&` return | `globalRef(): Point2?` | 🟢 | non-owning; **write-through the binding's setters mutates the underlying object** (predicted 🔴, actually works). `ObReturnTest` |
+| OB-null-return | nullable `T*` return | `maybePoint(give): Point2?` | 🟢 | `false`→null, `true`→non-null. `ObReturnTest` |
 
 ## Default arguments & overloading
 
@@ -282,13 +288,13 @@ default *values* are ABI-erased; variadic/`initializer_list` don't.
 
 | ID | C++ | Generated Kotlin | Status | Notes |
 |---|---|---|---|---|
-| DA-default-arg | `add(int, int=10, int=0)` | `add(a, b, c): Int` | 🟢 | all params pass through |
-| DA-omit-default | calling `add(1)` | `add(a, b: Int = 10, c: Int = 0)` | 🟢 | C++ default args surface as Kotlin default params — `add(1)`==11. Default value recovered from libclang (tokenize the default sub-expr); rendered per the param's Kotlin type |
+| DA-default-arg | `add(int, int=10, int=0)` | `add(a, b, c): Int` | 🟢 | all params pass through. `DaDefaultOverloadTest` |
+| DA-omit-default | calling `add(1)` | `add(a, b: Int = 10, c: Int = 0)` | 🟢 | C++ default args surface as Kotlin default params — `add(1)`==11. Default value recovered from libclang (tokenize the default sub-expr); rendered per the param's Kotlin type. `DaDefaultOverloadTest` |
 | DA-default-method | `format(int, int=0, char=' ')` | `format(s, width: Int = 0, fill: Byte = ' '.code.toByte())` | 🟢 | renderable literal defaults (int/float/char/bool/`nullptr`→null) emit a Kotlin default; complex defaults (ctor calls, named consts, octal, bare-dot floats, non-Kotlin char escapes) fall back to a mandatory param. `DaDefaultOverloadTest` |
-| DA-overload-free/member | `process(int)` / `(int,int)` / `(double)` | `process` / `process__int_int` / `process__double` | 🟢 | content-based, order-independent Kotlin names (overloadMethodName fix) |
-| DA-const-overload | `at(int)` / `at(int) const` | `at` / `_at` → `CValuesRef<ByteVar>?` | 🟡 | both wrapped (no collision/drop — constness isn't in the suffix, so the 2nd just gets a prefix); raw byte-ref return, no const distinction in the Kotlin type |
-| DA-variadic | `sumN(int, ...)` | `sumN(count): Int` | 🔴 | the `...` is silently dropped (no variadic forwarding) — builds clean but inert |
-| DA-initlist | `sumIlist(std::initializer_list<int>)` | `sumIlist(vals: Initializer_list__Int)` | 🔴 | wrapped (not dropped like string_view) but **inert** — the `initializer_list` binding has only an empty ctor + `size()`, no way to populate it, so any list is empty |
+| DA-overload-free/member | `process(int)` / `(int,int)` / `(double)` | `process` / `process__int_int` / `process__double` | 🟢 | content-based, order-independent Kotlin names (overloadMethodName fix). `DaDefaultOverloadTest` |
+| DA-const-overload | `at(int)` / `at(int) const` | `at` → `CValuesRef<ByteVar>?` | 🟢 | the pair differs only in `this`-constness, so it collapses to one binding: the `const` overload under the bare name, the non-const one dropped (no `_at`). Raw byte-ref return. `DaDefaultOverloadTest` |
+| DA-variadic | `sumN(int, ...)` | `sumN(count): Int` | 🔴 pinned | the `...` is silently dropped (no variadic forwarding) — builds clean but inert. `DaDefaultOverloadTest` calls the inert binding |
+| DA-initlist | `sumIlist(std::initializer_list<int>)` | `sumIlist(vals: Initializer_list__Int)` | 🔴 pinned | wrapped (not dropped like string_view) but **inert** — the `initializer_list` binding has only an empty ctor + `size()`, no way to populate it, so any list is empty. `DaDefaultOverloadTest` pins it |
 
 ## Namespaces & nested types
 
@@ -301,7 +307,7 @@ A multi-namespace probe (`NsSingleTest`/`NsNestedTest`/`NsNestedClassTest`/
 | NS-nested | `geo::detail::Impl` | `package geo.detail`, `import geo.detail.Impl` | 🟢 | two-level namespace |
 | NS-nested-class | `Outer::Inner` | `package outer`, class `Inner`, `import outer.Inner`; `Outer` stays `root.Outer` | 🟢 | the outer class name becomes a package segment — so two `Outer::Inner` separate naturally (the review's "collide in root" prediction was wrong) |
 | NS-collision | `acolor::Tag` / `bflavor::Tag` | distinct packages + distinct C prefixes | 🟢 | no link/runtime clash; same-file Kotlin use needs an import alias (`import bflavor.Tag as FlavorTag`) |
-| NS-anon | anonymous `namespace { Hidden }` | (skipped — not bound) | 🟢 | members are now skipped (TU-internal linkage, not referenceable across a C ABI) instead of emitting an invalid empty `package ` line — `WrappedElement.map` returns null for an empty-spelling namespace |
+| NS-anon | anonymous `namespace { Hidden }` | (skipped — not bound) | ⚪ | no test yet (was hand-marked 🟢). Members are skipped (TU-internal linkage, not referenceable across a C ABI) instead of emitting an invalid empty `package ` line — `WrappedElement.map` returns null for an empty-spelling namespace |
 | TI-inaccessible | public method over a `protected`/`private` nested type — `int use(HiddenMode)` / `HiddenTag make()` | (method skipped — not bound) | 🟢 | a nested tag type declared `protected`/`private` can't be named from the free-function wrapper (the LLVM-22 repro: `ASTContext::getPredefinedSugarType(clang::Type::PredefinedSugarKind)`, param is a protected enum). `TypeBuilder` resolves such a leaf to `UNRESOLVABLE`, so the method drops through the same `notifyFailed` path as any unbindable type; sibling methods over accessible types still bind. Replaces a manual per-symbol `removeMethod` fixup. `TiInaccessibleTypeTest` (#123) |
 
 ## Inheritance & virtual dispatch
@@ -315,10 +321,10 @@ the inheritance chunk + [[inheritance-decisions]] memory.
 
 | ID | Feature | Generated Kotlin | Status | Notes |
 |---|---|---|---|---|
-| IH-base-method | inherited non-virtual method/field on a derived | `derived.move(d)`, `derived.bx`, `derived.baseOnly()` | 🟢 | flattened — calls the base's C wrapper on the derived `ptr` (single inheritance ⇒ offset 0, no this-adjust). Added an `isVirtual` flag to the model |
-| IH-derived-method | derived-only method | `derived.derivedOnly()` | 🟢 | |
-| IH-virtual-override | overridden virtual via the derived binding | `derived.area()` → `Derived_area` | 🟢 | the base's `area` copy is suppressed (one vtable slot); the override keeps the bare name and dispatches |
-| IH-name-conflict | non-virtual method shadowing an inherited one | `derived.derivedLabel()` (own) / `derived.label()` (inherited) | 🟢 | the shadowing descendant yields the name → `<class><Method>`; the base-most decl keeps `label`. Intrinsic to the hierarchy (import-set-independent), virtual overrides exempt |
+| IH-base-method | inherited non-virtual method/field on a derived | `derived.move(d)`, `derived.bx`, `derived.baseOnly()` | 🟢 | flattened — calls the base's C wrapper on the derived `ptr` (single inheritance ⇒ offset 0, no this-adjust). Added an `isVirtual` flag to the model. `IhFlattenTest` |
+| IH-derived-method | derived-only method | `derived.derivedOnly()` | 🟢 | `IhFlattenTest` |
+| IH-virtual-override | overridden virtual via the derived binding | `derived.area()` → `Derived_area` | 🟢 | the base's `area` copy is suppressed (one vtable slot); the override keeps the bare name and dispatches. `IhFlattenTest` |
+| IH-name-conflict | non-virtual method shadowing an inherited one | `derived.derivedLabel()` (own) / `derived.label()` (inherited) | 🟢 | the shadowing descendant yields the name → `<class><Method>`; the base-most decl keeps `label`. Intrinsic to the hierarchy (import-set-independent), virtual overrides exempt. `IhFlattenTest` |
 | IH-virtual-dispatch | runtime polymorphism through a base pointer | `areaOf(c: ShapeApi)` → Circle's `area()` | 🟢 | for a polymorphic base, generate `interface <Base>Api` (virtual surface); base + derived `implement` it (methods → `override`). Calling through the interface routes to the concrete wrapper's C call → the virtual C++ method vtable-dispatches. `IhUpcastTest` |
 | IH-upcast | derived→base pointer | base-typed param/return → `<Base>Api?` | 🟢 | a base-class-typed param/return is remapped to the base interface, so a `Circle` (IS-A `ShapeApi`) passes where `Shape*` is wanted (upcast = identity at offset 0). This implicit path is the offset-0 common case; for non-zero offsets (2nd base, Case-2 single) use the explicit offset-correct `.asBase()` (IH-multi-inherit 🟢) |
 | IH-abstract | suppress ctor factory for a pure-virtual class | `Button : DrawableApi`; no `Drawable()` factory | 🟢 | abstract class (pure-virtual member) drops its ctors (`WrappedClass.resolve`) so no construction factory is emitted, but it still gets a borrowable wrapper + its `<Name>Api` interface — usable polymorphically via a concrete subclass. A generated comment flags the absent factory. `IhAbstractTest` |
@@ -344,8 +350,8 @@ callbacks chunk + [[callback-decisions]].
 
 | ID | Feature | Generated Kotlin | Status | Notes |
 |---|---|---|---|---|
-| CB-cfnptr-ret | method returns a C function-pointer typedef | `val fn = ms.makeDouble(); fn(21)` | 🟢 | returned pointer is directly invokable through cinterop, no `CFunction` leak |
-| CB-cfnptr-arg | method takes a C function-pointer typedef | `ms.applyTransform(5, fn)` | 🟢 | a real C pointer (e.g. one returned from another binding) re-passes unchanged |
+| CB-cfnptr-ret | method returns a C function-pointer typedef | `val fn = ms.makeDouble(); fn(21)` | 🟢 | returned pointer is directly invokable through cinterop, no `CFunction` leak. `CbReturnTest` |
+| CB-cfnptr-arg | method takes a C function-pointer typedef | `ms.applyTransform(5, fn)` | 🟢 | a real C pointer (e.g. one returned from another binding) re-passes unchanged. `CbReturnTest` |
 | CB-cfnptr-richsig | fn-pointer proto with enum/ref/class types in its signature | — | 🔴 | stage-1 guard: only native-scalar/void protos re-declare verbatim in the C header; richer ones (e.g. libstdc++ `event_callback`) fall through to the drop, to avoid a conflicting typedef redefinition |
 | CB-lambda-mode1 | capturing Kotlin lambda → C callback w/ `void*` context (synchronous) | `ms.callWith({ n -> n + base }, 5)` | 🟢 | the binding boxes the lambda in a `StableRef`, forwards a non-capturing `staticCFunction` trampoline (recovers it from the `void*` ctx) + the StableRef ptr, captures the result, disposes, returns. Both the fn-pointer + `void*` args consumed. Strict detection (one fn-pointer w/ leading `void*` proto slot + one adjacent plain `void*`), gated to plain-value returns. Pure KotlinWriter codegen. `CbMode1Test` |
 | CB-lambda-mode1-async | stored/async callback (outlives the call) | — | 🔴 | synchronous Mode-1 disposes the `StableRef` right after the call; a callback retained past the call needs a returned **registration handle** owning the StableRef (disposed on `unregister()`/scope exit). Parked on a design decision: emit the handle always, or only when the API provably stores the pointer |
@@ -368,7 +374,7 @@ factory; the interface is the typed surface). Rode in on the now-package-aware p
 | ID | Feature | Generated Kotlin | Status | Notes |
 |---|---|---|---|---|
 | TPL-class | instantiate a user class template | `val b = Box<Int>(); b.set(7); b.get()` | 🟢 | `interface Box<T>` + `MemScope.Box()` facade → refined to `Box__Int : Box<Int>`. `UtBoxTest`. Bootstrap: the facade is itself generated, so the build seeds `instantiate("Box<int>")` (the compiler can't request it via SYNC_REQUIRED — chicken-and-egg) |
-| TPL-methods | call instance methods on the instantiation | `b.set(7)`, `b.get()` | 🟢 | the refined call type is the *concrete* `Box__Int`, which carries the real (inline) methods, so they resolve even though the marker interface is empty |
+| TPL-methods | call instance methods on the instantiation | `b.set(7)`, `b.get()` | 🟢 | the refined call type is the *concrete* `Box__Int`, which carries the real (inline) methods, so they resolve even though the marker interface is empty. `UtBoxTest` |
 | TPL-multi-arg | multi-type-param user template (`Pair2<A,B>`) | `Pair2<Int, Double>()` | 🟢 | worked out of the box — the facade machinery is arity-general (`T1, T2`; plugin derives arity from the facade's type params). `Pair2__Int__Double : Pair2<Int, Double>`. `UtPair2Test` |
 | TPL-interface-methods | the generic `Box<T>` interface declaring methods | `fun readBox(b: Box<Int>): Int = b.get()` | 🟢 | `interface Box<T> { fun set(x: T); fun get(): T }`, concretes `override`. Inferred from the concrete instantiations (the raw template's T-typed methods don't survive resolution): a position is `T` only if it tracks the arg across every instantiation, else an identical concrete type, else the method is omitted. Needs ≥2 diverse instantiations to disambiguate. `UtBoxAbstractTest` |
 | TPL-class-arg | template over a user/binding type (`Box<Point>`, `Box<Box<Int>>`) | `Box<Point>()`, `Box<Box__Int>()` | 🟢 | generator's `cppArgToKotlinType` derives the arg's Kotlin type from the generated binding (`Point` / mangled `Box__Int`); plugin already resolved `@CppBinding` element types (the cppVector<Vector__Int> path). Nested instantiation uses the concrete mangled name (`Box__Int`), like containers. `UtBoxPointTest` / `UtBoxNestedTest` |

@@ -112,6 +112,9 @@ subprojects {
     }
 }
 
+// build-logic is an included build, outside `subprojects`: CI's `ktlintCheck` lints it here.
+tasks.named("ktlintCheck") { dependsOn(gradle.includedBuild("build-logic").task(":ktlintCheck")) }
+
 // #231: root-build.yml runs only on PRs touching its `pull_request.paths`; this makes that list
 // self-checking the same way compiler-check.yml's is (see gradle/workflow-paths.gradle.kts).
 // Both root-build jobs name `verifyWorkflowPaths` beside their test tasks, so each checks the
