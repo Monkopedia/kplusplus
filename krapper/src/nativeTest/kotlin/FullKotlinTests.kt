@@ -457,79 +457,79 @@ class FullKotlinTests {
 
     private val testlibTestclassMinus =
         "inline operator context(scope: MemScope) fun minus(c2: TestClass): TestClass {\n" +
-            "    val retValue: TestClass = TestClass_Holder()\n" +
-            "    TestLib_TestClass_op_minus(ptr, c2.ptr, retValue.ptr)\n" +
-            "    return retValue\n" +
+            "    return TestClass_Emplace { retValue: COpaquePointer ->\n" +
+            "        TestLib_TestClass_op_minus(ptr, c2.ptr, retValue)\n" +
+            "    }\n" +
             "}"
 
     private val testlibTestclassMinusUnary =
         "inline operator context(scope: MemScope) fun unaryMinus(): TestClass {\n" +
-            "    val retValue: TestClass = TestClass_Holder()\n" +
-            "    TestLib_TestClass_op_unary_minus(ptr, retValue.ptr)\n" +
-            "    return retValue\n" +
+            "    return TestClass_Emplace { retValue: COpaquePointer ->\n" +
+            "        TestLib_TestClass_op_unary_minus(ptr, retValue)\n" +
+            "    }\n" +
             "}"
 
     private val testlibTestclassPlus =
         "inline operator context(scope: MemScope) fun plus(c2: TestClass): TestClass {\n" +
-            "    val retValue: TestClass = TestClass_Holder()\n" +
-            "    TestLib_TestClass_op_plus(ptr, c2.ptr, retValue.ptr)\n" +
-            "    return retValue\n" +
+            "    return TestClass_Emplace { retValue: COpaquePointer ->\n" +
+            "        TestLib_TestClass_op_plus(ptr, c2.ptr, retValue)\n" +
+            "    }\n" +
             "}"
 
     private val testlibTestclassPlusUnary =
         "inline operator context(scope: MemScope) fun unaryPlus(): TestClass {\n" +
-            "    val retValue: TestClass = TestClass_Holder()\n" +
-            "    TestLib_TestClass_op_unary_plus(ptr, retValue.ptr)\n" +
-            "    return retValue\n" +
+            "    return TestClass_Emplace { retValue: COpaquePointer ->\n" +
+            "        TestLib_TestClass_op_unary_plus(ptr, retValue)\n" +
+            "    }\n" +
             "}"
 
     private val testlibTestclassTimes =
         "inline operator context(scope: MemScope) fun times(c2: TestClass): TestClass {\n" +
-            "    val retValue: TestClass = TestClass_Holder()\n" +
-            "    TestLib_TestClass_op_times(ptr, c2.ptr, retValue.ptr)\n" +
-            "    return retValue\n" +
+            "    return TestClass_Emplace { retValue: COpaquePointer ->\n" +
+            "        TestLib_TestClass_op_times(ptr, c2.ptr, retValue)\n" +
+            "    }\n" +
             "}"
 
     private val testlibTestclassDivide =
         "inline operator context(scope: MemScope) fun div(c2: TestClass): TestClass {\n" +
-            "    val retValue: TestClass = TestClass_Holder()\n" +
-            "    TestLib_TestClass_op_divide(ptr, c2.ptr, retValue.ptr)\n" +
-            "    return retValue\n" +
+            "    return TestClass_Emplace { retValue: COpaquePointer ->\n" +
+            "        TestLib_TestClass_op_divide(ptr, c2.ptr, retValue)\n" +
+            "    }\n" +
             "}"
 
     private val testlibTestclassModulo =
         "inline operator context(scope: MemScope) fun rem(c2: TestClass): TestClass {\n" +
-            "    val retValue: TestClass = TestClass_Holder()\n" +
-            "    TestLib_TestClass_op_mod(ptr, c2.ptr, retValue.ptr)\n" +
-            "    return retValue\n" +
+            "    return TestClass_Emplace { retValue: COpaquePointer ->\n" +
+            "        TestLib_TestClass_op_mod(ptr, c2.ptr, retValue)\n" +
+            "    }\n" +
             "}"
 
     private val testlibTestclassPreInc =
         "inline operator context(scope: MemScope) fun inc(): TestClass {\n" +
-            "    val retValue: TestClass = TestClass_Holder()\n" +
-            "    TestLib_TestClass_op_increment(ptr, retValue.ptr)\n" +
-            "    return retValue\n" +
+            "    return TestClass_Emplace { retValue: COpaquePointer ->\n" +
+            "        TestLib_TestClass_op_increment(ptr, retValue)\n" +
+            "    }\n" +
             "}"
 
     private val testlibTestclassPostInc =
         "inline context(scope: MemScope) fun postIncrement(): TestClass {\n" +
-            "    val retValue: TestClass = TestClass_Holder()\n" +
-            "    TestLib_TestClass_op_post_increment(ptr, 0, retValue.ptr)\n" +
-            "    return retValue\n" +
+            "    return TestClass_Emplace { retValue: COpaquePointer ->\n" +
+            "        TestLib_TestClass_op_post_increment(ptr, 0, retValue)\n" +
+            "    }\n" +
             "}"
 
     private val testlibTestclassPreDec =
         "inline operator context(scope: MemScope) fun dec(): TestClass {\n" +
-            "    val retValue: TestClass = TestClass_Holder()\n" +
-            "    TestLib_TestClass_op_decrement(ptr, retValue.ptr)\n" +
-            "    return retValue\n" +
+            "    return TestClass_Emplace { retValue: COpaquePointer ->\n" +
+            "        TestLib_TestClass_op_decrement(ptr, retValue)\n" +
+            "    }\n" +
             "}"
 
     private val testlibTestclassPostDec =
         "inline context(scope: MemScope) fun postDecrement(): TestClass {\n" +
-            "    val retValue: TestClass = TestClass_Holder()\n" +
-            "    TestLib_TestClass_op_post_decrement(ptr, 0, retValue.ptr)\n" +
-            "    return retValue\n" +
+            "    return TestClass_Emplace { retValue: COpaquePointer ->\n" +
+            "        TestLib_TestClass_op_post_decrement(ptr, 0, retValue)\n" +
+            "    }\n" +
             "}"
 
     // A HAND-WRITTEN C++ `operator==` (isDefaulted=false, TestClass's default) can't be
@@ -555,9 +555,9 @@ class FullKotlinTests {
 
     private val testlibTestclassNeq =
         "inline infix context(scope: MemScope) fun neq(c2: TestClass): TestClass {\n" +
-            "    val retValue: TestClass = TestClass_Holder()\n" +
-            "    TestLib_TestClass_op_neq(ptr, c2.ptr, retValue.ptr)\n" +
-            "    return retValue\n" +
+            "    return TestClass_Emplace { retValue: COpaquePointer ->\n" +
+            "        TestLib_TestClass_op_neq(ptr, c2.ptr, retValue)\n" +
+            "    }\n" +
             "}"
 
     // C++ operator< maps to an idiomatic Kotlin `operator fun compareTo` synthesized
@@ -571,23 +571,23 @@ class FullKotlinTests {
 
     private val testlibTestclassGt =
         "inline infix context(scope: MemScope) fun gt(c2: TestClass): TestClass {\n" +
-            "    val retValue: TestClass = TestClass_Holder()\n" +
-            "    TestLib_TestClass_op_gt(ptr, c2.ptr, retValue.ptr)\n" +
-            "    return retValue\n" +
+            "    return TestClass_Emplace { retValue: COpaquePointer ->\n" +
+            "        TestLib_TestClass_op_gt(ptr, c2.ptr, retValue)\n" +
+            "    }\n" +
             "}"
 
     private val testlibTestclassLteq =
         "inline infix context(scope: MemScope) fun lteq(c2: TestClass): TestClass {\n" +
-            "    val retValue: TestClass = TestClass_Holder()\n" +
-            "    TestLib_TestClass_op_lteq(ptr, c2.ptr, retValue.ptr)\n" +
-            "    return retValue\n" +
+            "    return TestClass_Emplace { retValue: COpaquePointer ->\n" +
+            "        TestLib_TestClass_op_lteq(ptr, c2.ptr, retValue)\n" +
+            "    }\n" +
             "}"
 
     private val testlibTestclassGteq =
         "inline infix context(scope: MemScope) fun gteq(c2: TestClass): TestClass {\n" +
-            "    val retValue: TestClass = TestClass_Holder()\n" +
-            "    TestLib_TestClass_op_gteq(ptr, c2.ptr, retValue.ptr)\n" +
-            "    return retValue\n" +
+            "    return TestClass_Emplace { retValue: COpaquePointer ->\n" +
+            "        TestLib_TestClass_op_gteq(ptr, c2.ptr, retValue)\n" +
+            "    }\n" +
             "}"
 
     private val testlibTestclassBnot =
@@ -597,16 +597,16 @@ class FullKotlinTests {
 
     private val testlibTestclassBand =
         "inline infix context(scope: MemScope) fun binAnd(c: TestClass): TestClass {\n" +
-            "    val retValue: TestClass = TestClass_Holder()\n" +
-            "    TestLib_TestClass_op_binary_and(ptr, c.ptr, retValue.ptr)\n" +
-            "    return retValue\n" +
+            "    return TestClass_Emplace { retValue: COpaquePointer ->\n" +
+            "        TestLib_TestClass_op_binary_and(ptr, c.ptr, retValue)\n" +
+            "    }\n" +
             "}"
 
     private val testlibTestclassBor =
         "inline infix context(scope: MemScope) fun binOr(c2: TestClass): TestClass {\n" +
-            "    val retValue: TestClass = TestClass_Holder()\n" +
-            "    TestLib_TestClass_op_binary_or(ptr, c2.ptr, retValue.ptr)\n" +
-            "    return retValue\n" +
+            "    return TestClass_Emplace { retValue: COpaquePointer ->\n" +
+            "        TestLib_TestClass_op_binary_or(ptr, c2.ptr, retValue)\n" +
+            "    }\n" +
             "}"
 
     private val testlibTestclassNot =
@@ -616,44 +616,44 @@ class FullKotlinTests {
 
     private val testlibTestclassAnd =
         "inline infix context(scope: MemScope) fun and(c: TestClass): TestClass {\n" +
-            "    val retValue: TestClass = TestClass_Holder()\n" +
-            "    TestLib_TestClass_op_and(ptr, c.ptr, retValue.ptr)\n" +
-            "    return retValue\n" +
+            "    return TestClass_Emplace { retValue: COpaquePointer ->\n" +
+            "        TestLib_TestClass_op_and(ptr, c.ptr, retValue)\n" +
+            "    }\n" +
             "}"
 
     private val testlibTestclassOr =
         "inline infix context(scope: MemScope) fun or(c2: TestClass): TestClass {\n" +
-            "    val retValue: TestClass = TestClass_Holder()\n" +
-            "    TestLib_TestClass_op_or(ptr, c2.ptr, retValue.ptr)\n" +
-            "    return retValue\n" +
+            "    return TestClass_Emplace { retValue: COpaquePointer ->\n" +
+            "        TestLib_TestClass_op_or(ptr, c2.ptr, retValue)\n" +
+            "    }\n" +
             "}"
 
     private val testlibTestclassXor =
         "inline infix context(scope: MemScope) fun xor(c2: TestClass): TestClass {\n" +
-            "    val retValue: TestClass = TestClass_Holder()\n" +
-            "    TestLib_TestClass_op_xor(ptr, c2.ptr, retValue.ptr)\n" +
-            "    return retValue\n" +
+            "    return TestClass_Emplace { retValue: COpaquePointer ->\n" +
+            "        TestLib_TestClass_op_xor(ptr, c2.ptr, retValue)\n" +
+            "    }\n" +
             "}"
 
     private val testlibTestclassShl =
         "inline infix context(scope: MemScope) fun shl(c2: TestClass): TestClass {\n" +
-            "    val retValue: TestClass = TestClass_Holder()\n" +
-            "    TestLib_TestClass_op_shl(ptr, c2.ptr, retValue.ptr)\n" +
-            "    return retValue\n" +
+            "    return TestClass_Emplace { retValue: COpaquePointer ->\n" +
+            "        TestLib_TestClass_op_shl(ptr, c2.ptr, retValue)\n" +
+            "    }\n" +
             "}"
 
     private val testlibTestclassShr =
         "inline infix context(scope: MemScope) fun shr(c2: TestClass): TestClass {\n" +
-            "    val retValue: TestClass = TestClass_Holder()\n" +
-            "    TestLib_TestClass_op_shr(ptr, c2.ptr, retValue.ptr)\n" +
-            "    return retValue\n" +
+            "    return TestClass_Emplace { retValue: COpaquePointer ->\n" +
+            "        TestLib_TestClass_op_shr(ptr, c2.ptr, retValue)\n" +
+            "    }\n" +
             "}"
 
     private val testlibTestclassInd =
         "inline operator context(scope: MemScope) fun get(c2: String?): TestClass {\n" +
-            "    val retValue: TestClass = TestClass_Holder()\n" +
-            "    TestLib_TestClass_op_ind(ptr, c2, retValue.ptr)\n" +
-            "    return retValue\n" +
+            "    return TestClass_Emplace { retValue: COpaquePointer ->\n" +
+            "        TestLib_TestClass_op_ind(ptr, c2, retValue)\n" +
+            "    }\n" +
             "}"
 
     @Test

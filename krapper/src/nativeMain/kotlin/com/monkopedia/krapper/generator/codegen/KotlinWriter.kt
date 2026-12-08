@@ -361,6 +361,10 @@ class KotlinWriter(private val pkg: String, policy: CodeGenerationPolicy = Throw
      *
      * A throwing delete does not skip the rest: the link runs all of them and the link below,
      * then rethrows the first failure with the others suppressed onto it.
+     *
+     * A delete registered while the scope is already closing is dropped, as K/N drops a `defer`
+     * made then (#390). Running it instead would only work when the link being drained is still
+     * the newest; one registered under a lower link lands on a list that already ran.
      */
     private fun renderDisposals(): String = """
         |@file:Suppress("INVISIBLE_REFERENCE", "INVISIBLE_MEMBER")
@@ -379,7 +383,8 @@ class KotlinWriter(private val pkg: String, policy: CodeGenerationPolicy = Throw
         |            try {
         |                step()
         |            } catch (t: Throwable) {
-        |                failure?.addSuppressed(t) ?: run { failure = t }
+        |                val first = failure
+        |                if (first == null) failure = t else first.addSuppressed(t)
         |            }
         |        }
         |        for (i in disposals.indices.reversed()) attempt(disposals[i])
@@ -388,6 +393,13 @@ class KotlinWriter(private val pkg: String, policy: CodeGenerationPolicy = Throw
         |    }
         |}
         |
+        |/**
+        | * Queues [dispose] to run when this scope closes, unwinding with the scope's other defers
+        | * in exact reverse order of registration.
+        | *
+        | * One queued while the scope is already closing (a destructor that calls back into Kotlin
+        | * and creates an object in the same scope) never runs, as a `defer` made then never runs.
+        | */
         |@PublishedApi
         |internal fun MemScope.deferDispose(dispose: () -> Unit) {
         |    val top = topDeferred
@@ -880,59 +892,59 @@ class KotlinWriter(private val pkg: String, policy: CodeGenerationPolicy = Throw
                     codeGenerationPolicy.onGenerateMethodFailed(cls, method, t)
                 }
             }
-            val defaultConstructor =
-                cls.children.filterIsInstance<ResolvedConstructor>()
-                    .firstOrNull { it.args.isEmpty() }
             val destructor =
                 cls.children.filterIsInstance<ResolvedDestructor>().firstOrNull()
+            // The `<Type>_Holder` and `<Type>_Emplace` factories are generated SIBLING
+            // functions, not imported type references: they are DECLARED here under the
+            // canonical name (`plainDeclaredName`, ignoring `remap`) and every CALL to them (see
+            // generateMethodBody's ARG_CAST path) must use that SAME canonical name. `plainName`
+            // would route through the per-file import alias (issue #75) — a remote calling file
+            // that aliased this type would then emit `<Alias>_Emplace`, an undeclared symbol.
+            // Declaration-name == call-name.
+            val declaredName = cls.type.kotlinType.plainDeclaredName
+            // `_Holder()`: raw storage with the delete already queued. Kept for callers that fill
+            // the storage themselves (the compiler plugin's container-facade fallback, the v8
+            // sample); generated code constructs through `_Emplace` below instead.
             extensionFunction {
-                // Allocates (and, if there's a destructor, registers cleanup), so it takes
-                // the ambient scope as a context parameter and runs `alloc`/`defer` on it —
-                // no receiver, no carried field.
                 contextParams = scopeContext()
-                // The `<Type>_Holder` factory is a generated SIBLING function, not an
-                // imported type reference: it is DECLARED here under the canonical name
-                // (`plainDeclaredName`, ignoring `remap`) and every CALL to it (see
-                // generateMethodBody's ARG_CAST path) must use that SAME canonical name.
-                // `plainName` would route through the per-file import alias (issue #75) —
-                // a remote calling file that aliased this type would then emit
-                // `<Alias>_Holder`, an undeclared symbol. Declaration-name == call-name.
-                name = cls.type.kotlinType.plainDeclaredName + "_Holder"
+                name = declaredName + "_Holder"
                 retType = type(cls.type)
                 body {
-                    if (defaultConstructor != null) {
-                        +Return(Call(constructorMethod(cls.type.kotlinType)))
-                        return@body
-                    }
-                    val obj = +define(
-                        "memory",
-                        fullyQualifiedType(C_OPAQUE_POINTER),
-                        initializer = (
-                            Call(
-                                extensionMethod("kotlinx.cinterop", "interpretCPointer"),
-                                (
-                                    scopeArg dot Call(
-                                        "alloc",
-                                        size.reference,
-                                        align.reference
-                                    )
-                                    ) dot Raw("rawPtr")
-                            ) elvis Call("error", "Allocation failed".symbol)
-                            )
-                    )
-                    obj.isVal = true
+                    val memory = +allocStorage(size, align)
                     if (destructor != null) {
                         deferDispose(
                             destructor.uniqueCName ?: error("Unnamed destructor in $cls"),
-                            obj.reference
+                            memory.reference
                         )
                     }
-                    +Return(
-                        generateConstructorCall(
-                            cls.type.kotlinType,
-                            obj.reference
-                        )
-                    )
+                    +Return(generateConstructorCall(cls.type.kotlinType, memory.reference))
+                }
+            }
+            // `_Emplace { memory -> … }`: allocates storage, lets [construct] build the object in
+            // it, and queues the delete only once that returns (#390), so a construction that
+            // fails never has its storage destroyed. The storage itself is scope memory, freed
+            // with the scope either way.
+            appendLine()
+            inline {
+                extensionFunction {
+                    contextParams = scopeContext()
+                    name = declaredName + "_Emplace"
+                    retType = type(cls.type)
+                    // Bare `COpaquePointer`: fullyQualifiedType splits on dots, and every
+                    // class file already imports it for `ptr`.
+                    val construct =
+                        define("construct", fullyQualifiedType("(COpaquePointer) -> Unit"))
+                    body {
+                        val memory = +allocStorage(size, align)
+                        +Call(construct.reference, memory.reference)
+                        if (destructor != null) {
+                            deferDispose(
+                                destructor.uniqueCName ?: error("Unnamed destructor in $cls"),
+                                memory.reference
+                            )
+                        }
+                        +Return(generateConstructorCall(cls.type.kotlinType, memory.reference))
+                    }
                 }
             }
         }
@@ -1590,6 +1602,19 @@ class KotlinWriter(private val pkg: String, policy: CodeGenerationPolicy = Throw
     private fun KotlinCodeBuilder.scopeContext(): List<ContextParam> =
         listOf(ContextParam("scope", fqType(MEM_SCOPE)))
 
+    // `val memory = interpretCPointer(scope.alloc(size, align).rawPtr) ?: error(…)`: uninitialized
+    // storage for one object, freed with the ambient scope.
+    private fun KotlinCodeBuilder.allocStorage(size: LocalVar, align: LocalVar): LocalVar = define(
+        "memory",
+        fullyQualifiedType(C_OPAQUE_POINTER),
+        initializer = (
+            Call(
+                extensionMethod("kotlinx.cinterop", "interpretCPointer"),
+                (scopeArg dot Call("alloc", size.reference, align.reference)) dot Raw("rawPtr")
+            ) elvis Call("error", "Allocation failed".symbol)
+            )
+    ).also { it.isVal = true }
+
     // `scope.deferDispose { <disposeName>(obj) }`: queue [obj]'s delete on the ambient scope
     // (see [renderDisposals]).
     private fun KotlinCodeBuilder.deferDispose(disposeName: String, obj: Symbol) {
@@ -1859,23 +1884,7 @@ class KotlinWriter(private val pkg: String, policy: CodeGenerationPolicy = Throw
                 define(it.name, it.type)
             }
             body {
-                val memory = +define(
-                    "memory",
-                    fullyQualifiedType(C_OPAQUE_POINTER),
-                    initializer = (
-                        Call(
-                            extensionMethod("kotlinx.cinterop", "interpretCPointer"),
-                            (
-                                scopeArg dot Call(
-                                    "alloc",
-                                    size!!.reference,
-                                    align!!.reference
-                                )
-                                ) dot Raw("rawPtr")
-                        ) elvis Call("error", "Allocation failed".symbol)
-                        )
-                )
-                memory.isVal = true
+                val memory = +allocStorage(size!!, align!!)
                 val obj = +define(
                     "obj",
                     fullyQualifiedType(C_OPAQUE_POINTER),
@@ -2024,7 +2033,7 @@ class KotlinWriter(private val pkg: String, policy: CodeGenerationPolicy = Throw
      * a `(funcPointer, void* userData)` arg pair into a single Kotlin lambda param.
      */
     // True when a method with this return shape ALLOCATES its by-value return slot via the
-    // `_Holder` factory (the ARG_CAST wrapper path in generateMethodBody). Such a method
+    // `_Emplace` factory (the ARG_CAST wrapper path in generateMethodBody). Such a method
     // must gain a `context(scope: MemScope)` so the allocation runs on the ambient scope.
     private fun allocatesByValueReturn(
         returnStyle: ReturnStyle,
@@ -2041,7 +2050,7 @@ class KotlinWriter(private val pkg: String, policy: CodeGenerationPolicy = Throw
     ) {
         // A by-value wrapper return allocates its slot on the ambient scope; surface that
         // as a context parameter on this member. (Set before the body is emitted so the
-        // signature carries it; the body's `…_Holder()` resolves to it.) [forceScopeContext]
+        // signature carries it; the body's `…_Emplace { }` resolves to it.) [forceScopeContext]
         // adds it for an override that must match a context-declaring interface method even
         // though this instance wouldn't allocate on its own.
         if (forceScopeContext || allocatesByValueReturn(returnStyle, returnType)) {
@@ -2375,35 +2384,29 @@ class KotlinWriter(private val pkg: String, policy: CodeGenerationPolicy = Throw
     ) {
         val kotlinType = returnType.kotlinType
         if (returnStyle == ARG_CAST && kotlinType.isWrapper) {
-            val ret = define(
-                "retValue",
-                returnType,
-                // The `_Holder` factory now takes `context(scope: MemScope)` rather than a
-                // MemScope receiver; call it BARE (no `scope.` qualifier — that would be a
-                // member lookup on MemScope). The enclosing member carries the same
-                // `context(scope: MemScope)` (set in defineArgsAndBody), so `scope` fills the
-                // factory's context parameter implicitly.
-                initializer = Call(
-                    extensionMethod(
-                        kotlinType.fullyQualified + ".Companion",
-                        // CALL the `<Type>_Holder` factory by its canonical DECLARED name
-                        // (`plainDeclaredName`), matching the declaration site above. This
-                        // body is emitted in the file of the method's owning class, which
-                        // may have aliased `kotlinType` via an import collision; `plainName`
-                        // would yield `<Alias>_Holder` (undeclared), since the factory is
-                        // declared canonical regardless of the calling file's alias (#75).
-                        kotlinType.plainDeclaredName + "_Holder"
-                    )
+            // `return <Type>_Emplace { retValue -> <C call>(…, retValue) }`: the C call
+            // constructs the result in the factory's storage, and the factory queues its delete
+            // only once that returns (#390). The `_Emplace` factory takes `context(scope:
+            // MemScope)`, so it is called BARE (a `scope.` qualifier would be a member lookup
+            // on MemScope); the enclosing member carries the same context (set in
+            // defineArgsAndBody), which fills it implicitly.
+            val construct = lambda {
+                type = extensionMethod(
+                    kotlinType.fullyQualified + ".Companion",
+                    // CALL the `<Type>_Emplace` factory by its canonical DECLARED name
+                    // (`plainDeclaredName`), matching the declaration site above. This
+                    // body is emitted in the file of the method's owning class, which
+                    // may have aliased `kotlinType` via an import collision; `plainName`
+                    // would yield `<Alias>_Emplace` (undeclared), since the factory is
+                    // declared canonical regardless of the calling file's alias (#75).
+                    kotlinType.plainDeclaredName + "_Emplace"
                 )
-            ).also {
-                it.isVal = true
+                val slot = define("retValue", fullyQualifiedType(C_OPAQUE_POINTER))
+                body {
+                    +Call(uniqueCName, *(args + slot.reference).toTypedArray())
+                }
             }
-            +ret
-            +Call(
-                uniqueCName,
-                *(args + reference(ret)).toTypedArray()
-            )
-            +Return(ret.reference)
+            +Return(construct)
         } else {
             val call = Call(
                 uniqueCName,
@@ -2819,7 +2822,7 @@ class KotlinWriter(private val pkg: String, policy: CodeGenerationPolicy = Throw
         }
 
     override fun KotlinCodeBuilder.onGenerate(cls: ResolvedClass, field: ResolvedField) {
-        // A field whose getter ALLOCATES a by-value wrapper (ARG_CAST via `_Holder`) can't
+        // A field whose getter ALLOCATES a by-value wrapper (ARG_CAST via `_Emplace`) can't
         // be a Kotlin PROPERTY: a property accessor cannot carry a `context(scope: MemScope)`,
         // so there is no ambient scope to allocate the return slot on. Emit such an accessor
         // as a context-parameterized function instead (getter -> `context(scope) fun name()`,
@@ -2855,7 +2858,7 @@ class KotlinWriter(private val pkg: String, policy: CodeGenerationPolicy = Throw
     }
 
     // Function-form accessors for a by-value-wrapper field (see onGenerate(cls, field)): the
-    // getter allocates via `_Holder`, so it is a `context(scope: MemScope) fun <name>()`; the
+    // getter allocates via `_Emplace`, so it is a `context(scope: MemScope) fun <name>()`; the
     // setter (mutable field) forwards the value pointer with no allocation, a plain `fun`.
     private fun KotlinCodeBuilder.generateByValueFieldAccessors(field: ResolvedField) {
         inline {
