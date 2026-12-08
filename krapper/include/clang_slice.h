@@ -1046,6 +1046,18 @@ inline bool needsCut(const clang::CXXRecordDecl *record) {
     return false;
 }
 
+// How many of [spec]'s template's partial specializations clang deduces [spec]'s arguments for.
+inline size_t matchingPartials(clang::Sema &sema,
+                               const clang::ClassTemplateSpecializationDecl *spec) {
+    llvm::SmallVector<clang::ClassTemplatePartialSpecializationDecl *, 4> partials;
+    spec->getSpecializedTemplate()->getPartialSpecializations(partials);
+    return llvm::count_if(partials, [&](auto *partial) {
+        clang::sema::TemplateDeductionInfo info(spec->getPointOfInstantiation());
+        return sema.DeduceTemplateArguments(partial, spec->getTemplateArgs().asArray(), info) ==
+               clang::TemplateDeductionResult::Success;
+    });
+}
+
 // #341 BRIDGE: have clang instantiate [spec] when the parse never did, so partialPattern
 // reports the partial specialization clang's partial ordering picks for it. A specialization
 // named only through a pointer or reference (`Tm<float*> *`) is left uninstantiated, and an
@@ -1062,33 +1074,41 @@ inline bool needsCut(const clang::CXXRecordDecl *record) {
 // pattern's, so only those two are asked. Then 2 (#371), bindable or not, when an instantiation
 // that reached postParseTemplateDepth (a by-value member growing without end, or a chain deeper
 // than the parse allows), its own or an earlier one's, cut it or a record its completion holds,
-// or (#380) one they need complete (needsCut); 1 for any other reason.
+// or (#380) one they need complete (needsCut). (#351) Otherwise why it cannot be bound: 1 when
+// it is incomplete (an undefined primary no partial matches), 3 when clang marked it invalid,
+// 4 when it is an explicit specialization declared only, 5 when partials match it ambiguously.
 inline int instantiateSpecialization(clang::ASTUnit *unit,
                                      clang::ClassTemplateSpecializationDecl *spec) {
     if (!spec) return 0;
     clang::QualType type = spec->getASTContext().getCanonicalTagType(spec);
-    auto state = [&](bool bindable) {
-        if (PostParseSema::anyCut(spec->getASTContext()) && anyInCompletion(spec, needsCut, false))
-            return 2;
-        return bindable ? 0 : 1;
-    };
+    bool asked = true;
     switch (spec->getSpecializationKind()) {
     case clang::TSK_Undeclared: {
         llvm::SmallVector<clang::ClassTemplatePartialSpecializationDecl *, 4> partials;
         clang::ClassTemplateDecl *primary = spec->getSpecializedTemplate();
         primary->getPartialSpecializations(partials);
-        if ((partials.empty() && !primary->getTemplatedDecl()->hasDefinition()) || !unit ||
-            !unit->hasSema())
-            return state(!spec->isInvalidDecl());
-        PostParseSema(unit).sema.isCompleteType(spec->getLocation(), type);
+        asked = !(partials.empty() && !primary->getTemplatedDecl()->hasDefinition()) && unit &&
+                unit->hasSema();
+        if (asked) PostParseSema(unit).sema.isCompleteType(spec->getLocation(), type);
         break;
     }
     case clang::TSK_ExplicitSpecialization:
         break;
     default:
-        return state(!spec->isInvalidDecl());
+        asked = false;
     }
-    return state(!spec->isInvalidDecl() && bindableState(type) == 0);
+    if (PostParseSema::anyCut(spec->getASTContext()) && anyInCompletion(spec, needsCut, false))
+        return 2;
+    int completion = asked ? bindableState(type) : 0;
+    bool invalid = spec->isInvalidDecl() || completion == 2;
+    if (!invalid && completion == 0) return 0;
+    if (spec->isExplicitSpecialization()) return invalid ? 3 : 4;
+    // Partial ordering found no single winner: clang left it undefined, whether or not it marked
+    // it invalid, and more than one partial matches its arguments.
+    if (!spec->hasDefinition() && unit && unit->hasSema() &&
+        matchingPartials(PostParseSema(unit).sema, spec) > 1)
+        return 5;
+    return invalid ? 3 : 1;
 }
 
 // Whether [visit] holds for some record that completing [from] instantiates: [from], its bases
@@ -1168,14 +1188,8 @@ truncatedInstantiation(clang::ASTUnit *unit, const clang::ClassTemplateSpecializ
             instance->getSpecializationKind() != clang::TSK_ImplicitInstantiation)
             return false;
         clang::ClassTemplateDecl *primary = instance->getSpecializedTemplate();
-        llvm::SmallVector<clang::ClassTemplatePartialSpecializationDecl *, 4> partials;
-        primary->getPartialSpecializations(partials);
-        bool matches = llvm::any_of(partials, [&](auto *partial) {
-            clang::sema::TemplateDeductionInfo info(instance->getPointOfInstantiation());
-            return sema.DeduceTemplateArguments(partial, instance->getTemplateArgs().asArray(),
-                                                info) == clang::TemplateDeductionResult::Success;
-        });
-        if (!matches || llvm::none_of(primary->specializations(), [&](const auto *other) {
+        if (!matchingPartials(sema, instance) ||
+            llvm::none_of(primary->specializations(), [&](const auto *other) {
                 return partialPattern(other) &&
                        anyInCompletion(
                            other, [&](const auto *next) { return next == record; }, true);

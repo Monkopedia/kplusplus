@@ -278,10 +278,10 @@ private class ModelBuilder(
         // #341: clang leaves a specialization named only through a pointer or reference
         // uninstantiated, still naming the primary as its pattern. Instantiating it here,
         // after the walk, changes no declaration the walk read. One clang cannot complete
-        // (invalid, ambiguous, or undefined) does not resolve, so its users drop rather than
-        // bind the primary's members.
+        // (invalid, ambiguous, undefined, or declared only) does not resolve, so its users
+        // drop rather than bind the primary's members.
         val state = instantiateSpecialization(unit, spec)
-        if (state == 1) return dropSpecialization(primary, key, spec)
+        unbindableReason(key, state)?.let { return dropSpecialization(primary, key, spec, it) }
         // #345: nor does one whose completion runs into the recursion depth limit: past it
         // clang falls back to the primary, and a chain that grows without end fails the
         // wrapper's compile. (#371) The parse's limit is lower than clang's.
@@ -381,13 +381,35 @@ private class ModelBuilder(
         }
     }
 
-    // Ledger [spec] (for [reason], or as an invalid declaration) and record it with no
-    // pattern, so it does not resolve.
+    // (#351) Why a specialization instantiateSpecialization answered [state] for cannot be
+    // bound, or null when it can or the depth limit (2) cut it, which the caller words itself.
+    private fun unbindableReason(key: String, state: Int): String? = when (state) {
+        1 ->
+            "incomplete type: clang cannot complete $key: its primary template is not " +
+                "defined and no partial specialization matches it, so it has no members to bind"
+
+        3 ->
+            "invalid type: clang could not instantiate or parse the definition of $key (a " +
+                "member or base ill-formed for its arguments, such as a failed static_assert), " +
+                "so it has no members to bind"
+
+        4 ->
+            "declared only: $key is an explicit specialization that is declared but never " +
+                "defined, so it has no members to bind"
+
+        5 ->
+            "ambiguous partial specializations: more than one partial specialization matches " +
+                "$key and neither is more specialized, so clang cannot pick its definition"
+
+        else -> null
+    }
+
+    // Ledger [spec] for [reason] and record it with no pattern, so it does not resolve.
     private fun dropSpecialization(
         primary: WrappedTemplate,
         key: String,
         spec: ClassTemplateSpecializationDecl,
-        reason: String? = null
+        reason: String
     ): String? {
         val location = declLocation(Decl(spec.ptr))?.let(SourceLocation::parse)
         onInvalid(InvalidDecl(key, location, reason))

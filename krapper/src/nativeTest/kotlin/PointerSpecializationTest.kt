@@ -195,15 +195,17 @@ class PointerSpecializationTest {
             out.drops.filter { it.symbol == "p::Tm<int**>" }.map { it.phase },
             "${out.drops}"
         )
+        assertReason(out, "p::Tm<int**>", "invalid type: ")
     }
 
     // Asserts [spec] is not bound, the User member [field] that names it is dropped, and
-    // [spec] is ledgered once, at parse.
+    // [spec] is ledgered once, at parse (with [reason] in its message, when given).
     private fun assertDropped(
         out: Output,
         spec: String,
         field: String,
-        phase: DiagnosticPhase = DiagnosticPhase.PARSE
+        phase: DiagnosticPhase = DiagnosticPhase.PARSE,
+        reason: String? = null
     ) {
         assertPartial(out)
         assertFalse(out.kotlin.values.any { "@krapper.CppBinding(\"$spec\")" in it })
@@ -214,6 +216,14 @@ class PointerSpecializationTest {
             out.drops.filter { it.symbol == spec }.map { it.phase },
             "${out.drops}"
         )
+        reason?.let { assertReason(out, spec, it) }
+    }
+
+    // #351: the reason names the case clang hit, never a parse error the header does not have.
+    private fun assertReason(out: Output, spec: String, expected: String) {
+        val message = out.drops.single { it.symbol == spec }.message
+        assertTrue(message.startsWith(expected), message)
+        assertFalse("parse error" in message, message)
     }
 
     private fun ledger(out: Output) = out.drops.map { it.symbol to it.phase }.toSet()
@@ -230,14 +240,23 @@ class PointerSpecializationTest {
     }
 
     @Test
-    fun a_specialization_with_ambiguous_partials_is_dropped_and_ledgered() =
-        assertDropped(generate("A<int*, int> *amb; Tm<float*> *ptr;"), "p::A<int*, int>", "amb")
+    fun a_specialization_with_ambiguous_partials_is_dropped_and_ledgered() = assertDropped(
+        generate("A<int*, int> *amb; Tm<float*> *ptr;"),
+        "p::A<int*, int>",
+        "amb",
+        reason = "ambiguous partial specializations: "
+    )
 
     @Test
     fun an_undefined_primary_no_partial_matches_is_dropped_and_ledgered() =
         // Unlike `Q` (no partials, nothing asked of clang), `U` has a partial, so clang is
         // asked to complete `U<int>` and cannot: it has no members to bind.
-        assertDropped(generate("U<int> *un; Tm<float*> *ptr;"), "p::U<int>", "un")
+        assertDropped(
+            generate("U<int> *un; Tm<float*> *ptr;"),
+            "p::U<int>",
+            "un",
+            reason = "incomplete type: "
+        )
 
     // #348: a declared-only explicit specialization has no members to bind. It is dropped and
     // ledgered once, at parse, and the User member naming it goes with it, while the defined
@@ -256,6 +275,7 @@ class PointerSpecializationTest {
             out.drops.filter { it.symbol == "p::Tm<short>" }.map { it.phase },
             "${out.drops}"
         )
+        assertReason(out, "p::Tm<short>", "declared only: ")
     }
 
     @Test
