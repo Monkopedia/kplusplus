@@ -102,6 +102,12 @@ class KotlinCodeTests {
             |            val memory: COpaquePointer = (interpretCPointer(scope.alloc(size, align).rawPtr) ?: error("Allocation failed"))
             |            return EmptyClass(memory)
             |        }
+            |
+            |        inline context(scope: MemScope) fun EmptyClass_Emplace(construct: (COpaquePointer) -> Unit): EmptyClass {
+            |            val memory: COpaquePointer = (interpretCPointer(scope.alloc(size, align).rawPtr) ?: error("Allocation failed"))
+            |            construct(memory)
+            |            return EmptyClass(memory)
+            |        }
             |    }
             |}
             |
@@ -110,6 +116,44 @@ class KotlinCodeTests {
             """.trimMargin(),
             output.readText()
         )
+    }
+
+    // #390: the by-value factory queues the delete only after `construct` has built the object,
+    // so storage whose construction failed is never destroyed.
+    @Test
+    fun testEmplace_destructor_registersAfterConstruction(): Unit = runBlocking {
+        val cls = WrappedClass("Owned").apply {
+            addChild(WrappedDestructor("Owned", WrappedType("TestLib::Owned")))
+            metadata.hasConstructor = true
+        }
+        val tu = WrappedTU().also {
+            it.addChild(
+                WrappedNamespace("TestLib").also {
+                    it.addChild(cls)
+                }
+            )
+        }
+        val ctx = ResolveContext.Empty
+            .withClasses(listOf(cls))
+            .copy(resolver = ParsedResolver(tu))
+            .withPolicy(INCLUDE_MISSING)
+        ctx.resolve(cls.type)
+        val rcls =
+            ctx.tracker.resolvedClasses[cls.type.toString()] ?: error("Resolve failed for $cls")
+        writer.generate(testDir, listOf(rcls))
+        val output = File(testDir, "testLib_Owned.kt").readText()
+        val emplace = """
+            |        inline context(scope: MemScope) fun Owned_Emplace(construct: (COpaquePointer) -> Unit): Owned {
+            |            val memory: COpaquePointer = (interpretCPointer(scope.alloc(size, align).rawPtr) ?: error("Allocation failed"))
+            |            construct(memory)
+            |            scope.deferDispose {
+            |                TestLib_Owned_dispose(memory)
+            |            }
+            |            return Owned(memory)
+            |        }
+            |
+        """.trimMargin()
+        assertTrue(emplace in output, "no construct-then-register Owned_Emplace in:\n$output")
     }
 
     @Test
@@ -616,6 +660,12 @@ class KotlinCodeTests {
             |
             |        context(scope: MemScope) fun Iterator__String_Holder(): Iterator__String {
             |            val memory: COpaquePointer = (interpretCPointer(scope.alloc(size, align).rawPtr) ?: error("Allocation failed"))
+            |            return Iterator__String(memory)
+            |        }
+            |
+            |        inline context(scope: MemScope) fun Iterator__String_Emplace(construct: (COpaquePointer) -> Unit): Iterator__String {
+            |            val memory: COpaquePointer = (interpretCPointer(scope.alloc(size, align).rawPtr) ?: error("Allocation failed"))
+            |            construct(memory)
             |            return Iterator__String(memory)
             |        }
             |    }

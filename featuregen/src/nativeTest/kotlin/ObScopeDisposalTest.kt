@@ -2,6 +2,7 @@ import kotlin.experimental.ExperimentalNativeApi
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlinx.cinterop.memScoped
 import krapper.featuregen.internal.deferDispose
 import root.Tracked
@@ -75,5 +76,29 @@ class ObScopeDisposalTest {
         assertEquals(listOf("d", "user", "a"), ran)
         assertEquals("c", failure.message)
         assertEquals(listOf("b"), failure.suppressedExceptions.map { it.message })
+    }
+
+    // The factory queues the delete only once construction returns: storage whose construction
+    // failed is never destroyed (#390).
+    @Test fun a_failed_construction_is_not_destroyed() {
+        Tracked.resetDestroyed()
+        assertFailsWith<IllegalStateException> {
+            memScoped {
+                Tracked.byValue(1)
+                Tracked.Tracked_Emplace { error("construction failed") }
+            }
+        }
+        assertEquals(1, Tracked.destroyedCount(), "the unconstructed storage was destroyed")
+        assertEquals(1, Tracked.lastDestroyedId())
+    }
+
+    // As documented on deferDispose: a delete queued while the scope is closing never runs, the
+    // same as a `defer` made then.
+    @Test fun a_delete_queued_while_the_scope_closes_never_runs() {
+        var ran = false
+        memScoped {
+            deferDispose { deferDispose { ran = true } }
+        }
+        assertFalse(ran)
     }
 }
