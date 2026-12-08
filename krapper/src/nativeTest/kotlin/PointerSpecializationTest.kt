@@ -255,8 +255,40 @@ class PointerSpecializationTest {
             generate("U<int> *un; Tm<float*> *ptr;"),
             "p::U<int>",
             "un",
-            reason = "incomplete type: "
+            reason = "incomplete type: clang cannot complete p::U<int>: its primary template " +
+                "is not defined and no partial specialization matches it"
         )
+
+    // #351: partial ordering picks the more specialized of two matching partials, so
+    // `P2<int*, int>` is not ambiguous: it is incomplete, the partial it resolves to declared only.
+    @Test
+    fun a_declared_only_partial_partial_ordering_picks_is_not_ambiguous() {
+        val decls = "template<class T, class U> struct P2 { int p; };\n" +
+            "template<class T, class U> struct P2<T*, U> { int a; };\n" +
+            "template<class T> struct P2<T*, int>;\n"
+        assertDropped(
+            generate("P2<int*, int> *pp; Tm<float*> *ptr;", decls),
+            "p::P2<int*, int>",
+            "pp",
+            reason = "incomplete type: clang cannot complete p::P2<int*, int>: the partial " +
+                "specialization it matches"
+        )
+    }
+
+    // #351: a defined primary does not complete `P3<int*>`: the partial it matches is declared
+    // only.
+    @Test
+    fun a_declared_only_partial_over_a_defined_primary_is_named() {
+        val decls = "template<class T> struct P3 { int p; };\n" +
+            "template<class T> struct P3<T*>;\n"
+        assertDropped(
+            generate("P3<int*> *pp; Tm<float*> *ptr;", decls),
+            "p::P3<int*>",
+            "pp",
+            reason = "incomplete type: clang cannot complete p::P3<int*>: the partial " +
+                "specialization it matches"
+        )
+    }
 
     // #348: a declared-only explicit specialization has no members to bind. It is dropped and
     // ledgered once, at parse, and the User member naming it goes with it, while the defined

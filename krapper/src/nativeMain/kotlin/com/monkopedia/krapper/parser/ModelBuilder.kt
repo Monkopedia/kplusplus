@@ -399,7 +399,13 @@ private class ModelBuilder(
 
         5 ->
             "ambiguous partial specializations: more than one partial specialization matches " +
-                "$key and neither is more specialized, so clang cannot pick its definition"
+                "$key and none is more specialized than the others, so clang cannot pick its " +
+                "definition"
+
+        6 ->
+            "incomplete type: clang cannot complete $key: the partial specialization it " +
+                "matches (the most specialized one) is declared but never defined, so it has " +
+                "no members to bind"
 
         else -> null
     }

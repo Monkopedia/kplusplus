@@ -1046,16 +1046,34 @@ inline bool needsCut(const clang::CXXRecordDecl *record) {
     return false;
 }
 
-// How many of [spec]'s template's partial specializations clang deduces [spec]'s arguments for.
-inline size_t matchingPartials(clang::Sema &sema,
-                               const clang::ClassTemplateSpecializationDecl *spec) {
+// The partial specializations of [spec]'s template that clang deduces [spec]'s arguments for.
+inline llvm::SmallVector<clang::ClassTemplatePartialSpecializationDecl *, 4>
+matchingPartials(clang::Sema &sema, const clang::ClassTemplateSpecializationDecl *spec) {
     llvm::SmallVector<clang::ClassTemplatePartialSpecializationDecl *, 4> partials;
     spec->getSpecializedTemplate()->getPartialSpecializations(partials);
-    return llvm::count_if(partials, [&](auto *partial) {
+    llvm::erase_if(partials, [&](auto *partial) {
         clang::sema::TemplateDeductionInfo info(spec->getPointOfInstantiation());
-        return sema.DeduceTemplateArguments(partial, spec->getTemplateArgs().asArray(), info) ==
+        return sema.DeduceTemplateArguments(partial, spec->getTemplateArgs().asArray(), info) !=
                clang::TemplateDeductionResult::Success;
     });
+    return partials;
+}
+
+// (#351) Of [matches], the partial specialization clang's partial ordering picks, as
+// getPatternForClassTemplateSpecialization does: the one more specialized than every other, or
+// null when none is (the partials are ambiguous).
+inline clang::ClassTemplatePartialSpecializationDecl *
+orderedPartial(clang::Sema &sema, clang::SourceLocation at,
+               llvm::ArrayRef<clang::ClassTemplatePartialSpecializationDecl *> matches) {
+    clang::ClassTemplatePartialSpecializationDecl *best = matches.front();
+    for (auto *partial : matches.drop_front())
+        if (sema.getMoreSpecializedPartialSpecialization(partial, best, at) == partial)
+            best = partial;
+    for (auto *partial : matches)
+        if (partial != best &&
+            sema.getMoreSpecializedPartialSpecialization(partial, best, at) != best)
+            return nullptr;
+    return best;
 }
 
 // #341 BRIDGE: have clang instantiate [spec] when the parse never did, so partialPattern
@@ -1075,8 +1093,9 @@ inline size_t matchingPartials(clang::Sema &sema,
 // that reached postParseTemplateDepth (a by-value member growing without end, or a chain deeper
 // than the parse allows), its own or an earlier one's, cut it or a record its completion holds,
 // or (#380) one they need complete (needsCut). (#351) Otherwise why it cannot be bound: 1 when
-// it is incomplete (an undefined primary no partial matches), 3 when clang marked it invalid,
-// 4 when it is an explicit specialization declared only, 5 when partials match it ambiguously.
+// its primary template is undefined and no partial matches it, 3 when clang marked it invalid,
+// 4 when it is an explicit specialization declared only, 5 when partials match it ambiguously,
+// 6 when the partial clang's partial ordering picks for it is declared only.
 inline int instantiateSpecialization(clang::ASTUnit *unit,
                                      clang::ClassTemplateSpecializationDecl *spec) {
     if (!spec) return 0;
@@ -1103,11 +1122,16 @@ inline int instantiateSpecialization(clang::ASTUnit *unit,
     bool invalid = spec->isInvalidDecl() || completion == 2;
     if (!invalid && completion == 0) return 0;
     if (spec->isExplicitSpecialization()) return invalid ? 3 : 4;
-    // Partial ordering found no single winner: clang left it undefined, whether or not it marked
-    // it invalid, and more than one partial matches its arguments.
-    if (!spec->hasDefinition() && unit && unit->hasSema() &&
-        matchingPartials(PostParseSema(unit).sema, spec) > 1)
-        return 5;
+    // Left undefined though partials match it: what clang's own partial ordering resolves it to.
+    if (!spec->hasDefinition() && unit && unit->hasSema()) {
+        PostParseSema guard(unit);
+        auto matches = matchingPartials(guard.sema, spec);
+        if (!matches.empty()) {
+            auto *chosen = orderedPartial(guard.sema, spec->getPointOfInstantiation(), matches);
+            if (!chosen) return 5;
+            if (!chosen->hasDefinition()) return 6;
+        }
+    }
     return invalid ? 3 : 1;
 }
 
@@ -1188,7 +1212,7 @@ truncatedInstantiation(clang::ASTUnit *unit, const clang::ClassTemplateSpecializ
             instance->getSpecializationKind() != clang::TSK_ImplicitInstantiation)
             return false;
         clang::ClassTemplateDecl *primary = instance->getSpecializedTemplate();
-        if (!matchingPartials(sema, instance) ||
+        if (matchingPartials(sema, instance).empty() ||
             llvm::none_of(primary->specializations(), [&](const auto *other) {
                 return partialPattern(other) &&
                        anyInCompletion(
