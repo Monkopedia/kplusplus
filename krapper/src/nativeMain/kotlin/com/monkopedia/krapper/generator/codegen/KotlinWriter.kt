@@ -1602,8 +1602,8 @@ class KotlinWriter(private val pkg: String, policy: CodeGenerationPolicy = Throw
     private fun KotlinCodeBuilder.scopeContext(): List<ContextParam> =
         listOf(ContextParam("scope", fqType(MEM_SCOPE)))
 
-    // `val memory: COpaquePointer = interpretCPointer(scope.alloc(size, align).rawPtr) ?: error(…)`:
-    // uninitialized storage for one object, freed with the ambient scope.
+    // `val memory = interpretCPointer(scope.alloc(size, align).rawPtr) ?: error(…)`: uninitialized
+    // storage for one object, freed with the ambient scope.
     private fun KotlinCodeBuilder.allocStorage(size: LocalVar, align: LocalVar): LocalVar = define(
         "memory",
         fullyQualifiedType(C_OPAQUE_POINTER),
