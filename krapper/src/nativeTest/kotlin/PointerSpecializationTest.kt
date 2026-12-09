@@ -24,9 +24,10 @@ import com.monkopedia.krapper.ErrorPolicy
 import com.monkopedia.krapper.IndexRequest
 import com.monkopedia.krapper.KrapperConfig
 import com.monkopedia.krapper.ReferencePolicy
+import com.monkopedia.krapper.RemoteLogger
+import com.monkopedia.krapper.Severity
 import com.monkopedia.krapper.generator.codegen.File
 import com.monkopedia.krapper.generator.codegen.MAX_FAILED_COMPILES
-import com.monkopedia.krapper.parser.maxSpecializationDepth
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFails
@@ -110,7 +111,12 @@ class PointerSpecializationTest {
         "struct User { $user };\n" +
         "}\n"
 
-    private fun generate(user: String, decls: String = "", include: String = "") = runBlocking {
+    private fun generate(
+        user: String,
+        decls: String = "",
+        include: String = "",
+        maxSpecializationDepth: Int = KrapperConfig.DEFAULT_MAX_SPECIALIZATION_DEPTH
+    ) = runBlocking {
         val dir = File.createTempDir("krapper_pointer_specialization")
         try {
             val headerFile = File(dir, "p.h").also { it.writeText(header(user, decls, include)) }
@@ -123,7 +129,8 @@ class PointerSpecializationTest {
                     moduleName = "P",
                     errorPolicy = ErrorPolicy.LOG,
                     referencePolicy = ReferencePolicy.INCLUDE_MISSING,
-                    debug = false
+                    debug = false,
+                    maxSpecializationDepth = maxSpecializationDepth
                 )
             )
             val indexed = service.index(IndexRequest(listOf(headerFile.path), emptyList()))
@@ -961,7 +968,8 @@ class PointerSpecializationTest {
     // #373: a chain of diamonds whose end names each grown `A<int*>` directly, so every `A<int>`
     // above it can still stop a path there. Searched through `A` before `B`, the end is met under
     // all 2^n sets of them. Past its budget the run fails naming the cuts it left undecided,
-    // instead of hanging or binding them by guess.
+    // instead of hanging or binding them by guess. (#376) The cuts are named once, in the
+    // diagnostic, not again in the failure.
     @Test
     fun a_growth_search_past_its_budget_fails_naming_the_undecided_cuts() {
         val links = 16
@@ -973,9 +981,26 @@ class PointerSpecializationTest {
             } + "struct N${links + 1} { " +
             (1..links).joinToString(" ") { "A$it<int*> *x$it();" } + " };\n" +
             "struct User { N1 *chain; int k; };\n"
-        val message = assertFails { runAlone(decls, write = false) }.message.orEmpty()
+        val logged = CapturingLogger()
+        val failure = assertFails { runAlone(decls, write = false, logger = logged) }
+        val error = logged.diagnostics.single { it.severity == Severity.ERROR }
+        assertEquals(DiagnosticPhase.RESOLVE, error.phase)
+        assertEquals("p::A1<int*>", error.symbol)
+        assertTrue("budget of 1000000 steps" in error.message, error.message)
+        assertTrue("could not decide whether p::A1<int*>, " in error.message, error.message)
+        val message = failure.message.orEmpty()
         assertTrue("budget of 1000000 steps" in message, message)
-        assertTrue("could not decide whether p::A1<int*>, " in message, message)
+        assertFalse("p::A1<int*>" in message, message)
+    }
+
+    private class CapturingLogger : RemoteLogger {
+        val diagnostics = mutableListOf<Diagnostic>()
+        override suspend fun e(message: String) = Unit
+        override suspend fun i(message: String) = Unit
+        override suspend fun w(message: String) = Unit
+        override suspend fun diagnostics(batch: List<Diagnostic>) {
+            diagnostics += batch
+        }
     }
 
     private fun diamondChain(end: String, links: Int): Output {
@@ -1037,9 +1062,11 @@ class PointerSpecializationTest {
     private fun runAlone(
         decls: String,
         policy: ReferencePolicy = ReferencePolicy.INCLUDE_MISSING,
-        write: Boolean = true
+        write: Boolean = true,
+        logger: RemoteLogger = StdOutLogger
     ): List<Diagnostic> = runBlocking {
         val dir = File.createTempDir("krapper_pointer_specialization")
+        Log.loggerImpl = logger
         try {
             val headerFile = File(dir, "p.h").also {
                 it.writeText("#pragma once\nnamespace p {\n$decls}\n")
@@ -1069,6 +1096,7 @@ class PointerSpecializationTest {
             val index = File(out, BindingIndex.FILE_NAME).readText()
             Json.decodeFromString(BindingIndex.serializer(), index).drops
         } finally {
+            Log.loggerImpl = StdOutLogger
             dir.rmR()
         }
     }
@@ -1096,13 +1124,7 @@ class PointerSpecializationTest {
     fun a_specialization_past_the_depth_limit_is_dropped_and_ledgered() {
         val decls = "template<class T> struct Q2 { int q; };\n" +
             "template<class T> struct Q2<T*> { Q2<T> *down(); int k; };\n"
-        val limit = maxSpecializationDepth
-        maxSpecializationDepth = 2
-        val out = try {
-            generate("Q2<int***> *qp; Tm<float*> *ptr;", decls)
-        } finally {
-            maxSpecializationDepth = limit
-        }
+        val out = generate("Q2<int***> *qp; Tm<float*> *ptr;", decls, maxSpecializationDepth = 2)
         assertPartial(out)
         val row = out.drops.single { it.symbol == "p::Q2<int*>" }
         assertEquals(DiagnosticPhase.PARSE, row.phase)

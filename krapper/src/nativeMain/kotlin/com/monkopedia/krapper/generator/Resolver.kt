@@ -982,7 +982,9 @@ private fun ResolveContext.growthPairs(
  * budget fails the run with a diagnostic naming the cuts left undecided: binding them, or not, by
  * whatever the search had met so far would depend on the order it met classes in. The steps are a
  * function of the round's graph, so the same header trips at the same place; the round-1 graph is
- * itself the first-path expansion, so near the limit member order can still move the trip.
+ * itself the first-path expansion, so near the limit member order can still move the trip. The
+ * budget is per call, and [settleGrowthCuts] calls this once a round, so a run may search up to
+ * its rounds times the budget.
  */
 private suspend fun ResolveTracker.pathsTo(
     cuts: Set<String>,
@@ -1034,20 +1036,25 @@ private suspend fun ResolveTracker.pathsTo(
         requested.sorted().forEach { search(emptyList(), it, emptySet()) }
     } catch (_: SearchExhausted) {
         val undecided = (cuts - found.keys).sorted()
-        val message = "INCLUDE_MISSING could not decide whether ${undecided.joinToString()} " +
-            "should bind: the search for a path from a requested class that reaches it without " +
-            "growing ran out of its budget of $GROWTH_SEARCH_BUDGET steps (#373). Deciding by " +
-            "what the search had met so far would depend on the order it met classes in, so " +
-            "the run stops. Narrow the classes requested"
+        val budget = "budget of $GROWTH_SEARCH_BUDGET steps"
         Log.diagnostic(
             Diagnostic(
                 Severity.ERROR,
-                message,
+                "INCLUDE_MISSING could not decide whether ${undecided.joinToString()} should " +
+                    "bind: the search for a path from a requested class that reaches it without " +
+                    "growing ran out of its $budget (#373). Deciding by what the search had met " +
+                    "so far would depend on the order it met classes in, so the run stops. " +
+                    "Narrow the classes requested",
                 symbol = undecided.first(),
                 phase = DiagnosticPhase.RESOLVE
             )
         )
-        error(message)
+        // #376: the diagnostic names the cuts; the failure only points at it, as a failed
+        // wrapper compile's does, so the CLI does not print the whole text twice.
+        error(
+            "INCLUDE_MISSING's growth search ran out of its $budget; the error diagnostic " +
+                "names the cuts it left undecided"
+        )
     }
     return found
 }

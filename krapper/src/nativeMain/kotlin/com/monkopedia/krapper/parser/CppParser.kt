@@ -16,6 +16,7 @@
 package com.monkopedia.krapper.parser
 
 import clang.ASTUnit
+import com.monkopedia.krapper.KrapperConfig
 import com.monkopedia.krapper.generator.ParseDiagnostic
 import com.monkopedia.krapper.generator.decodeParseDiagnostics
 import com.monkopedia.krapper.generator.model.ModelIo
@@ -80,19 +81,21 @@ object CppParser {
      *
      * Each declaration clang error-recovered is left out of the tree and passed to
      * [onInvalid] instead (#252, see [InvalidDecl]). [inspect] sees the `ASTUnit` before the
-     * walk, while it is still alive.
+     * walk, while it is still alive. [maxSpecializationDepth] is
+     * [KrapperConfig.maxSpecializationDepth].
      */
     fun parse(
         code: String,
         filename: String,
         args: String,
         inspect: (ASTUnit) -> Unit = {},
+        maxSpecializationDepth: Int = KrapperConfig.DEFAULT_MAX_SPECIALIZATION_DEPTH,
         onInvalid: (InvalidDecl) -> Unit = {}
     ): WrappedTU = memScoped {
         val unit = buildASTWithArgs(code, filename, args)
             ?: fail("clang could not build an AST for $filename")
         inspect(unit)
-        buildWrappedTU(unit, onInvalid)
+        buildWrappedTU(unit, maxSpecializationDepth, onInvalid)
     }
 
     /**

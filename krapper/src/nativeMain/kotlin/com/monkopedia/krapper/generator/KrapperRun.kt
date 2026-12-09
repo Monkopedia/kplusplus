@@ -81,7 +81,9 @@ class KrapperRun(
      */
     val strictDiagnostics: Boolean = false,
     /** The annotation classes this run declares, by FQ name (see `annotationClasses`). */
-    annotationClasses: List<String> = emptyList()
+    annotationClasses: List<String> = emptyList(),
+    /** [KrapperConfig.maxSpecializationDepth], read by every parse of the run. */
+    val maxSpecializationDepth: Int = KrapperConfig.DEFAULT_MAX_SPECIALIZATION_DEPTH
 ) {
     /** This run's skip-not-crash drop ledger. */
     val drops = DropLedger()
@@ -125,7 +127,8 @@ class KrapperRun(
         includeDirs = request.includeDirs,
         dumpModelDir = request.dumpModelDir,
         strictDiagnostics = config.strictDiagnostics,
-        annotationClasses = annotationClasses(config.annotationPackage)
+        annotationClasses = annotationClasses(config.annotationPackage),
+        maxSpecializationDepth = config.maxSpecializationDepth
     )
 
     companion object {

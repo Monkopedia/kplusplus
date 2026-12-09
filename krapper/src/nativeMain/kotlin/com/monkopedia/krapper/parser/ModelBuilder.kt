@@ -39,6 +39,7 @@ import clang.TemplateTypeParmDecl
 import clang.TypedefNameDecl
 import clang.decl.Kind
 import clang.templateArgument.ArgKind
+import com.monkopedia.krapper.KrapperConfig
 import com.monkopedia.krapper.SourceLocation
 import com.monkopedia.krapper.generator.model.ClassMetadata
 import com.monkopedia.krapper.generator.model.TemplateSpecialization
@@ -61,6 +62,7 @@ import com.monkopedia.krapper.generator.model.type.WrappedType.Companion.UNRESOL
 import com.monkopedia.krapper.generator.model.type.growsFrom
 import com.monkopedia.krapper.generator.resolvedmodel.MethodType
 import kotlinx.cinterop.MemScope
+import kotlinx.cinterop.toLong
 import kppbridge.baseLocation
 import kppbridge.declLocation
 import kppbridge.defaultArgText
@@ -115,12 +117,10 @@ private data class PendingSpecialization(
 // A specialization whose members are being read, and the identity of the pattern it binds from.
 private data class Reached(val type: WrappedTemplateType, val pattern: String)
 
-/**
- * #362: how many specializations, each named by the members of the one before, the parse reads
- * through before it stops attaching. [growsFrom] already stops every such chain; this is the
- * backstop should it miss one, so a hole there is a ledgered drop rather than a hang.
- */
-internal var maxSpecializationDepth = 64
+// #376: a specialization a decoded type named, with its spelling.
+private class Report(val spec: ClassTemplateSpecializationDecl, val type: WrappedTemplateType) {
+    val key = type.toString()
+}
 
 // Shared with TypeBuilder (the dependent-T WrappedTemplateRef must key on the SAME
 // identity string as the WrappedTemplateParam it refers to).
@@ -174,14 +174,20 @@ data class InvalidDecl(
  * WrappedClass per record, and a MethodType.STATIC WrappedMethod per free function.
  *
  * Every declaration clang marked invalid is left out of the tree and passed to [onInvalid]
- * instead, once per declaration (see [InvalidDecl]).
+ * instead, once per declaration (see [InvalidDecl]). [maxSpecializationDepth] is
+ * [KrapperConfig.maxSpecializationDepth].
  */
 context(scope: MemScope)
-fun buildWrappedTU(unit: ASTUnit, onInvalid: (InvalidDecl) -> Unit = {}): WrappedTU {
+fun buildWrappedTU(
+    unit: ASTUnit,
+    maxSpecializationDepth: Int = KrapperConfig.DEFAULT_MAX_SPECIALIZATION_DEPTH,
+    onInvalid: (InvalidDecl) -> Unit = {}
+): WrappedTU {
     val tuDecl = unit.getASTContext()?.getTranslationUnitDecl()
         ?: error("clang built no translation unit")
     return WrappedTU().also {
-        ModelBuilder(scope, unit, onInvalid).build(tuDecl.asDeclContext(), it)
+        ModelBuilder(scope, unit, maxSpecializationDepth, onInvalid)
+            .build(tuDecl.asDeclContext(), it)
     }
 }
 
@@ -191,6 +197,7 @@ fun buildWrappedTU(unit: ASTUnit, onInvalid: (InvalidDecl) -> Unit = {}): Wrappe
 private class ModelBuilder(
     private val memScope: MemScope,
     private val unit: ASTUnit,
+    private val maxSpecializationDepth: Int,
     private val onInvalid: (InvalidDecl) -> Unit
 ) {
     // Mirrors ModelFactories' USR-keyed elementLookup memo for namespaces: every block of
@@ -218,23 +225,33 @@ private class ModelBuilder(
     private val patterns = mutableMapOf<String, WrappedTemplate>()
 
     // #362: each specialization attached, by spelling, with the identity of the pattern it binds
-    // from (null when it does not resolve); those whose instantiated members have been read; and
-    // the chain of those the members being read were reached through (empty for the walk's own
-    // types).
+    // from (null when it does not resolve); those whose instantiated members have been read; the
+    // chain of those the members being read were reached through (empty for the walk's own
+    // types); and the spellings queued through that chain. (#376) A chain other than the walk's
+    // ends in the specialization being expanded, and each is expanded once, so no two expansions
+    // share one: each expansion starts its own queued set rather than hashing chains.
     private val attached = mutableMapOf<String, String?>()
     private val expandedSpecializations = mutableSetOf<String>()
     private var reachedThrough = emptyList<Reached>()
-    private val queued = mutableSetOf<Pair<String, List<Reached>>>()
+    private var queued = mutableSetOf<String>()
+
+    // #376: the specializations each type an expansion decoded named, by the type's identity
+    // (QualType's opaque pointer, qualifiers included). Instantiations share most of their member
+    // types (`bool`, `StringRef`, every type their pattern spells without its parameters), and
+    // decoding one reads only the type and the declarations it names, which no instantiation
+    // changes. So each is decoded once, and what it named is queued again from there. While one
+    // is decoded, [recording] collects what it names.
+    private val namedByType = mutableMapOf<Long, List<Report>>()
+    private var recording: MutableList<Report>? = null
 
     // Walk [context] into [tu], then attach every specialization pattern the walk met. A
     // specialization's own member types can meet further specializations, so this drains until
     // none is left.
     fun build(context: DeclContext, tu: WrappedTU) {
         onSpecialization = { spec, type ->
-            val key = type.toString()
-            if (key !in expandedSpecializations && queued.add(key to reachedThrough)) {
-                pendingSpecializations.addLast(PendingSpecialization(type, spec, reachedThrough))
-            }
+            val report = Report(spec, type)
+            val named = recording
+            if (named != null) named += report else queue(report)
         }
         try {
             addContextDecls(context, tu)
@@ -337,6 +354,31 @@ private class ModelBuilder(
         return body.asDecl().cppUsr()
     }
 
+    // Queue [report]'s specialization through [reachedThrough], unless it is already expanded or
+    // queued through it.
+    private fun queue(report: Report) {
+        if (report.key !in expandedSpecializations && queued.add(report.key)) {
+            pendingSpecializations.addLast(
+                PendingSpecialization(report.type, report.spec, reachedThrough)
+            )
+        }
+    }
+
+    // Report the specializations [type] names (see [namedByType]).
+    context(scope: MemScope)
+    private fun reportNamedBy(type: QualType) {
+        namedByType.getOrPut(type.getAsOpaquePtr().toLong()) {
+            val named = mutableListOf<Report>()
+            recording = named
+            try {
+                buildWrappedType(type)
+            } finally {
+                recording = null
+            }
+            named
+        }.forEach(::queue)
+    }
+
     // #358/#362: a pattern's member types are dependent (`M<T> inner` in `M<T*>`), so a
     // specialization one names once substituted (`M<int*>` in `M<int**>`) never decoded in the
     // walk and resolved from the primary. The instantiation names it concretely, so its bound
@@ -348,36 +390,45 @@ private class ModelBuilder(
     // not expanded where it grows from a specialization of the same pattern it was reached
     // through, the resolver's own bound (#363): it stays attached, so the resolver sees it grow
     // there too. By [growsFrom] every chain stops, and one expanded is never expanded again.
-    private fun expand(pending: PendingSpecialization, pattern: String) = with(memScope) {
+    private fun expand(pending: PendingSpecialization, pattern: String) {
         val (type, spec, through) = pending
         if (spec.isExplicitSpecialization()) return
         if (through.any { it.pattern == pattern && type.growsFrom(it.type) }) return
         val record = CXXRecordDecl(spec.ptr).definitionOrNull() ?: return
         if (!expandedSpecializations.add(type.toString())) return
-        val outer = reachedThrough
+        val outerChain = reachedThrough
+        val outerQueued = queued
         reachedThrough = through + Reached(type, pattern)
+        queued = mutableSetOf()
         try {
-            for (base in record.baseList()) {
-                if (base.getAccessSpecifier() == AccessSpecifier.AS_public) {
-                    buildWrappedType(base.getType())
-                }
-            }
-            for (decl in record.asDeclContext().declList()) {
-                if (decl.isImplicit() || decl.isFilteredMember()) continue
-                decl.asFieldDecl()?.let { buildWrappedType(it.getType()) }
-                decl.asTypedefDeclOrNull()?.let { buildTypedefTargetType(it) }
-                // The signature's types alone: an instantiated pack (`Ts &&...ts`) repeats a
-                // parameter name, which a WrappedMethod cannot hold.
-                decl.asFunctionDecl()?.let { function ->
-                    buildWrappedType(function.getReturnType())
-                    for (i in 0u until function.getNumParams()) {
-                        function.getParamDecl(i)
-                            ?.let { buildWrappedType(ParmVarDecl(it.ptr).asValueDecl().getType()) }
-                    }
-                }
-            }
+            with(memScope) { readMembers(record) }
         } finally {
-            reachedThrough = outer
+            reachedThrough = outerChain
+            queued = outerQueued
+        }
+    }
+
+    // Report the specializations [record]'s public bases, fields, typedefs and signatures name.
+    context(scope: MemScope)
+    private fun readMembers(record: CXXRecordDecl) {
+        for (base in record.baseList()) {
+            if (base.getAccessSpecifier() == AccessSpecifier.AS_public) {
+                reportNamedBy(base.getType())
+            }
+        }
+        for (decl in record.asDeclContext().declList()) {
+            if (decl.isImplicit() || decl.isFilteredMember()) continue
+            decl.asFieldDecl()?.let { reportNamedBy(it.getType()) }
+            decl.asTypedefDeclOrNull()?.let { buildTypedefTargetType(it) }
+            // The signature's types alone: an instantiated pack (`Ts &&...ts`) repeats a
+            // parameter name, which a WrappedMethod cannot hold.
+            decl.asFunctionDecl()?.let { function ->
+                reportNamedBy(function.getReturnType())
+                for (i in 0u until function.getNumParams()) {
+                    function.getParamDecl(i)
+                        ?.let { reportNamedBy(ParmVarDecl(it.ptr).asValueDecl().getType()) }
+                }
+            }
         }
     }
 
