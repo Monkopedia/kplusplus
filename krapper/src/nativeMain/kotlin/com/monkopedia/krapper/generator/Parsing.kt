@@ -147,7 +147,7 @@ private suspend fun parseTu(
     // clang's `int` substitute), and ledgered here by name so the ledger lists exactly what
     // the output lacks. Recorded before the policy below, which may abort.
     val args = CppParser.driverArgs(std, run.includeDirs)
-    val tu = CppParser.parse(code, filename, args, inspect) {
+    val tu = CppParser.parse(code, filename, args, inspect, run.maxSpecializationDepth) {
         run.drops.record(
             symbol = it.symbol,
             reason = it.reason ?: RECOVERED_DECLARATION,

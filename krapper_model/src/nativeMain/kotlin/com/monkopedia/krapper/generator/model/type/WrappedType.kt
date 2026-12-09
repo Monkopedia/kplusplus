@@ -101,6 +101,9 @@ abstract class WrappedType : WrappedElement() {
  * number one token, and every non-type template argument decodes to the one leaf `unresolveable`.
  * Decoding those values would break it (`C<0>`, `C<1>`, ... embed nothing under equality), so it
  * would need an order on the values or a bound on their depth.
+ *
+ * So two spellings that differ only in a number (`int[2]` and `int[3]`) have the same tree, and
+ * each grows from the other.
  */
 fun WrappedType.growsFrom(earlier: WrappedType): Boolean =
     toString() != earlier.toString() && earlier.tree.embedsIn(tree)

@@ -75,5 +75,13 @@ data class KrapperConfig(
     // FIR plugin of those releases matches `krapper.CppBinding` exactly, and the repo's own
     // build drives this tool through such a plugin (it self-hosts one release behind), which
     // does not send this field. Drop the flag once the pinned plugin is one with #397 (#399).
-    val moduleAnnotations: Boolean = false
-)
+    val moduleAnnotations: Boolean = false,
+    // #362: how many specializations, each named by the members of the one before, the parse
+    // reads through before it stops attaching. `growsFrom` already stops every such chain; this
+    // is the backstop should it miss one, so a hole there is a ledgered drop rather than a hang.
+    val maxSpecializationDepth: Int = DEFAULT_MAX_SPECIALIZATION_DEPTH
+) {
+    companion object {
+        const val DEFAULT_MAX_SPECIALIZATION_DEPTH = 64
+    }
+}
