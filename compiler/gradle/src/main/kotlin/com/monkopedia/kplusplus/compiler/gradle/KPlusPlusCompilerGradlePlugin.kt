@@ -503,7 +503,8 @@ class KPlusPlusCompilerGradlePlugin : KotlinCompilerPluginSupportPlugin {
                 strictDiagnostics = ext?.strictDiagnostics == true,
                 noRtti = ext?.noRtti == true,
                 // Each module declares its own annotation classes, which this plugin's FIR
-                // matches by simple name, so two modules link into one binary (#397).
+                // matches in any `….internal` package, so two modules link into one binary
+                // (#397). Always sent until the flag goes (#399).
                 moduleAnnotations = true
             ),
             request = request,

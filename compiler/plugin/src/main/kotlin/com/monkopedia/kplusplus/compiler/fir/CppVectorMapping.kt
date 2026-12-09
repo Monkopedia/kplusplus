@@ -157,21 +157,34 @@ internal object CppVectorMapping {
     /**
      * Simple names + arg names of the annotations the generator emits: `@CppBinding("<spec>")`
      * on every binding, `@CppTemplate(base = "<base>")` on every template facade.
-     *
-     * Matched by simple name, in any package: each bindings module declares its own pair, in
-     * its own package, so that two of them can link into one binary (#397). Bindings generated
-     * before that declare them in `krapper`, which matches too.
      */
-    val CPP_BINDING = Name.identifier("CppBinding")
+    private val CPP_BINDING = Name.identifier("CppBinding")
     private val CPP_BINDING_SPEC_ARG = Name.identifier("spec")
     val CPP_TEMPLATE = Name.identifier("CppTemplate")
-    private val CPP_TEMPLATE_BASE_ARG = Name.identifier("base")
+    val CPP_TEMPLATE_BASE_ARG = Name.identifier("base")
+
+    private val SHARED_ANNOTATION_PACKAGE = FqName("krapper")
+    private val MODULE_PACKAGE_LEAF = Name.identifier("internal")
+
+    /**
+     * Whether [fqName] is the generated annotation class [name]. Each bindings module declares
+     * its own pair in its own `<pkg>.internal` package, so two of them link into one binary
+     * (#397); bindings generated before that declare them in `krapper`. Only those packages
+     * match: a user's own `CppTemplate` elsewhere is not a facade marker. The one rule for FIR
+     * and IR, so they cannot disagree on what a facade is.
+     */
+    fun isGeneratedAnnotation(fqName: FqName?, name: Name): Boolean {
+        if (fqName == null || fqName.isRoot || fqName.shortName() != name) return false
+        val pkg = fqName.parent()
+        return pkg == SHARED_ANNOTATION_PACKAGE ||
+            (!pkg.isRoot && pkg.shortName() == MODULE_PACKAGE_LEAF)
+    }
 
     private fun FirBasedSymbol<*>.generatedAnnotation(
         name: Name,
         session: FirSession
     ): FirAnnotation? = resolvedAnnotationsWithClassIds.firstOrNull {
-        it.toAnnotationClassId(session)?.shortClassName == name
+        isGeneratedAnnotation(it.toAnnotationClassId(session)?.asSingleFqName(), name)
     }
 
     /** Map a Kotlin type's classId fqname to its C++ element type, or null. */

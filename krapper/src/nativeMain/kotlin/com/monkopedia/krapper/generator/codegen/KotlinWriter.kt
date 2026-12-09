@@ -121,8 +121,8 @@ internal const val SHARED_ANNOTATION_PACKAGE = "krapper"
 
 /**
  * The annotation classes a run declares in [pkg] (see KotlinWriter.generateAnnotations), which
- * the kplusplus compiler plugin finds by their simple names. No binding, enum or facade may take
- * one (#344).
+ * the kplusplus compiler plugin finds by their simple names in `krapper` or any `….internal`
+ * package (its `isGeneratedAnnotation`). No binding, enum or facade may take one (#344).
  */
 internal fun annotationClasses(pkg: String): List<String> =
     listOf("CppBinding", "CppTemplate").map { if (pkg.isEmpty()) it else "$pkg.$it" }
@@ -1070,9 +1070,9 @@ class KotlinWriter(
      * The annotation classes every run declares in [annotationPkg], in `CppBinding.kt`: each
      * generated class carries `@CppBinding("<cppSpec>")` so the kplusplus compiler plugin can
      * recover the C++ instantiation spec from a Kotlin element type, and each facade factory
-     * `@CppTemplate`. The plugin matches them by simple name, so each module can declare its
-     * own and two modules link into one binary (#397). They are claimed with the bindings
-     * (#344). The file name is fixed, as the gradle plugin looks for it: no other stem lacks a
+     * `@CppTemplate`. The plugin recognises them in `krapper` or any `….internal` package, so
+     * each module declares its own and two modules link into one binary (#397). They are
+     * claimed with the bindings (#344). The file name is fixed, as the gradle plugin looks for it: no other stem lacks a
      * package, and written last, it fails in sourceFile rather than move should one ever take it.
      */
     private fun generateAnnotations(outputDir: File) {

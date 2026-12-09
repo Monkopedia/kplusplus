@@ -74,6 +74,6 @@ data class KrapperConfig(
     // False declares them in the shared package `krapper`, as every release up to 0.3.8 did: the
     // FIR plugin of those releases matches `krapper.CppBinding` exactly, and the repo's own
     // build drives this tool through such a plugin (it self-hosts one release behind), which
-    // does not send this field. Drop the flag once that plugin is one matching by short name.
+    // does not send this field. Drop the flag once the pinned plugin is one with #397 (#399).
     val moduleAnnotations: Boolean = false
 )
