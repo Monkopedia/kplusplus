@@ -68,5 +68,12 @@ data class KrapperConfig(
     // LINK; under this flag those generic down-casts are skipped (only the RTTI-free
     // LLVM-style `classof` down-casts survive). Opt-in (default false): an RTTI-on library
     // keeps emitting the generic checked down-casts.
-    val noRtti: Boolean = false
+    val noRtti: Boolean = false,
+    // When true, the generated annotation classes (`CppBinding`, `CppTemplate`) are declared in
+    // this module's own Kotlin package, so two bindings modules can link into one binary (#397).
+    // False declares them in the shared package `krapper`, as every release up to 0.3.8 did: the
+    // FIR plugin of those releases matches `krapper.CppBinding` exactly, and the repo's own
+    // build drives this tool through such a plugin (it self-hosts one release behind), which
+    // does not send this field. Drop the flag once the pinned plugin is one with #397 (#399).
+    val moduleAnnotations: Boolean = false
 )

@@ -15,6 +15,8 @@
  */
 #pragma once
 
+#include "fixture_ordered.h"
+
 // #47 flip brick B2 — the GENERALITY-DEMO surface. A deliberately std-free, single-header
 // C++ struct so the cpp front-end (:krapper) parses it cleanly: it proves the generic
 // `-Pkpp.frontend.<module>=cpp` path drives a module's OWN kplusplus{} config (NOT just

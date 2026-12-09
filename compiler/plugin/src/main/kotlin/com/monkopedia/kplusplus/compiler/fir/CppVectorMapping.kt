@@ -2,11 +2,13 @@ package com.monkopedia.kplusplus.compiler.fir
 
 import java.io.File
 import org.jetbrains.kotlin.fir.FirSession
-import org.jetbrains.kotlin.fir.declarations.getAnnotationByClassId
 import org.jetbrains.kotlin.fir.declarations.getStringArgument
+import org.jetbrains.kotlin.fir.declarations.toAnnotationClassId
+import org.jetbrains.kotlin.fir.expressions.FirAnnotation
 import org.jetbrains.kotlin.fir.expressions.FirFunctionCall
 import org.jetbrains.kotlin.fir.resolve.calls.candidate.CallInfo
 import org.jetbrains.kotlin.fir.resolve.toRegularClassSymbol
+import org.jetbrains.kotlin.fir.symbols.FirBasedSymbol
 import org.jetbrains.kotlin.fir.symbols.impl.FirNamedFunctionSymbol
 import org.jetbrains.kotlin.fir.types.FirTypeProjection
 import org.jetbrains.kotlin.fir.types.FirTypeProjectionWithVariance
@@ -122,7 +124,7 @@ internal object CppVectorMapping {
     /**
      * Resolve the [Container] for a facade call. First the hardcoded std
      * containers (cppVector/cppMap/cppPair) by callableId; failing that, derive
-     * one from a `@krapper.CppTemplate` annotation on the resolved facade
+     * one from a `@CppTemplate` annotation on the resolved facade
      * function — the generic path for USER templates (`fun <T> MemScope.Box()`).
      */
     fun containerForCallable(symbol: FirNamedFunctionSymbol, session: FirSession): Container? =
@@ -133,8 +135,7 @@ internal object CppVectorMapping {
         symbol: FirNamedFunctionSymbol,
         session: FirSession
     ): Container? {
-        val annotation = symbol.getAnnotationByClassId(CPP_TEMPLATE_ANNOTATION, session)
-            ?: return null
+        val annotation = symbol.generatedAnnotation(CPP_TEMPLATE, session) ?: return null
         // `base` is what spells the C++ instantiation the index is keyed on; the generated
         // class's name comes from the index (#206/B2), so the annotation carries nothing else.
         val base = annotation.getStringArgument(CPP_TEMPLATE_BASE_ARG) ?: return null
@@ -153,13 +154,38 @@ internal object CppVectorMapping {
     fun isContainerFacade(callableId: CallableId): Boolean =
         containerForCallable(callableId) != null
 
-    /** ClassId of the `@krapper.CppBinding` annotation the generator emits. */
-    private val CPP_BINDING_ANNOTATION = ClassId(FqName("krapper"), Name.identifier("CppBinding"))
+    /**
+     * Simple names + arg names of the annotations the generator emits: `@CppBinding("<spec>")`
+     * on every binding, `@CppTemplate(base = "<base>")` on every template facade.
+     */
+    private val CPP_BINDING = Name.identifier("CppBinding")
     private val CPP_BINDING_SPEC_ARG = Name.identifier("spec")
+    val CPP_TEMPLATE = Name.identifier("CppTemplate")
+    val CPP_TEMPLATE_BASE_ARG = Name.identifier("base")
 
-    /** ClassId + arg name of the `@krapper.CppTemplate` facade annotation. */
-    private val CPP_TEMPLATE_ANNOTATION = ClassId(FqName("krapper"), Name.identifier("CppTemplate"))
-    private val CPP_TEMPLATE_BASE_ARG = Name.identifier("base")
+    private val SHARED_ANNOTATION_PACKAGE = FqName("krapper")
+    private val MODULE_PACKAGE_LEAF = Name.identifier("internal")
+
+    /**
+     * Whether [fqName] is the generated annotation class [name]. Each bindings module declares
+     * its own pair in its own `<pkg>.internal` package, so two of them link into one binary
+     * (#397); bindings generated before that declare them in `krapper`. Only those packages
+     * match: a user's own `CppTemplate` elsewhere is not a facade marker. The one rule for FIR
+     * and IR, so they cannot disagree on what a facade is.
+     */
+    fun isGeneratedAnnotation(fqName: FqName?, name: Name): Boolean {
+        if (fqName == null || fqName.isRoot || fqName.shortName() != name) return false
+        val pkg = fqName.parent()
+        return pkg == SHARED_ANNOTATION_PACKAGE ||
+            (!pkg.isRoot && pkg.shortName() == MODULE_PACKAGE_LEAF)
+    }
+
+    private fun FirBasedSymbol<*>.generatedAnnotation(
+        name: Name,
+        session: FirSession
+    ): FirAnnotation? = resolvedAnnotationsWithClassIds.firstOrNull {
+        isGeneratedAnnotation(it.toAnnotationClassId(session)?.asSingleFqName(), name)
+    }
 
     /** Map a Kotlin type's classId fqname to its C++ element type, or null. */
     private fun cppElementType(kotlinClassFq: String?): String? = when (kotlinClassFq) {
@@ -173,7 +199,7 @@ internal object CppVectorMapping {
     /**
      * Resolve all Kotlin type args to C++ element strings; null if any is
      * unsupported. Primitives map via the hardcoded table; any other class
-     * carrying `@krapper.CppBinding("<spec>")` (emitted by the generator on
+     * carrying `@CppBinding("<spec>")` (emitted by the generator on
      * every generated binding) contributes its annotation spec — so a class
      * that is itself a binding (e.g. `std.Vector__Int` with spec
      * `std::vector<int>`) can appear as an element type.
@@ -193,7 +219,7 @@ internal object CppVectorMapping {
     }
 
     /**
-     * Read `@krapper.CppBinding("<spec>")` off a type's regular-class symbol.
+     * Read `@CppBinding("<spec>")` off a type's regular-class symbol.
      * Returns the spec string, or null if the annotation is missing / the
      * type doesn't resolve to a regular class.
      */
@@ -202,8 +228,7 @@ internal object CppVectorMapping {
         session: FirSession
     ): String? {
         val classSymbol = coneType.toRegularClassSymbol(session) ?: return null
-        val annotation = classSymbol.getAnnotationByClassId(CPP_BINDING_ANNOTATION, session)
-            ?: return null
+        val annotation = classSymbol.generatedAnnotation(CPP_BINDING, session) ?: return null
         return annotation.getStringArgument(CPP_BINDING_SPEC_ARG)
     }
 

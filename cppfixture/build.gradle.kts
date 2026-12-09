@@ -56,4 +56,6 @@ kplusplus {
     // Single, std-free header — the cpp front-end parses it without any libstdc++ weight, so
     // this module is "cpp-ready" today (unlike v8/clang-slice consumers).
     header("include/point2d.h")
+    // point2d.h includes fixture_ordered.h, one half of crossmodule's two-module test (#397).
+    headerDirectory("include")
 }

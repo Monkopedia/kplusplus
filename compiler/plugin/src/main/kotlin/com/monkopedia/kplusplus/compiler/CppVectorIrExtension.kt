@@ -7,19 +7,19 @@ import org.jetbrains.kotlin.backend.common.extensions.IrPluginContext
 import org.jetbrains.kotlin.backend.common.lower.DeclarationIrBuilder
 import org.jetbrains.kotlin.ir.builders.irCall
 import org.jetbrains.kotlin.ir.builders.irGetObject
+import org.jetbrains.kotlin.ir.declarations.IrFunction
 import org.jetbrains.kotlin.ir.declarations.IrModuleFragment
 import org.jetbrains.kotlin.ir.expressions.IrCall
+import org.jetbrains.kotlin.ir.expressions.IrConst
 import org.jetbrains.kotlin.ir.expressions.IrExpression
 import org.jetbrains.kotlin.ir.symbols.UnsafeDuringIrConstructionAPI
+import org.jetbrains.kotlin.ir.types.classFqName
 import org.jetbrains.kotlin.ir.types.classOrNull
 import org.jetbrains.kotlin.ir.util.callableId
 import org.jetbrains.kotlin.ir.util.companionObject
 import org.jetbrains.kotlin.ir.util.functions
-import org.jetbrains.kotlin.ir.util.hasAnnotation
+import org.jetbrains.kotlin.ir.util.getValueArgument
 import org.jetbrains.kotlin.ir.visitors.transformChildrenVoid
-import org.jetbrains.kotlin.name.ClassId
-import org.jetbrains.kotlin.name.FqName
-import org.jetbrains.kotlin.name.Name
 
 /**
  * Lowers container-facade calls (`cppVector<T>()`, `cppMap<K,V>()`, …) to a
@@ -35,9 +35,6 @@ import org.jetbrains.kotlin.name.Name
  * extension call arguments[0] is its MemScope receiver.
  */
 class CppVectorIrExtension : IrGenerationExtension {
-    private val cppTemplateAnnotation =
-        ClassId(FqName("krapper"), Name.identifier("CppTemplate"))
-
     @OptIn(UnsafeDuringIrConstructionAPI::class)
     override fun generate(moduleFragment: IrModuleFragment, pluginContext: IrPluginContext) {
         moduleFragment.transformChildrenVoid(object : IrElementTransformerVoidWithContext() {
@@ -51,12 +48,11 @@ class CppVectorIrExtension : IrGenerationExtension {
                 val callable = runCatching { callee.callableId }.getOrNull()
                     ?: return super.visitCall(expression)
                 // Lower either a hardcoded std container facade (by callableId) or a
-                // generic user-template facade (carrying `@krapper.CppTemplate`). The
+                // generic user-template facade (carrying a generated `@CppTemplate(base)`;
+                // see CppVectorMapping.isGeneratedAnnotation). The
                 // rest of the lowering reads the concrete binding off the already-
                 // refined call type, so it's identical for both.
-                if (!CppVectorMapping.isContainerFacade(callable) &&
-                    !callee.hasAnnotation(cppTemplateAnnotation)
-                ) {
+                if (!CppVectorMapping.isContainerFacade(callable) && !callee.isTemplateFacade()) {
                     return super.visitCall(expression)
                 }
                 val scope = expression.arguments.getOrNull(0)
@@ -92,5 +88,13 @@ class CppVectorIrExtension : IrGenerationExtension {
                 }
             }
         })
+    }
+
+    /** Carries a generated `@CppTemplate` with its `base`, as FIR requires of a facade. */
+    private fun IrFunction.isTemplateFacade(): Boolean = annotations.any {
+        with(CppVectorMapping) {
+            isGeneratedAnnotation(it.type.classFqName, CPP_TEMPLATE) &&
+                (it.getValueArgument(CPP_TEMPLATE_BASE_ARG) as? IrConst)?.value is String
+        }
     }
 }

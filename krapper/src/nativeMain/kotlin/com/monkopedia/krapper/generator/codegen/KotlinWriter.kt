@@ -116,14 +116,31 @@ private val FLOAT_LITERAL = Regex("[+-]?([0-9]*\\.[0-9]+|[0-9]+\\.?[0-9]*)([eE][
 // final-check a normalized C++ float default before emitting it as a Kotlin default.
 private val KOTLIN_FLOAT_LITERAL = Regex("[+-]?[0-9]+(\\.[0-9]+)?([eE][+-]?[0-9]+)?")
 
-/**
- * The annotation classes every run declares (see KotlinWriter.generateAnnotations), which the
- * kplusplus compiler plugin finds by these names. No binding, enum or facade may take one (#344).
- */
-internal val ANNOTATION_CLASSES = listOf("krapper.CppBinding", "krapper.CppTemplate")
+/** The package every module declared the annotation classes in before #397. */
+internal const val SHARED_ANNOTATION_PACKAGE = "krapper"
 
-class KotlinWriter(private val pkg: String, policy: CodeGenerationPolicy = ThrowPolicy) :
-    CodeGeneratorBase<KotlinCodeBuilder>(policy) {
+/**
+ * The annotation classes a run declares in [pkg] (see KotlinWriter.generateAnnotations), which
+ * the kplusplus compiler plugin finds by their simple names in `krapper` or any `….internal`
+ * package (its `isGeneratedAnnotation`). No binding, enum or facade may take one (#344).
+ */
+internal fun annotationClasses(pkg: String): List<String> =
+    listOf("CppBinding", "CppTemplate").map { if (pkg.isEmpty()) it else "$pkg.$it" }
+
+/**
+ * Writes the Kotlin bindings into [pkg], the module's own package (its cinterop declarations'),
+ * and the annotation classes into [annotationPkg]: [pkg] unless the run keeps them in
+ * [SHARED_ANNOTATION_PACKAGE] for a plugin from before #397.
+ */
+class KotlinWriter(
+    private val pkg: String,
+    policy: CodeGenerationPolicy = ThrowPolicy,
+    private val annotationPkg: String = pkg
+) : CodeGeneratorBase<KotlinCodeBuilder>(policy) {
+    private val annotationClasses = annotationClasses(annotationPkg)
+    private val cppBinding = annotationClasses[0]
+    private val cppTemplate = annotationClasses[1]
+
     private var currentClasses = mapOf<String, ResolvedClass>()
 
     // Fully-qualified Kotlin names of every generated binding, for O(1) "is this a binding
@@ -162,9 +179,8 @@ class KotlinWriter(private val pkg: String, policy: CodeGenerationPolicy = Throw
 
     // Whether a binding queued a delete with `deferDispose`, so the file declaring it is needed.
     private var needsDisposals = false
-    private val staticRouterPkg = "krapper.static"
     private val staticRouterName = "router"
-    private val staticRouter = "$staticRouterPkg.$staticRouterName"
+    private val staticRouter = if (pkg.isEmpty()) staticRouterName else "$pkg.$staticRouterName"
 
     fun generate(outputDir: File, classes: List<ResolvedElement>) {
         if (!outputDir.exists()) {
@@ -181,7 +197,7 @@ class KotlinWriter(private val pkg: String, policy: CodeGenerationPolicy = Throw
             currentClasses.values.mapTo(mutableSetOf()) { it.type.kotlinType.fullyQualified }
         templateInterfaces = computeTemplateInterfaces()
         val enums = collectEnums(classes)
-        claimedStems = (currentKotlinFqTypes + enums.map { it.fullyQualified } + ANNOTATION_CLASSES)
+        claimedStems = (currentKotlinFqTypes + enums.map { it.fullyQualified } + annotationClasses)
             .mapTo(mutableSetOf()) { it.replace(".", "_") }
         declaredStems = mutableMapOf()
         templateFacades = collectTemplateFacades()
@@ -234,8 +250,8 @@ class KotlinWriter(private val pkg: String, policy: CodeGenerationPolicy = Throw
             // }
             val clsFile = File(outputDir, "_Krapper_Static_Router.kt")
             val builder = KotlinCodeBuilder().apply {
-                pkg(staticRouterPkg)
-                importBlock(staticRouterPkg, this)
+                pkg(pkg)
+                importBlock(pkg, this)
                 comment("BEGIN KRAPPER GEN for static C function Router")
 
                 +define(
@@ -269,7 +285,7 @@ class KotlinWriter(private val pkg: String, policy: CodeGenerationPolicy = Throw
      * has (#333). A stem is a file name or the FQ name of a declaration (see [stemOf]); both
      * share the set, as a binding's file stem is its FQ name. Claims go in a fixed order, so
      * the earlier one keeps its name and the later one yields:
-     *  1. class bindings and enums, the names C++ gave, and [ANNOTATION_CLASSES] (claimed
+     *  1. class bindings and enums, the names C++ gave, and the annotation classes (claimed
      *     together, never yielding);
      *  2. the names template facades declare (`Box`, as written in `Box<Int>()`): every free
      *     one first, then those that yield, each in base order (see collectTemplateFacades);
@@ -509,10 +525,10 @@ class KotlinWriter(private val pkg: String, policy: CodeGenerationPolicy = Throw
         }
         appendLine()
         val ptr = define(ptr.content, fullyQualifiedType(C_OPAQUE_POINTER))
-        // Emit @krapper.CppBinding("<cppSpec>") on every generated class so the
+        // Emit @<annotationPkg>.CppBinding("<cppSpec>") on every generated class so the
         // kplusplus compiler plugin can recover the C++ instantiation spec from
         // a Kotlin element type. The spec is the qualified C++ type of the class.
-        +Raw("@krapper.CppBinding(\"${cls.type}\")")
+        +Raw("@$cppBinding(\"${cls.type}\")")
         // If this class is a template instantiation (e.g. `Box<int>` -> `Box__Int`),
         // make it implement the generated generic interface (`: Box<Int>`) so the
         // same-named scoped factory `MemScope.Box(): Box<T>` can return it. The
@@ -1051,26 +1067,29 @@ class KotlinWriter(private val pkg: String, policy: CodeGenerationPolicy = Throw
     }
 
     /**
-     * The annotation classes every run declares in package `krapper`, in `CppBinding.kt`: each
-     * generated class carries `@krapper.CppBinding("<cppSpec>")` so the kplusplus compiler
-     * plugin can recover the C++ instantiation spec from a Kotlin element type, and each
-     * facade factory `@krapper.CppTemplate`. They are claimed with the bindings (#344). The
-     * file name is fixed, as the gradle plugin looks for it: no other stem lacks a package,
-     * and written last, it fails in sourceFile rather than move should one ever take it.
+     * The annotation classes every run declares in [annotationPkg], in `CppBinding.kt`: each
+     * generated class carries `@CppBinding("<cppSpec>")` so the kplusplus compiler plugin can
+     * recover the C++ instantiation spec from a Kotlin element type, and each facade factory
+     * `@CppTemplate`. The plugin recognises them in `krapper` or any `….internal` package, so
+     * each module declares its own and two modules link into one binary (#397). They are
+     * claimed with the bindings (#344). The file name is fixed, as the gradle plugin looks for it: no other stem lacks a
+     * package, and written last, it fails in sourceFile rather than move should one ever take it.
      */
     private fun generateAnnotations(outputDir: File) {
+        val packageLine = if (annotationPkg.isEmpty()) "" else "package $annotationPkg\n\n"
         sourceFile(outputDir, "CppBinding").writeText(
             """
-            |package krapper
-            |
-            |annotation class ${declare("krapper", "CppBinding")}(val spec: String)
+            |${packageLine}annotation class ${declare(
+                annotationPkg,
+                "CppBinding"
+            )}(val spec: String)
             |
             |// Marks a generated scoped template factory (`fun <T> MemScope.Box(): Box<T>`)
             |// so the kplusplus compiler plugin can derive its container mapping (the C++
             |// base) and refine `Box<Int>()` to the concrete `Box__Int` binding, whose name
             |// it reads from binding-index.json — the generic generalization of the hardcoded
             |// cppVector facade recognition. (Arity comes from the factory's own type params.)
-            |annotation class ${declare("krapper", "CppTemplate")}(val base: String)
+            |annotation class ${declare(annotationPkg, "CppTemplate")}(val base: String)
             |
             """.trimMargin()
         )
@@ -1264,7 +1283,7 @@ class KotlinWriter(private val pkg: String, policy: CodeGenerationPolicy = Throw
         } == true
     }
 
-    // Emit one `interface Base<T..> { <methods> }` + `@krapper.CppTemplate(...) fun <T..>
+    // Emit one `interface Base<T..> { <methods> }` + `@CppTemplate(...) fun <T..>
     // MemScope.Base(): Base<T..>` file per distinct user template base present in the
     // generated classes. The interface declares the template's generic method surface
     // (T-preserving; see computeTemplateInterfaces) so callers can abstract over `Base<X>`;
@@ -1314,7 +1333,7 @@ class KotlinWriter(private val pkg: String, policy: CodeGenerationPolicy = Throw
                         appendLine("}")
                     }
                     appendLine()
-                    appendLine("@krapper.CppTemplate(base = \"${facade.base}\")")
+                    appendLine("@$cppTemplate(base = \"${facade.base}\")")
                     // The scoped factory now takes the ambient scope as a CONTEXT parameter
                     // (matching the generated `context(scope: MemScope) fun <Type>()`
                     // constructor factories) rather than a MemScope receiver. `Base<Int>()`

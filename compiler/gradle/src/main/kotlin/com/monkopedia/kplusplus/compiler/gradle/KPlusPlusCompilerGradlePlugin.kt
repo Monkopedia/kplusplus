@@ -501,7 +501,11 @@ class KPlusPlusCompilerGradlePlugin : KotlinCompilerPluginSupportPlugin {
                 // can finally make degraded bindings fail instead of going green.
                 failOnDrop = ext?.failOnDrop == true,
                 strictDiagnostics = ext?.strictDiagnostics == true,
-                noRtti = ext?.noRtti == true
+                noRtti = ext?.noRtti == true,
+                // Each module declares its own annotation classes, which this plugin's FIR
+                // matches in any `….internal` package, so two modules link into one binary
+                // (#397). Always sent until the flag goes (#399).
+                moduleAnnotations = true
             ),
             request = request,
             allowList = resolveAllowList(target, ext),
