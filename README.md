@@ -113,6 +113,7 @@ build so it runs as part of normal compilation. K++ is frequently paired with
 | `compiler/` | The v2 Kotlin/Gradle compiler plugin (`com.monkopedia.kplusplus.compiler`). |
 | `featuregen/`, `feature-tests/` | Test harnesses: the generated-binding feature suite, and the raw-cinterop baseline. |
 | `cppfixture/` | A small standing test that the generic front-end path works on a non-stdlib module. |
+| `crossmodule/` | Two generated bindings modules linked into one test binary (#397); built only with the in-tree plugin (`--include-build compiler`). |
 | `clangwalk/` | A self-host proof: walks a real Clang AST entirely on generated bindings. |
 | `samples/minimal/` | A tiny standalone sample binding a hand-written C++ geometry library — the newcomer's first contact. |
 | `samples/multiproject/` | The multi-project canary: keeps the root-Kotlin + kplusplus-subproject shape (#194) under CI. |

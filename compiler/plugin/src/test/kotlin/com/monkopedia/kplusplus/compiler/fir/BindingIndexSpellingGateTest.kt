@@ -37,7 +37,7 @@ import org.jetbrains.kotlin.name.Name
  * qualification on either side fails it, naming the spec.
  *
  * Only the top level is re-spelled. A nested argument reaches `cppSpec` verbatim off the inner
- * binding's `@krapper.CppBinding("<spec>")`, which krapper writes from the same `cls.type` as the
+ * binding's `@CppBinding("<spec>")`, which krapper writes from the same `cls.type` as the
  * index key — so it is krapper's spelling on both sides by construction.
  *
  * It needs a sync first, so it is not part of `test`: the `bindingIndexGate` task runs it

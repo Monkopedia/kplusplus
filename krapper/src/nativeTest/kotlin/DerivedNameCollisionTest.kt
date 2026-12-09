@@ -41,8 +41,10 @@ class DerivedNameCollisionTest {
         body: String,
         only: List<String>,
         instantiations: List<InstantiationRequest> = emptyList(),
-        rootPackage: String? = null
-    ): Map<String, String> = generate(body, only, instantiations, rootPackage, ::sources)
+        rootPackage: String? = null,
+        moduleAnnotations: Boolean = false
+    ): Map<String, String> =
+        generate(body, only, instantiations, rootPackage, moduleAnnotations, ::sources)
 
     private fun sources(out: File): Map<String, String> =
         File(out, "src").listFiles().associate { it.name to it.readText() }
@@ -53,6 +55,7 @@ class DerivedNameCollisionTest {
         only: List<String>,
         instantiations: List<InstantiationRequest>,
         rootPackage: String?,
+        moduleAnnotations: Boolean = false,
         read: (File) -> T
     ): T = runBlocking {
         val dir = File.createTempDir("krapper_derived_name")
@@ -69,7 +72,8 @@ class DerivedNameCollisionTest {
                     errorPolicy = ErrorPolicy.LOG,
                     referencePolicy = ReferencePolicy.IGNORE_MISSING,
                     debug = false,
-                    rootPackage = rootPackage
+                    rootPackage = rootPackage,
+                    moduleAnnotations = moduleAnnotations
                 )
             )
             val indexed = service.index(IndexRequest(listOf(headerFile.path), emptyList()))
@@ -214,6 +218,50 @@ class DerivedNameCollisionTest {
                 index
             )
         }
+    }
+
+    @Test
+    fun module_annotations_are_declared_and_used_in_the_modules_own_package() {
+        // #397: each module declares its own annotation classes, so two modules can link into
+        // one binary, and `krapper::CppBinding` no longer clashes with anything.
+        val out = generate(
+            "struct Foo { int i; };\n}\ntemplate<class T> struct Box { T v; };\n" +
+                "namespace krapper {\nstruct CppBinding { int j; };\n}\nnamespace p {",
+            listOf("p::Foo", "krapper::CppBinding"),
+            listOf(InstantiationRequest("Box", listOf("int"))),
+            moduleAnnotations = true
+        )
+        out.assertNoRedeclaration()
+        val annotations = out.file("CppBinding.kt")
+        assertTrue(annotations.startsWith("package p.internal\n\n"), annotations)
+        assertTrue("annotation class CppBinding(val spec: String)" in annotations, annotations)
+        assertTrue("annotation class CppTemplate(val base: String)" in annotations, annotations)
+        val foo = out.file("p_Foo.kt")
+        assertTrue("@p.internal.CppBinding(\"p::Foo\")" in foo, foo)
+        val facade = out.file("root_Box_Facade.kt")
+        assertTrue("@p.internal.CppTemplate(base = \"Box\")" in facade, facade)
+        val cls = out.file("krapper_CppBinding.kt")
+        assertTrue("@p.internal.CppBinding(\"krapper::CppBinding\")" in cls, cls)
+        assertFalse(out.values.any { "@krapper." in it })
+    }
+
+    @Test
+    fun a_class_named_like_a_module_annotation_class_yields_it_the_name() {
+        // #344 under #397: the annotation classes are now the module's, in `p.internal`.
+        val (out, index) = generate(
+            "namespace internal {\nstruct CppBinding { int i; };\nstruct Keep { int k; };\n}",
+            listOf("p::internal::CppBinding", "p::internal::Keep"),
+            emptyList(),
+            rootPackage = null,
+            moduleAnnotations = true
+        ) { sources(it) to File(it, "binding-index.json").readText() }
+        out.assertNoRedeclaration()
+        assertEquals(listOf("CppBinding.kt", "p_internal_Keep.kt"), out.keys.sorted())
+        assertTrue(
+            "Kotlin name `p.internal.CppBinding` is already bound to " +
+                "`@p.internal.CppBinding`" in index,
+            index
+        )
     }
 
     @Test

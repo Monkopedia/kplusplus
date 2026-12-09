@@ -83,7 +83,7 @@ class KotlinCodeTests {
             |
             |// BEGIN KRAPPER GEN for TestLib::EmptyClass
             |
-            |@krapper.CppBinding("TestLib::EmptyClass")
+            |@test.pkg.CppBinding("TestLib::EmptyClass")
             |class EmptyClass(
             |    val ptr: COpaquePointer,
             |) {
@@ -643,7 +643,7 @@ class KotlinCodeTests {
             |
             |// BEGIN KRAPPER GEN for std::vector<std::string>::iterator
             |
-            |@krapper.CppBinding("std::vector<std::string>::iterator")
+            |@test.pkg.CppBinding("std::vector<std::string>::iterator")
             |class Iterator__String(
             |    val ptr: COpaquePointer,
             |) {

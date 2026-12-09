@@ -11,15 +11,12 @@ import org.jetbrains.kotlin.ir.declarations.IrModuleFragment
 import org.jetbrains.kotlin.ir.expressions.IrCall
 import org.jetbrains.kotlin.ir.expressions.IrExpression
 import org.jetbrains.kotlin.ir.symbols.UnsafeDuringIrConstructionAPI
+import org.jetbrains.kotlin.ir.types.classFqName
 import org.jetbrains.kotlin.ir.types.classOrNull
 import org.jetbrains.kotlin.ir.util.callableId
 import org.jetbrains.kotlin.ir.util.companionObject
 import org.jetbrains.kotlin.ir.util.functions
-import org.jetbrains.kotlin.ir.util.hasAnnotation
 import org.jetbrains.kotlin.ir.visitors.transformChildrenVoid
-import org.jetbrains.kotlin.name.ClassId
-import org.jetbrains.kotlin.name.FqName
-import org.jetbrains.kotlin.name.Name
 
 /**
  * Lowers container-facade calls (`cppVector<T>()`, `cppMap<K,V>()`, …) to a
@@ -35,9 +32,6 @@ import org.jetbrains.kotlin.name.Name
  * extension call arguments[0] is its MemScope receiver.
  */
 class CppVectorIrExtension : IrGenerationExtension {
-    private val cppTemplateAnnotation =
-        ClassId(FqName("krapper"), Name.identifier("CppTemplate"))
-
     @OptIn(UnsafeDuringIrConstructionAPI::class)
     override fun generate(moduleFragment: IrModuleFragment, pluginContext: IrPluginContext) {
         moduleFragment.transformChildrenVoid(object : IrElementTransformerVoidWithContext() {
@@ -51,11 +45,14 @@ class CppVectorIrExtension : IrGenerationExtension {
                 val callable = runCatching { callee.callableId }.getOrNull()
                     ?: return super.visitCall(expression)
                 // Lower either a hardcoded std container facade (by callableId) or a
-                // generic user-template facade (carrying `@krapper.CppTemplate`). The
+                // generic user-template facade (carrying `@CppTemplate`, in whichever package
+                // its module declared it; see CppVectorMapping.CPP_TEMPLATE). The
                 // rest of the lowering reads the concrete binding off the already-
                 // refined call type, so it's identical for both.
                 if (!CppVectorMapping.isContainerFacade(callable) &&
-                    !callee.hasAnnotation(cppTemplateAnnotation)
+                    callee.annotations.none {
+                        it.type.classFqName?.shortName() == CppVectorMapping.CPP_TEMPLATE
+                    }
                 ) {
                     return super.visitCall(expression)
                 }

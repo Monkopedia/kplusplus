@@ -305,7 +305,6 @@ class IndexedServiceImpl(private val config: KrapperConfig, private val request:
         Log.i("Generating header, C++ wrapper and Kotlin bindings")
         val cppFile = File(outputBase, "${config.moduleName}.cc")
         val srcDir = File(outputBase, "src")
-        val pkg = config.pkg
         val compiler = CppCompiler(
             File(outputBase, "lib${config.moduleName}.a"),
             config.compiler,
@@ -316,10 +315,11 @@ class IndexedServiceImpl(private val config: KrapperConfig, private val request:
             headers,
             classes,
             cppFile,
-            "$pkg.internal",
+            config.kotlinPackage,
             srcDir,
             config.errorPolicy.policy,
-            config.referencePolicy
+            config.referencePolicy,
+            annotationPkg = config.annotationPackage
         ) { bindings ->
             File(outputBase, "${config.moduleName}.h").writeText(bindings.header)
             cppFile.writeText(bindings.wrapper)
@@ -336,7 +336,7 @@ class IndexedServiceImpl(private val config: KrapperConfig, private val request:
         File(outputBase, "${config.moduleName}.def").writeText(
             DefWriter(namer).generateDef(
                 outputBase,
-                "$pkg.internal",
+                config.kotlinPackage,
                 config.moduleName!!,
                 headers,
                 request.libraries,

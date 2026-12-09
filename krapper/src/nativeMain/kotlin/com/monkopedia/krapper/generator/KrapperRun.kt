@@ -17,7 +17,8 @@ package com.monkopedia.krapper.generator
 
 import com.monkopedia.krapper.IndexRequest
 import com.monkopedia.krapper.KrapperConfig
-import com.monkopedia.krapper.generator.codegen.ANNOTATION_CLASSES
+import com.monkopedia.krapper.generator.codegen.SHARED_ANNOTATION_PACKAGE
+import com.monkopedia.krapper.generator.codegen.annotationClasses
 import com.monkopedia.krapper.generator.model.WrappedTU
 
 /**
@@ -78,7 +79,9 @@ class KrapperRun(
      * dropping the affected declaration and continuing (#224). Read by `Parsing.parseTu`
      * through [applyParseDiagnostics]; a fatal / unattributable diagnostic aborts either way.
      */
-    val strictDiagnostics: Boolean = false
+    val strictDiagnostics: Boolean = false,
+    /** The annotation classes this run declares, by FQ name (see `annotationClasses`). */
+    annotationClasses: List<String> = emptyList()
 ) {
     /** This run's skip-not-crash drop ledger. */
     val drops = DropLedger()
@@ -97,10 +100,10 @@ class KrapperRun(
      * The C++ type that owns each generated Kotlin type name (#323), so a second C++ type
      * flattened to the same name is dropped instead of silently merged. See
      * `ResolveContext.claimKotlinName`. The annotation classes krapper declares hold theirs
-     * from the start, so a C++ `krapper::CppBinding` is dropped too (#344).
+     * from the start, so a C++ class that would bind as one is dropped too (#344).
      */
     internal val kotlinNameOwners =
-        ANNOTATION_CLASSES.associateWithTo(mutableMapOf()) { "@$it" }
+        annotationClasses.associateWithTo(mutableMapOf()) { "@$it" }
 
     /** Every file this run's parses opened, by canonical path (#297). */
     val includedFiles = mutableSetOf<String>()
@@ -121,7 +124,8 @@ class KrapperRun(
         generation = GenerationContext(config.rootPackage, config.noRtti),
         includeDirs = request.includeDirs,
         dumpModelDir = request.dumpModelDir,
-        strictDiagnostics = config.strictDiagnostics
+        strictDiagnostics = config.strictDiagnostics,
+        annotationClasses = annotationClasses(config.annotationPackage)
     )
 
     companion object {
@@ -164,6 +168,14 @@ class KrapperRun(
         }
     }
 }
+
+/** The Kotlin package of a run's cinterop declarations and its own support declarations. */
+internal val KrapperConfig.kotlinPackage: String
+    get() = "$pkg.internal"
+
+/** Where a run declares the annotation classes; see [KrapperConfig.moduleAnnotations]. */
+internal val KrapperConfig.annotationPackage: String
+    get() = if (moduleAnnotations) kotlinPackage else SHARED_ANNOTATION_PACKAGE
 
 /**
  * The drop ledger of the [KrapperRun] currently in scope. The drop sites in `Resolver`,

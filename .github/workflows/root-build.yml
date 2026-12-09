@@ -41,6 +41,7 @@ on:
       - 'featuregen/**'
       - 'feature-tests/**'
       - 'cppfixture/**'
+      - 'crossmodule/**'        # #397: generator-suite's two-module step, below
       - 'clangwalk/**'          # built, linted and run by the unit-tests job (#245)
       - 'gradle/**'             # version catalog + the wrapper this runs
       - 'gradlew'
@@ -59,6 +60,8 @@ on:
       # cppSpec against the index the in-tree krapper emits — so the plugin and that build's
       # scripts trigger this workflow too. verifyWorkflowPaths checks that invocation as well.
       - 'compiler/plugin/**'
+      # #397: the two-module step runs the whole in-tree plugin, the Gradle half included.
+      - 'compiler/gradle/**'
       - 'compiler/**/*.gradle.kts'
       - '.github/workflows/root-build.yml'
       - '.github/actions/konan-cache/**'
@@ -248,6 +251,20 @@ jobs:
             echo "::error::matrixReport changed docs/features.md or feature-tests/measured-rows.txt: the committed matrix disagrees with the tests. Run ./gradlew :feature-tests:matrixReport and commit the result."
             exit 1
           fi
+
+      # #397: two generated bindings modules linked into one test binary, :crossmodule's and
+      # :cppfixture's. Only the in-tree plugin declares each module's annotation classes in its
+      # own package, so this runs with it (settings.gradle.kts includes :crossmodule only then),
+      # after the steps above have checked the published plugin's build. `-Pkpp.krapper` hands
+      # every module the tool the steps above linked: with an unbundled plugin, :krapper's own
+      # bindings would otherwise need :krapper itself. A copy, so no task rewrites it mid-run.
+      - name: Two bindings modules in one binary (in-tree plugin)
+        run: |
+          bash .github/test-evidence-gate/gate.sh clear crossmodule
+          cp krapper/build/bin/klinker/krapperRelease/krapper "$RUNNER_TEMP/krapper"
+          ./gradlew --no-daemon --include-build compiler -Pkpp.krapper="$RUNNER_TEMP/krapper" \
+            :crossmodule:nativeTest :verifyWorkflowPaths
+          bash .github/test-evidence-gate/gate.sh assert crossmodule
 
       # Same as the other job (#276).
       - name: Assert KGP provisioned the version the cache is keyed on

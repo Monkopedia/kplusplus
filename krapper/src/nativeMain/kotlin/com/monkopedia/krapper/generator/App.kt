@@ -245,7 +245,8 @@ class Krapper : CliktCommand() {
                     rootPackage = rootPackage,
                     failOnDrop = failOnDrop,
                     strictDiagnostics = strictDiagnostics,
-                    noRtti = noRtti
+                    noRtti = noRtti,
+                    moduleAnnotations = true
                 )
             )
             // Augment the request's include dirs (default = header parents) with the module's

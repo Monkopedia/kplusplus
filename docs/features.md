@@ -364,7 +364,9 @@ callbacks chunk + [[callback-decisions]].
 A user C++ `template<class T> class Box {...}` is instantiable from Kotlin as the
 natural **`Box<Int>()`** — the syntax settled with the user. The generator emits a
 marker `interface Box<T>` (no constructor) + a same-named scoped factory
-`@krapper.CppTemplate(...) fun <T> MemScope.Box(): Box<T>`, so `Box<Int>()` resolves to
+`@CppTemplate(...) fun <T> MemScope.Box(): Box<T>` (each bindings module declares its own
+`CppBinding`/`CppTemplate` annotation classes, which the plugin matches by simple name, so two
+modules link into one binary — #397), so `Box<Int>()` resolves to
 the *function* (a named call, refinable), which the FIR plugin refines to the concrete
 `Box__Int : Box<Int>` and the IR extension lowers to its companion factory — the stdlib
 `List(n){}` pattern, NOT constructor refinement (construction stays a scoped MemScope

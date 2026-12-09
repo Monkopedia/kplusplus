@@ -78,6 +78,7 @@ suspend fun generateBindings(
     policy: CodeGenerationPolicy,
     referencePolicy: ReferencePolicy,
     maxFailedCompiles: Int = MAX_FAILED_COMPILES,
+    annotationPkg: String = kotlinPkg,
     compile: suspend (GeneratedBindings) -> CppCompiler.Failure? = { null }
 ): GeneratedBindings {
     var model = classes
@@ -95,7 +96,7 @@ suspend fun generateBindings(
         val writer = CppWriter(cppFile, CppCodeBuilder(qualifyFunctionPointers = true), failures)
         writer.generate(moduleName, headers, model)
         val wrapper = writer.codeBuilder.toString()
-        KotlinWriter(kotlinPkg, failures).generate(srcDir, model)
+        KotlinWriter(kotlinPkg, failures, annotationPkg).generate(srcDir, model)
         if (failures.failed.isEmpty()) {
             val bindings = GeneratedBindings(header, wrapper, model)
             val failure = compile(bindings) ?: return bindings
