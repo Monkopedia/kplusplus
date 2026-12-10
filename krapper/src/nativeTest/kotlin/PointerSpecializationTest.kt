@@ -486,6 +486,31 @@ class PointerSpecializationTest {
     @Test
     fun a_record_aligned_as_such_a_chain_is_dropped_in_either_order() = assertSizingDropped("Ar")
 
+    // #384: a cut record as a template argument is a need only when the template's instantiation
+    // needs it complete. A holder reaching `PV<int>` through a `Box` that only points at it, a
+    // pointer to such a `Box`, a method taking one by reference, or the unchosen branch of a
+    // `std::conditional_t`, binds whichever of it and the chain is named first.
+    @Test
+    fun a_holder_using_such_a_chain_only_indirectly_binds_in_either_order() {
+        val decls = "template<class T> struct PV { int c; PV<T*> next; };\n" +
+            "template<class U> struct Box { U *p; int q; };\n" +
+            "template<class T> struct Bv { Box<PV<T>> b; int s; };\n" +
+            "template<class T> struct Bp { Box<PV<T>> *b; int s; };\n" +
+            "template<class T> struct Bm { int f(const Box<PV<T>> &b) { return 0; } int s; };\n" +
+            "template<class T> struct Bc { std::conditional_t<false, PV<T>, int> m; int s; };\n"
+        val holders = listOf("Bv", "Bp", "Bm", "Bc")
+        val all = holders.joinToString(" ") { "$it<int> *${it.lowercase()};" }
+        for (user in listOf("PV<int> *a; $all", "$all PV<int> *a;")) {
+            val out = generateBounded("$user Tm<float*> *ptr;", decls, "#include <type_traits>\n")
+            assertDropped(out, "p::PV<int>", "a")
+            for (holder in holders) {
+                val spec = "p::$holder<int>"
+                assertFalse(out.drops.any { it.symbol == spec }, "$user: ${out.drops}")
+                assertTrue("var s: Int" in out.bindingOf(spec), "$user: $spec")
+            }
+        }
+    }
+
     // #383: clang instantiates a member function's body and exception specification, and the
     // default member initializers a constructor reads, only when one is used. The header uses
     // none of these, so it is valid, but each is ill-formed for `int` (or needs `PV<int>`, whose

@@ -258,8 +258,12 @@ private class ModelBuilder(
             while (pendingSpecializations.isNotEmpty()) {
                 val pending = pendingSpecializations.removeFirst()
                 val key = pending.type.toString()
-                val pattern = attached.getOrPut(key) {
+                // Not getOrPut: it would attach a dropped one (null) again, ledgering it twice.
+                val pattern = if (key in attached) {
+                    attached[key]
+                } else {
                     attachSpecialization(key, pending.spec, pending.through.size)
+                        .also { attached[key] = it }
                 }
                 pattern?.let { expand(pending, it) }
             }
