@@ -3,7 +3,6 @@ import kotlin.test.assertEquals
 import kotlinx.cinterop.memScoped
 import root.Buffer
 import root.DefaultArgs
-import std.Initializer_list__Int
 
 // DA-* : Default arguments & overloading.
 //
@@ -35,15 +34,7 @@ import std.Initializer_list__Int
 //    overload → 🟢: exactly one binding, reachable, calls through; the surface is a
 //    raw byte-pointer ref, so value-reads are asserted via the sibling getAt().)
 //
-//  - std::initializer_list<int> is WRAPPED (std.Initializer_list__Int) but only
-//    exposes a default (empty) ctor + size() — no way to populate elements. So
-//    sumIlist over a constructible list is always 0. (DA-initlist → 🔴: binding
-//    present but functionally inert / no element synthesis.)
-//
-//  - C variadic `sumN(int count, ...)` is wrapped with the `...` DROPPED:
-//    `MemScope.sumN(count: Int)`. Extra args cannot be supplied; the body sees 0
-//    variadic ints. (DA-variadic → 🔴: drops gracefully, build-clean, but no
-//    variadic forwarding.)
+//  - DA-initlist and DA-variadic are pinned by DaInitlistPinnedTest and DaVariadicPinnedTest.
 class DaDefaultOverloadTest {
 
     // DA-default-arg: all three args supplied explicitly → straight through.
@@ -118,29 +109,6 @@ class DaDefaultOverloadTest {
             // underlying data readable: Buffer ctor seeds {'a','b','c','d'}
             assertEquals('a'.code, b.getAt(0))
             assertEquals('d'.code, b.getAt(3))
-        }
-    }
-
-    // DA-initlist: 🔴 — std::initializer_list<int> wraps, but only an empty
-    // default ctor + size() are exposed; no element population. A constructed
-    // list is therefore empty and sumIlist returns 0.
-    @Test fun initializer_list_is_inert_empty() = memScoped {
-        val il = with(Initializer_list__Int) { Initializer_list__Int() }
-        assertEquals(0uL, il.size())
-        with(DefaultArgs) {
-            assertEquals(0, sumIlist(il)) // no way to make it non-empty
-        }
-    }
-
-    // DA-variadic: 🔴 — `...` dropped; sumN(count) sees zero variadic ints, so
-    // the body sums nothing regardless of count. Binding is present & build-clean.
-    @Test fun variadic_dropped_sees_no_extra_args() = memScoped {
-        with(DefaultArgs) {
-            // count=3 but no varargs forwardable → loop reads 3 garbage/zero ints.
-            // We only assert the binding is callable and returns an Int without
-            // crashing; the value is unspecified (no varargs were passed).
-            val r = sumN(0) // count=0 → loop body never runs → deterministic 0
-            assertEquals(0, r)
         }
     }
 }

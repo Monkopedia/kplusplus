@@ -46,6 +46,7 @@ IH-name-conflict
 IH-upcast
 IH-virtual-dispatch
 IH-virtual-override
+NS-anon
 NS-collision
 NS-nested
 NS-nested-class

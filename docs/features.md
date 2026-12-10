@@ -15,8 +15,13 @@ is out of date. A row's tests are the `` `FooTest` `` classes it cites in
 backticks, otherwise the class derived from its ID (`PR-int-rt` → `PrIntRtTest`).
 It fails on a failing or all-skipped test, and on a 🟢, 🟡 or `🔴 pinned` row with
 no test results. A ⚪ or plain 🔴 row with no test is left alone, since neither
-claims a measurement. The only hand-set parts are the qualifiers a passing run
-keeps: 🟡 and `🔴 pinned`.
+claims a measurement.
+
+**Pins.** A test class named `…PinnedTest` asserts a limitation and fails once it is
+lifted. A passing row that cites one is stamped `🔴 pinned`, unless it is a hand-set
+🟡 (a documented workaround for that limitation). A 🟡 or `🔴 pinned` row that cites
+no pin fails, and so does a 🟢 row whose pin passes. Neither qualifier, nor dropping
+one, is taken on trust.
 
 **Measured rows only shrink by hand.** `feature-tests/measured-rows.txt` lists
 every row the harness measured. matrixReport adds newly measured rows to it, and
@@ -28,9 +33,9 @@ line from that file in the same change.
 |---|---|
 | ⚪ | row signed off, scaffolding not yet authored |
 | 🟢 | scaffolded and all cases pass |
-| 🟡 | scaffolded; some cases pass with documented workaround |
+| 🟡 | scaffolded; some cases pass with documented workaround, and a `…PinnedTest` asserts the limitation it covers |
 | 🔴 | scaffolded; cases fail and need engineering |
-| 🔴 pinned | scaffolded; the passing tests assert the current limitation, which needs engineering |
+| 🔴 pinned | scaffolded; a passing `…PinnedTest` asserts the current limitation, which needs engineering |
 
 ## Primitives
 
@@ -152,7 +157,7 @@ substitution, not just sibling-typedef reduction.
 
 | ID | Feature | C++ | Desired Kotlin | Status | Notes |
 |---|---|---|---|---|---|
-| SP-unique | `std::unique_ptr<T>` | `cppUniquePtr<T>()` | `get`/`release`/`pointer_reference` (operator->) | 🟡 | `get`/`release`/`operator->` + the pointer-taking `reset` now resolve: a `pointerTypedefElement` reducer maps the `pointer` C++11 alias → `_Tp*` via sibling `element_type`, then the existing `_Tp`→concrete engine substitutes. `operator*` (a dependent `add_lvalue_reference<element_type>::type` expr) and constructing a non-null `unique_ptr` from Kotlin (the `unique_ptr(pointer)` ctor) are follow-ups, so the support is partial. `SpUniquePtrTest` |
+| SP-unique | `std::unique_ptr<T>` | `cppUniquePtr<T>()` | `get`/`release`/`pointer_reference` (operator->) | 🟡 | `get`/`release`/`operator->` + the pointer-taking `reset` now resolve: a `pointerTypedefElement` reducer maps the `pointer` C++11 alias → `_Tp*` via sibling `element_type`, then the existing `_Tp`→concrete engine substitutes. `operator*` (a dependent `add_lvalue_reference<element_type>::type` expr) and constructing a non-null `unique_ptr` from Kotlin (the `unique_ptr(pointer)` ctor) are follow-ups, so the support is partial. `SpUniquePtrTest` zeroes the raw storage into a null `unique_ptr`; `SpUniquePinnedTest` pins the missing constructor |
 | SP-shared | `std::shared_ptr<T>` | `cppSharedPtr<T>()` | — | 🔴 | generates **nothing** — base-class resolution fails: `shared_ptr` → `__shared_ptr<_Tp,_Lp>` → `__shared_ptr_access<...>` carry an unsubstituted `_Tp` plus an `unresolveable` `_Lp` lock-policy (a non-type/enum template param). Needs base-class template-arg substitution **and** non-type-param handling — strictly deeper than unique_ptr. Same base-class gap blocks the unordered accessors |
 | SP-weak | `std::weak_ptr<T>` | `cppWeakPtr<T>()` | — | 🔴 | not probed; expected to share shared_ptr's blockers |
 
@@ -293,13 +298,13 @@ default *values* are ABI-erased; variadic/`initializer_list` don't.
 | DA-default-method | `format(int, int=0, char=' ')` | `format(s, width: Int = 0, fill: Byte = ' '.code.toByte())` | 🟢 | renderable literal defaults (int/float/char/bool/`nullptr`→null) emit a Kotlin default; complex defaults (ctor calls, named consts, octal, bare-dot floats, non-Kotlin char escapes) fall back to a mandatory param. `DaDefaultOverloadTest` |
 | DA-overload-free/member | `process(int)` / `(int,int)` / `(double)` | `process` / `process__int_int` / `process__double` | 🟢 | content-based, order-independent Kotlin names (overloadMethodName fix). `DaDefaultOverloadTest` |
 | DA-const-overload | `at(int)` / `at(int) const` | `at` → `CValuesRef<ByteVar>?` | 🟢 | the pair differs only in `this`-constness, so it collapses to one binding: the `const` overload under the bare name, the non-const one dropped (no `_at`). Raw byte-ref return. `DaDefaultOverloadTest` |
-| DA-variadic | `sumN(int, ...)` | `sumN(count): Int` | 🔴 pinned | the `...` is silently dropped (no variadic forwarding) — builds clean but inert. `DaDefaultOverloadTest` calls the inert binding |
-| DA-initlist | `sumIlist(std::initializer_list<int>)` | `sumIlist(vals: Initializer_list__Int)` | 🔴 pinned | wrapped (not dropped like string_view) but **inert** — the `initializer_list` binding has only an empty ctor + `size()`, no way to populate it, so any list is empty. `DaDefaultOverloadTest` pins it |
+| DA-variadic | `sumN(int, ...)` | `sumN(count): Int` | 🔴 pinned | the `...` is silently dropped (no variadic forwarding) — builds clean but inert. `DaVariadicPinnedTest` |
+| DA-initlist | `sumIlist(std::initializer_list<int>)` | `sumIlist(vals: Initializer_list__Int)` | 🔴 pinned | wrapped (not dropped like string_view) but **inert** — the `initializer_list` binding has only an empty ctor + `size()`, no way to populate it, so any list is empty. `DaInitlistPinnedTest` |
 
 ## Namespaces & nested types
 
 A multi-namespace probe (`NsSingleTest`/`NsNestedTest`/`NsNestedClassTest`/
-`NsCollisionTest`). C++ namespaces map to Kotlin packages cleanly.
+`NsCollisionTest`/`NsAnonTest`). C++ namespaces map to Kotlin packages cleanly.
 
 | ID | C++ | Generated mapping | Status | Notes |
 |---|---|---|---|---|
@@ -307,7 +312,7 @@ A multi-namespace probe (`NsSingleTest`/`NsNestedTest`/`NsNestedClassTest`/
 | NS-nested | `geo::detail::Impl` | `package geo.detail`, `import geo.detail.Impl` | 🟢 | two-level namespace |
 | NS-nested-class | `Outer::Inner` | `package outer`, class `Inner`, `import outer.Inner`; `Outer` stays `root.Outer` | 🟢 | the outer class name becomes a package segment — so two `Outer::Inner` separate naturally (the review's "collide in root" prediction was wrong) |
 | NS-collision | `acolor::Tag` / `bflavor::Tag` | distinct packages + distinct C prefixes | 🟢 | no link/runtime clash; same-file Kotlin use needs an import alias (`import bflavor.Tag as FlavorTag`) |
-| NS-anon | anonymous `namespace { Hidden }` | (skipped — not bound) | ⚪ | no test yet (was hand-marked 🟢). Members are skipped (TU-internal linkage, not referenceable across a C ABI) instead of emitting an invalid empty `package ` line — `WrappedElement.map` returns null for an empty-spelling namespace |
+| NS-anon | anonymous `namespace { Hidden }` | (skipped — not bound) | 🟢 | Members are skipped (TU-internal linkage, not referenceable across a C ABI) instead of emitting an invalid empty `package ` line — `WrappedElement.map` returns null for an empty-spelling namespace |
 | TI-inaccessible | public method over a `protected`/`private` nested type — `int use(HiddenMode)` / `HiddenTag make()` | (method skipped — not bound) | 🟢 | a nested tag type declared `protected`/`private` can't be named from the free-function wrapper (the LLVM-22 repro: `ASTContext::getPredefinedSugarType(clang::Type::PredefinedSugarKind)`, param is a protected enum). `TypeBuilder` resolves such a leaf to `UNRESOLVABLE`, so the method drops through the same `notifyFailed` path as any unbindable type; sibling methods over accessible types still bind. Replaces a manual per-symbol `removeMethod` fixup. `TiInaccessibleTypeTest` (#123) |
 
 ## Inheritance & virtual dispatch
@@ -398,13 +403,10 @@ factory; the interface is the typed surface). Rode in on the now-package-aware p
   any-arity matcher) + `ResolvedOperator.CALL` → `KotlinOperator("invoke")` generates
   a real `operator fun invoke`, so `v(s)` works (OP-call 🟢). The `()`→`_call`
   sanitization in `cleanupName`/`kotlinMethodName` remains as a defensive fallback.
-- **Anonymous namespace emits invalid `package `.** A struct in an anonymous
-  `namespace { }` generates a binding file with a literal empty `package `
-  declaration (the empty namespace name), which fails Kotlin compilation
-  (`Package name must be a '.'-separated identifier list`). It does NOT crash the
-  generator (the `error("Namespace without name")` guard a review predicted is not
-  hit). Fix: skip anonymous-namespace members in the parser (they're TU-internal
-  anyway), or emit them into the root package. (Surfaced scaffolding namespaces.)
+- **~~Anonymous namespace emits invalid `package `~~ (FIXED — its members are
+  skipped).** A struct in an anonymous `namespace { }` used to generate a binding
+  file with a literal empty `package ` declaration, which fails Kotlin compilation.
+  `WrappedElement.map` now skips an empty-spelling namespace; NS-anon (`NsAnonTest`).
 - **Namespace-scope free functions are not wrapped.** krapper_gen only wraps
   struct/class members; a global/namespace free function is silently dropped from
   the generated binding entirely (not in the `.kt`/`.h`/`.cc`). Probes expose their
