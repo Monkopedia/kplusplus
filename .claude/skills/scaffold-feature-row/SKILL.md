@@ -79,12 +79,24 @@ runs.
    Run `JAVA_HOME=/usr/lib/jvm/java-17-openjdk ./gradlew
    :feature-tests:matrixReport`. It re-runs the tests, rolls each row up to
    🟢 (all pass) / 🔴 (any failure), rewrites the Status column, and FAILS on
-   a failing or all-skipped test or a 🟢/🟡 row with no results (#223; CI
-   also fails if the committed file is stale). Orphan test classes are logged. A
-   manual 🟡 (passes with a documented workaround) is preserved when tests
-   are green — set 🟡 and its Notes by hand, the task won't clobber it. So is
-   `🔴 pinned`, for a row whose passing tests assert a limitation. The task also
-   adds the newly measured row to `feature-tests/measured-rows.txt`; commit it.
+   a failing or all-skipped test or a 🟢/🟡 row with no results (#223).
+   Orphan test classes are logged. The task also adds the newly measured row to
+   `feature-tests/measured-rows.txt`; commit it.
+   - **Drift fails only in CI.** Locally, matrixReport *rewrites*
+     `docs/features.md` and `measured-rows.txt` to match the tests and passes, so a
+     stale status or a line you deleted from `measured-rows.txt` comes back
+     silently. CI's `git diff --exit-code` step after matrixReport is what fails on
+     it. Run `git diff -- docs/features.md feature-tests/measured-rows.txt` after
+     matrixReport and commit what it changed.
+   - **A limitation is pinned by a test that fails once it is lifted (#386).**
+     When a row's limitation needs engineering, add a `<Class>PinnedTest` whose
+     tests assert the limitation itself (not merely that the inert binding runs),
+     and cite it in the row. matrixReport stamps a passing row that cites a pin
+     `🔴 pinned`, or keeps a hand-set 🟡 (a documented workaround for that
+     limitation). It fails a 🟡 or `🔴 pinned` row that cites no pin, a 🟢 row
+     whose pin passes, and a pin that no row cites. For a binding that is missing, see the probe pattern in
+     `featuregen/src/nativeTest/kotlin/DaVariadicPinnedTest.kt`. Show the pin
+     going red on a simulated lift before relying on it.
 8. **Commit** with subject `Land row <ID> — <status emoji>` (or a batch subject
    for a chunk) and a body summarizing the scenarios covered and any notes worth
    surfacing.

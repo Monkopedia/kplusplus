@@ -17,6 +17,9 @@ class FeatureMatrixTest {
             "AaPassTest" to fixture("healthy"),
             "AaWorkaroundTest" to fixture("boundary"),
             "AaPinnedTest" to fixture("healthy"),
+            "AaGapPinnedTest" to fixture("healthy"),
+            "AaWorkaroundBareTest" to fixture("healthy"),
+            "AaPinnedBareTest" to fixture("healthy"),
             "AaPinnedFailTest" to fixture("multi-suite-failure"),
             "AaFailTest" to fixture("multi-suite-failure"),
             "AaErrorTest" to fixture("errored"),
@@ -24,7 +27,8 @@ class FeatureMatrixTest {
             "SharedTest" to fixture("nested"),
             "AaHandCoverTest" to fixture("healthy"),
             "AaEscapedTest" to fixture("healthy"),
-            "AaOrphanTest" to fixture("healthy")
+            "AaOrphanTest" to fixture("healthy"),
+            "AaStrayPinnedTest" to fixture("healthy")
         )
     }
 
@@ -33,8 +37,12 @@ class FeatureMatrixTest {
         | ID | Feature | Test cases | Status | Notes |
         |---|---|---|---|---|
         | AA-pass | f | • c | ⚪ | |
-        | AA-workaround | f | • c | 🟡 | |
+        | AA-workaround | f | • c | 🟡 | `AaWorkaroundTest` `AaGapPinnedTest` |
+        | AA-workaround-bare | f | • c | 🟡 | |
         | AA-pinned | f | • c | 🔴 pinned | |
+        | AA-pinned-bare | f | • c | 🔴 pinned | |
+        | AA-pin-flipped | f | • c | 🟢 | `AaPinnedTest` |
+        | AA-pin-new | f | • c | ⚪ | `AaPinnedTest` |
         | AA-pinned-fail | f | • c | 🔴 pinned | |
         | AA-pinned-gone | f | • c | 🔴 pinned | |
         | AA-fail | f | • c | 🟢 | |
@@ -85,7 +93,12 @@ class FeatureMatrixTest {
             mapOf(
                 "AA-pass" to "🟢",
                 "AA-workaround" to "🟡",
+                "AA-workaround-bare" to "🟡",
                 "AA-pinned" to PINNED,
+                "AA-pinned-bare" to PINNED,
+                // A passing pin is stamped `🔴 pinned`: a hand-set 🟢 does not survive it.
+                "AA-pin-flipped" to PINNED,
+                "AA-pin-new" to PINNED,
                 "AA-pinned-fail" to "🔴",
                 "AA-pinned-gone" to "⚪",
                 "AA-fail" to "🔴",
@@ -111,13 +124,19 @@ class FeatureMatrixTest {
                 "AA-ignored",
                 "AA-deleted",
                 "AA-pinned-gone",
+                // #386: a qualifier needs a pin, a passing pin refutes a 🟢, and a pin no row
+                // cites (the qualifier and its citation dropped together) fails.
+                "AA-workaround-bare",
+                "AA-pinned-bare",
+                "AA-pin-flipped",
+                "AaStrayPinnedTest",
                 "AA-cited-gone",
                 "AaFailTest",
                 "AaErrorTest",
                 "AaPinnedFailTest",
-                "line 17", // ZZ-pipe: an unescaped `|` in a cell
-                "line 18", // zz-lower: an id that is not an id
-                "line 23" // ZZ-short: a row of a table without `Test cases`, short a cell
+                "line 21", // ZZ-pipe: an unescaped `|` in a cell
+                "line 22", // zz-lower: an id that is not an id
+                "line 27" // ZZ-short: a row of a table without `Test cases`, short a cell
             ).sorted(),
             stamped.problems.map { it.substringBefore(':') }.sorted()
         )
@@ -131,12 +150,16 @@ class FeatureMatrixTest {
                 it.substringBefore(' ')
             }
         )
-        assertEquals(listOf("AaOrphanTest"), stamped.orphans)
+        assertEquals(listOf("AaOrphanTest", "AaStrayPinnedTest"), stamped.orphans)
         assertEquals(
             setOf(
                 "AA-pass",
                 "AA-workaround",
+                "AA-workaround-bare",
                 "AA-pinned",
+                "AA-pinned-bare",
+                "AA-pin-flipped",
+                "AA-pin-new",
                 "AA-pinned-fail",
                 "AA-fail",
                 "AA-error",

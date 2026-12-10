@@ -9,9 +9,13 @@ package com.monkopedia.kplusplus.buildlogic
 // (PR-int-rt -> PrIntRtTest).
 //
 // Verdicts:
-//   * every test passed            -> 🟢; a hand-set 🟡 ("documented workaround") or
-//                                     `🔴 pinned` (the passing tests assert a limitation) is
-//                                     kept;
+//   * every test passed            -> 🟢, unless the row cites a `…PinnedTest`: a class whose
+//                                     tests assert a limitation and fail once it is lifted.
+//                                     Then -> `🔴 pinned`, or a hand-set 🟡 ("documented
+//                                     workaround") is kept. A 🟢 over a passing pin FAILS, and so
+//                                     does a 🟡 or `🔴 pinned` that cites no pin, and a pin that
+//                                     no row cites (#386): neither qualifier, nor dropping it, is
+//                                     taken on trust;
 //   * any failure/error            -> 🔴, and the task FAILS: for ANY failing class, row or
 //                                     not, since the harness tests run with ignoreFailures
 //                                     under matrixReport so 🔴 can be stamped;
@@ -120,9 +124,24 @@ fun stampMatrix(matrix: String, results: Map<String, Counts>): Stamped {
                     val ranNothing = counts.executed == 0
                     if (ranNothing) problems += "$id: $classes executed zero tests"
                     // A failing class fails the task below, whether or not a row owns it.
+                    val pinned = classes.any { it.endsWith("PinnedTest") }
                     when {
                         counts.failed > 0 || ranNothing -> "🔴"
-                        "🟡" in current || current == PINNED -> current
+
+                        pinned && current == "🟢" -> {
+                            problems += "$id: is 🟢, but its pin $classes passes: the limitation " +
+                                "it asserts is still there"
+                            PINNED
+                        }
+
+                        pinned -> if ("🟡" in current) current else PINNED
+
+                        "🟡" in current || current == PINNED -> {
+                            problems += "$id: is $current, but cites no `…PinnedTest` asserting " +
+                                "the limitation"
+                            current
+                        }
+
                         else -> "🟢"
                     }
                 }
@@ -133,7 +152,14 @@ fun stampMatrix(matrix: String, results: Map<String, Counts>): Stamped {
             "$cls: ${c.failed} failing test(s)"
         }
     if (measured.isEmpty()) problems += "matrix: no row matched a test that ran"
-    return Stamped(text, problems, unscaffolded, (results.keys - claimed).sorted(), measured)
+    val orphans = (results.keys - claimed).sorted()
+    // A pin no row cites asserts a limitation no row admits to: dropping a qualifier together
+    // with its citation must not pass (#386).
+    problems +=
+        orphans.filter { it.endsWith("PinnedTest") }.map {
+            "$it: pins a limitation, but no row cites it"
+        }
+    return Stamped(text, problems, unscaffolded, orphans, measured)
 }
 
 // The hand-table dodge (#299): a row that stops being measured — its citation dropped, its

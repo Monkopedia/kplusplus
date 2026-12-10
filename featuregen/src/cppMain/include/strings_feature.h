@@ -368,8 +368,7 @@ struct Buffer {
     int getAt(int i) const { return (int)(unsigned char)data[i]; }
 };
 
-// NS-* : namespaces & nested types. (Anonymous namespace omitted — it emits an
-// invalid empty `package ` line; see Known issues.)
+// NS-* : namespaces & nested types.
 namespace geo {
     struct Vec {
         double x, y;
@@ -417,6 +416,19 @@ namespace bflavor {
         int total() const { return sweet + sour; }
     };
 }
+
+// NS-anon: an anonymous namespace's members have internal linkage, so no C ABI can name them and
+// the generator skips them. AnonNeighbor, declared beside them, still binds.
+namespace {
+    struct Hidden {
+        int v;
+        Hidden() : v(1) {}
+        int get() const { return v; }
+    };
+}
+struct AnonNeighbor {
+    int value() const { return 7; }
+};
 
 // IH-* : single (one base) public inheritance — flatten inherited public members
 // onto the derived binding (decision A). No virtual destructor / operator() here.
