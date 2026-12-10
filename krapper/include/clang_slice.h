@@ -944,17 +944,32 @@ inline bool anyInCompletion(const clang::CXXRecordDecl *from,
 namespace detail {
 // The walk behind needsCut (#380): a use among a record's own declarations, attributes included,
 // of a record cut at the depth limit, by value (not through a pointer or reference): the operand
-// of `sizeof`, `alignof`, `alignas` or a builtin type trait, the object of a member access, a
-// temporary, or a template argument. An argument counts whatever the template does with it: the
-// trait or function behind `is_trivially_copyable<PV<T>>::value` or `szf<PV<T>>()` was
-// instantiated against the cut record's placeholder size as cleanly as a direct `sizeof`, and
-// what it needs is not visible from here. That drops a `Box<PV<T>>` that would only hold a
-// pointer, but only once a guard cut `PV<int>`. A member function's body is not instantiated
-// with its class (#383: the wrapper may instantiate one), nor is a nested class, so of the one
-// only the signature is walked and of the other nothing.
+// of `sizeof`, `alignof`, `alignas` or a builtin type trait, the object of a member access, or a
+// temporary. (#384) A template taking a cut record as an argument needs it only when its
+// instantiation does: a class template specialization when its completion uses it (the trait
+// behind `is_trivially_copyable<PV<T>>::value` was instantiated against the cut record's
+// placeholder size as cleanly as a direct `sizeof`), a function or variable template
+// specialization when its body or initializer does. A `Box<PV<T>>` that only holds a pointer, or
+// one nothing completed, needs nothing; a function or variable not instantiated may be by the
+// wrapper, so it counts. A member function's body is not instantiated with its class (#383: the
+// wrapper may instantiate one), nor is a nested class, so of the one only the signature is walked
+// and of the other nothing.
 class CutUseFinder : public clang::RecursiveASTVisitor<CutUseFinder> {
   public:
     bool found = false;
+
+    // Whether [record] is cut, or its own declarations, attributes or bases use a cut record.
+    bool needs(const clang::CXXRecordDecl *record) {
+        if (PostParseSema::cutAtDepthLimit(record)) return found = true;
+        for (clang::Attr *attr : record->attrs())
+            if (!TraverseAttr(attr)) return true;
+        for (const clang::CXXBaseSpecifier &base : record->bases())
+            if (clang::TypeSourceInfo *info = base.getTypeSourceInfo())
+                if (!TraverseTypeLoc(info->getTypeLoc())) return true;
+        for (clang::Decl *member : record->decls())
+            if (!TraverseDecl(member)) return true;
+        return false;
+    }
 
     bool TraverseDecl(clang::Decl *decl) {
         if (llvm::isa_and_nonnull<clang::CXXRecordDecl>(decl)) return true;
@@ -987,43 +1002,63 @@ class CutUseFinder : public clang::RecursiveASTVisitor<CutUseFinder> {
         return !type || check(type->getType());
     }
 
-    // A class template's arguments, sugared (`is_trivially_copyable<PV<int>>` as written) or not.
+    // A class template specialization, sugared (`is_trivially_copyable<PV<int>>` as written, or
+    // through an alias) or not.
     bool VisitTemplateSpecializationType(clang::TemplateSpecializationType *type) {
-        return checkArguments(type->template_arguments());
+        return checkClass(type->getAsCXXRecordDecl());
     }
 
-    bool VisitRecordType(clang::RecordType *type) {
-        const auto *spec =
-            llvm::dyn_cast<clang::ClassTemplateSpecializationDecl>(type->getDecl());
-        return !spec || checkArguments(spec->getTemplateArgs().asArray());
-    }
+    bool VisitRecordType(clang::RecordType *type) { return checkClass(type->getDecl()); }
 
     // A function or variable template's, written or deduced (`szf<PV<int>>()`,
     // `is_trivially_copyable_v<PV<int>>`).
     bool VisitDeclRefExpr(clang::DeclRefExpr *expr) {
         clang::ValueDecl *decl = expr->getDecl();
-        if (const auto *function = llvm::dyn_cast<clang::FunctionDecl>(decl))
+        if (auto *function = llvm::dyn_cast<clang::FunctionDecl>(decl))
             if (const clang::TemplateArgumentList *args = function->getTemplateSpecializationArgs())
-                return checkArguments(args->asArray());
-        if (const auto *variable = llvm::dyn_cast<clang::VarTemplateSpecializationDecl>(decl))
-            return checkArguments(variable->getTemplateArgs().asArray());
+                if (takesCut(function, args->asArray()))
+                    return function->getBody() ? TraverseStmt(function->getBody())
+                                               : !(found = true);
+        if (auto *variable = llvm::dyn_cast<clang::VarTemplateSpecializationDecl>(decl))
+            if (takesCut(variable, variable->getTemplateArgs().asArray()))
+                return variable->getInit() ? TraverseStmt(variable->getInit()) : !(found = true);
         return true;
     }
 
   private:
-    bool check(clang::QualType type) {
+    // The template specializations already asked, so a recursive one is asked once.
+    llvm::SmallPtrSet<const clang::Decl *, 8> asked;
+
+    static bool isCut(clang::QualType type) {
         const auto *record =
             type.isNull() ? nullptr : type->getBaseElementTypeUnsafe()->getAsCXXRecordDecl();
-        if (record && PostParseSema::cutAtDepthLimit(record)) found = true;
+        return record && PostParseSema::cutAtDepthLimit(record);
+    }
+
+    bool check(clang::QualType type) {
+        if (isCut(type)) found = true;
         return !found; // false aborts the traversal: one use is the answer
     }
 
-    bool checkArguments(llvm::ArrayRef<clang::TemplateArgument> args) {
-        return llvm::all_of(args, [&](const clang::TemplateArgument &arg) {
+    static bool anyCutArgument(llvm::ArrayRef<clang::TemplateArgument> args) {
+        return llvm::any_of(args, [](const clang::TemplateArgument &arg) {
             if (arg.getKind() == clang::TemplateArgument::Pack)
-                return checkArguments(arg.pack_elements());
-            return arg.getKind() != clang::TemplateArgument::Type || check(arg.getAsType());
+                return anyCutArgument(arg.pack_elements());
+            return arg.getKind() == clang::TemplateArgument::Type && isCut(arg.getAsType());
         });
+    }
+
+    // Whether [specialization], not asked before, takes a cut record as an argument.
+    bool takesCut(const clang::Decl *specialization, llvm::ArrayRef<clang::TemplateArgument> args) {
+        return anyCutArgument(args) && asked.insert(specialization).second;
+    }
+
+    bool checkClass(const clang::Decl *decl) {
+        const auto *spec = llvm::dyn_cast_or_null<clang::ClassTemplateSpecializationDecl>(decl);
+        if (spec && takesCut(spec, spec->getTemplateArgs().asArray()))
+            anyInCompletion(spec, [&](const clang::CXXRecordDecl *record) { return needs(record); },
+                            false);
+        return !found;
     }
 };
 } // namespace detail
@@ -1034,16 +1069,7 @@ class CutUseFinder : public clang::RecursiveASTVisitor<CutUseFinder> {
 // `int a[sizeof(PV<T>)]` or `Sa<int>`'s `static_assert(sizeof(PV<T>) > 0)` instantiates
 // cleanly; the wrapper's compile completes `PV<int>` afresh and fails.
 inline bool needsCut(const clang::CXXRecordDecl *record) {
-    if (PostParseSema::cutAtDepthLimit(record)) return true;
-    detail::CutUseFinder finder;
-    for (clang::Attr *attr : record->attrs())
-        if (!finder.TraverseAttr(attr)) return true;
-    for (const clang::CXXBaseSpecifier &base : record->bases())
-        if (clang::TypeSourceInfo *info = base.getTypeSourceInfo())
-            if (!finder.TraverseTypeLoc(info->getTypeLoc())) return true;
-    for (clang::Decl *member : record->decls())
-        if (!finder.TraverseDecl(member)) return true;
-    return false;
+    return detail::CutUseFinder().needs(record);
 }
 
 // The partial specializations of [spec]'s template that clang deduces [spec]'s arguments for.
