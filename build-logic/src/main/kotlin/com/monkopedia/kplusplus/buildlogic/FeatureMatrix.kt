@@ -13,8 +13,9 @@ package com.monkopedia.kplusplus.buildlogic
 //                                     tests assert a limitation and fail once it is lifted.
 //                                     Then -> `🔴 pinned`, or a hand-set 🟡 ("documented
 //                                     workaround") is kept. A 🟢 over a passing pin FAILS, and so
-//                                     does a 🟡 or `🔴 pinned` that cites no pin (#386): neither
-//                                     qualifier, nor dropping it, is taken on trust;
+//                                     does a 🟡 or `🔴 pinned` that cites no pin, and a pin that
+//                                     no row cites (#386): neither qualifier, nor dropping it, is
+//                                     taken on trust;
 //   * any failure/error            -> 🔴, and the task FAILS: for ANY failing class, row or
 //                                     not, since the harness tests run with ignoreFailures
 //                                     under matrixReport so 🔴 can be stamped;
@@ -151,7 +152,14 @@ fun stampMatrix(matrix: String, results: Map<String, Counts>): Stamped {
             "$cls: ${c.failed} failing test(s)"
         }
     if (measured.isEmpty()) problems += "matrix: no row matched a test that ran"
-    return Stamped(text, problems, unscaffolded, (results.keys - claimed).sorted(), measured)
+    val orphans = (results.keys - claimed).sorted()
+    // A pin no row cites asserts a limitation no row admits to: dropping a qualifier together
+    // with its citation must not pass (#386).
+    problems +=
+        orphans.filter { it.endsWith("PinnedTest") }.map {
+            "$it: pins a limitation, but no row cites it"
+        }
+    return Stamped(text, problems, unscaffolded, orphans, measured)
 }
 
 // The hand-table dodge (#299): a row that stops being measured — its citation dropped, its

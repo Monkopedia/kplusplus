@@ -27,7 +27,8 @@ class FeatureMatrixTest {
             "SharedTest" to fixture("nested"),
             "AaHandCoverTest" to fixture("healthy"),
             "AaEscapedTest" to fixture("healthy"),
-            "AaOrphanTest" to fixture("healthy")
+            "AaOrphanTest" to fixture("healthy"),
+            "AaStrayPinnedTest" to fixture("healthy")
         )
     }
 
@@ -123,10 +124,12 @@ class FeatureMatrixTest {
                 "AA-ignored",
                 "AA-deleted",
                 "AA-pinned-gone",
-                // #386: a qualifier needs a pin, and a passing pin refutes a 🟢.
+                // #386: a qualifier needs a pin, a passing pin refutes a 🟢, and a pin no row
+                // cites (the qualifier and its citation dropped together) fails.
                 "AA-workaround-bare",
                 "AA-pinned-bare",
                 "AA-pin-flipped",
+                "AaStrayPinnedTest",
                 "AA-cited-gone",
                 "AaFailTest",
                 "AaErrorTest",
@@ -147,7 +150,7 @@ class FeatureMatrixTest {
                 it.substringBefore(' ')
             }
         )
-        assertEquals(listOf("AaOrphanTest"), stamped.orphans)
+        assertEquals(listOf("AaOrphanTest", "AaStrayPinnedTest"), stamped.orphans)
         assertEquals(
             setOf(
                 "AA-pass",

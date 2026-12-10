@@ -93,8 +93,8 @@ runs.
      tests assert the limitation itself (not merely that the inert binding runs),
      and cite it in the row. matrixReport stamps a passing row that cites a pin
      `🔴 pinned`, or keeps a hand-set 🟡 (a documented workaround for that
-     limitation). It fails a 🟡 or `🔴 pinned` row that cites no pin, and a 🟢 row
-     whose pin passes. For a binding that is missing, see the probe pattern in
+     limitation). It fails a 🟡 or `🔴 pinned` row that cites no pin, a 🟢 row
+     whose pin passes, and a pin that no row cites. For a binding that is missing, see the probe pattern in
      `featuregen/src/nativeTest/kotlin/DaVariadicPinnedTest.kt`. Show the pin
      going red on a simulated lift before relying on it.
 8. **Commit** with subject `Land row <ID> — <status emoji>` (or a batch subject

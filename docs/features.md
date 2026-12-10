@@ -20,7 +20,7 @@ claims a measurement.
 **Pins.** A test class named `…PinnedTest` asserts a limitation and fails once it is
 lifted. A passing row that cites one is stamped `🔴 pinned`, unless it is a hand-set
 🟡 (a documented workaround for that limitation). A 🟡 or `🔴 pinned` row that cites
-no pin fails, and so does a 🟢 row whose pin passes. Neither qualifier, nor dropping
+no pin fails, and so do a 🟢 row whose pin passes and a pin no row cites. Neither qualifier, nor dropping
 one, is taken on trust.
 
 **Measured rows only shrink by hand.** `feature-tests/measured-rows.txt` lists
