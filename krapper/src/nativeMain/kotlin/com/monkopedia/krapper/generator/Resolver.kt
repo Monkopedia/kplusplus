@@ -713,8 +713,11 @@ data class ResolveContext(
         // that fails to resolve returns through here, so recording once covers the
         // method/field/class drop sites uniformly. The (debug-gated) log line stays for
         // the live KRAPPER_DEBUG_RESOLVE trace.
+        // (#403) A class is named by its type: a specialization's own name is its template's
+        // (`p::Hbp` for `p::Hbp<int>`), so its row would not name what was dropped.
+        val symbol = (element as? WrappedClass)?.type ?: element ?: type
         dropLedger.record(
-            symbol = element?.toString() ?: type?.toString() ?: "<unknown>",
+            symbol = symbol?.toString() ?: "<unknown>",
             reason = message,
             phase = DropPhase.RESOLVE,
             location = element?.sourceLocation
