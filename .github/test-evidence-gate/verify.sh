@@ -162,6 +162,8 @@ want "workflows defining their own sum_attr" 0 "$(grep -c 'sum_attr' ../workflow
 # denominator so a guard that vanishes changes a number here. The gate's own guards all go
 # through die(), whose `exit 1` is exercised by every `fail` verdict above; one-line helpers
 # like it (samples-multiproject's fail()) count when their `exit 1` closes the same line.
+# For the 7 workflow emitters this check proves ADJACENCY, not EXECUTION: nothing here runs
+# them, so none of those exits has been observed to fire. Only die() is seen to exit.
 E='^[[:space:]]*([a-z_]+[(][)] [{] )?echo "::error::'
 ne=$(grep -cE "$E" ../workflows/*.yml gate.sh | awk -F: '{n+=$2} END{print n+0}')
 np=$(awk -v e="$E" '$0 ~ e { if (index($0, "; exit 1; }")) n++; else if ((getline nxt) > 0 && nxt ~ /^[[:space:]]*exit 1[[:space:]]*$/) n++ }
