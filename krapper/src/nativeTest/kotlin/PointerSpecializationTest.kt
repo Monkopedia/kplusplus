@@ -511,6 +511,27 @@ class PointerSpecializationTest {
         }
     }
 
+    // #403: a holder deriving from such a `Box`, as a template or not, is not bound: a
+    // specialization with an unbound argument does not resolve, so neither does a base naming
+    // one. Whichever of it and the chain is named first, it is ledgered under its own name, with
+    // its base as the reason. A specialization's row named its template (`p::Hbp`).
+    @Test
+    fun a_holder_deriving_from_a_box_of_such_a_chain_is_dropped_in_either_order() {
+        val decls = "template<class T> struct PV { int c; PV<T*> next; };\n" +
+            "template<class U> struct Box { U *p; int q; };\n" +
+            "template<class T> struct Hbp : Box<PV<T>> { int s; };\n" +
+            "struct Hbn : Box<PV<int>> { int s; };\n"
+        val holders = "Hbp<int> *hbp; Hbn *hbn;"
+        for (user in listOf("PV<int> *a; $holders", "$holders PV<int> *a;")) {
+            val out = generateBounded("$user Tm<float*> *ptr;", decls)
+            assertDropped(out, "p::PV<int>", "a")
+            for ((holder, field) in listOf("p::Hbp<int>" to "hbp", "p::Hbn" to "hbn")) {
+                assertDropped(out, holder, field, DiagnosticPhase.RESOLVE)
+                assertReason(out, holder, "Base class did not resolve")
+            }
+        }
+    }
+
     // #383: clang instantiates a member function's body and exception specification, and the
     // default member initializers a constructor reads, only when one is used. The header uses
     // none of these, so it is valid, but each is ill-formed for `int` (or needs `PV<int>`, whose

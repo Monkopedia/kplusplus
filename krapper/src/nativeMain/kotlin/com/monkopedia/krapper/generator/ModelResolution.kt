@@ -218,7 +218,12 @@ private suspend fun WrappedClass.resolveClass(resolverContext: ResolveContext): 
                 ?: if (resolverContext.dropUnresolvablePrimaryBase) {
                     null
                 } else {
-                    return resolverContext.notifyFailed(this, it, "Base class resolve")
+                    return resolverContext.notifyFailed(
+                        this,
+                        it,
+                        "Base class did not resolve (a class bound only by reference needs " +
+                            "its primary base)"
+                    )
                 }
         },
         resolverContext.resolve(type) ?: return resolverContext.notifyFailed(
