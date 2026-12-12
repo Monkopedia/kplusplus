@@ -817,6 +817,11 @@ inline int bindableState(clang::QualType type) {
     return type->isIncompleteType() ? 1 : 0;
 }
 
+// Defined below, with truncatedInstantiation.
+inline bool anyInCompletion(const clang::CXXRecordDecl *from,
+                            llvm::function_ref<bool(const clang::CXXRecordDecl *)> visit,
+                            bool dependentOnly);
+
 // #371 BRIDGE: the template recursion depth PostParseSema allows, well below clang's default 1024.
 inline unsigned postParseTemplateDepth() { return 128; }
 
@@ -838,7 +843,10 @@ inline unsigned postParseTemplateDepth() { return 128; }
 // drop gives the limit as its reason, whichever of the chain was asked for first. (#380) It marks
 // every record whose instantiation was under way when the limit was reached as well, valid or
 // not: clang leaves one valid that needs the chain only in an expression (`sizeof`, a
-// `static_assert`), and the wrapper's compile still fails on it.
+// `static_assert`), and the wrapper's compile still fails on it. (#404) So too every record under
+// way when one completed that holds, by value, a record an earlier guard cut: a trait of such a
+// holder (`is_trivially_copyable<BoxV<PV<T>>>`) fails to instantiate, and clang leaves only an
+// empty RecoveryExpr where the needsCut walk would have found it.
 class PostParseSema {
   public:
     explicit PostParseSema(clang::ASTUnit *unit)
@@ -856,16 +864,16 @@ class PostParseSema {
         probe = static_cast<DepthProbe *>(sema.TemplateInstCallbacks.back().get());
     }
     ~PostParseSema() {
-        if (reachedDepthLimit()) {
-            clang::ASTContext &context = sema.getASTContext();
-            for (clang::Decl *record : probe->instantiated)
-                if ((record->isInvalidDecl() || probe->atLimit.contains(record)) &&
-                    !cutAtDepthLimit(record)) {
-                    mark(record);
-                    // The translation unit's mark says some record of it is cut.
-                    if (!anyCut(context)) mark(context.getTranslationUnitDecl());
-                }
-        }
+        clang::ASTContext &context = sema.getASTContext();
+        bool limit = reachedDepthLimit();
+        for (clang::Decl *record : probe->instantiated)
+            if (((limit && (record->isInvalidDecl() || probe->atLimit.contains(record))) ||
+                 probe->completingCut.contains(record)) &&
+                !cutAtDepthLimit(record)) {
+                mark(record);
+                // The translation unit's mark says some record of it is cut.
+                if (!anyCut(context)) mark(context.getTranslationUnitDecl());
+            }
         sema.TemplateInstCallbacks.pop_back();
         langOpts.InstantiationDepth = parseDepth;
         diags.setSuppressAllDiagnostics(suppressed);
@@ -874,7 +882,8 @@ class PostParseSema {
     clang::Sema &sema;
 
     // Whether a guard left [record] invalid after an instantiation within it reached the limit,
-    // or (#380) was instantiating it when one did.
+    // or (#380) was instantiating it when one did, or (#404) when one completed a holder of a
+    // record cut before.
     static bool cutAtDepthLimit(const clang::Decl *record) {
         for (const auto *mark : record->getCanonicalDecl()->specific_attrs<clang::AnnotateAttr>())
             if (mark->getAnnotation() == depthLimitMark) return true;
@@ -908,6 +917,8 @@ class PostParseSema {
         llvm::SmallVector<clang::Decl *, 16> instantiated;
         // (#380) Those under way when an instantiation reached the limit.
         llvm::SmallPtrSet<clang::Decl *, 16> atLimit;
+        // (#404) Those under way when one completed holding a record an earlier guard cut.
+        llvm::SmallPtrSet<clang::Decl *, 16> completingCut;
         void initialize(const clang::Sema &) override {}
         void finalize(const clang::Sema &) override {}
         void atTemplateBegin(const clang::Sema &sema,
@@ -925,8 +936,15 @@ class PostParseSema {
             return context.Kind == clang::Sema::CodeSynthesisContext::TemplateInstantiation &&
                    llvm::isa_and_nonnull<clang::CXXRecordDecl>(context.Entity);
         }
-        void atTemplateEnd(const clang::Sema &,
-                           const clang::Sema::CodeSynthesisContext &) override {}
+        void atTemplateEnd(const clang::Sema &sema,
+                           const clang::Sema::CodeSynthesisContext &context) override {
+            if (isRecordInstantiation(context) && anyCut(sema.getASTContext()) &&
+                anyInCompletion(llvm::cast<clang::CXXRecordDecl>(context.Entity),
+                                cutAtDepthLimit, false))
+                for (const auto &active : sema.CodeSynthesisContexts)
+                    if (isRecordInstantiation(active))
+                        completingCut.insert(active.Entity->getCanonicalDecl());
+        }
     };
     clang::DiagnosticsEngine &diags;
     bool suppressed;
@@ -935,11 +953,6 @@ class PostParseSema {
     unsigned parseDepth;
     DepthProbe *probe;
 };
-
-// Defined below, with truncatedInstantiation.
-inline bool anyInCompletion(const clang::CXXRecordDecl *from,
-                            llvm::function_ref<bool(const clang::CXXRecordDecl *)> visit,
-                            bool dependentOnly);
 
 namespace detail {
 // The walk behind needsCut (#380): a use among a record's own declarations, attributes included,
