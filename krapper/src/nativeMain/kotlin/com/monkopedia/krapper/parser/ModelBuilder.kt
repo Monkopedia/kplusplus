@@ -59,6 +59,7 @@ import com.monkopedia.krapper.generator.model.WrappedTypedef
 import com.monkopedia.krapper.generator.model.type.WrappedTemplateType
 import com.monkopedia.krapper.generator.model.type.WrappedType
 import com.monkopedia.krapper.generator.model.type.WrappedType.Companion.UNRESOLVABLE
+import com.monkopedia.krapper.generator.model.type.WrappedTypename
 import com.monkopedia.krapper.generator.model.type.growsFrom
 import com.monkopedia.krapper.generator.resolvedmodel.MethodType
 import kotlinx.cinterop.MemScope
@@ -262,7 +263,7 @@ private class ModelBuilder(
                 val pattern = if (key in attached) {
                     attached[key]
                 } else {
-                    attachSpecialization(key, pending.spec, pending.through.size)
+                    attachSpecialization(pending.type, pending.spec, pending.through.size)
                         .also { attached[key] = it }
                 }
                 pattern?.let { expand(pending, it) }
@@ -280,10 +281,11 @@ private class ModelBuilder(
     // null when it does not resolve. [depth] is the number of specializations it was reached
     // through.
     private fun attachSpecialization(
-        key: String,
+        type: WrappedTemplateType,
         spec: ClassTemplateSpecializationDecl,
         depth: Int
     ): String? {
+        val key = type.toString()
         val primaryDecl = spec.getSpecializedTemplate() ?: return null
         val primary = templates[Decl(primaryDecl.ptr).cppUsr()] ?: return null
         if (depth >= maxSpecializationDepth) {
@@ -339,7 +341,11 @@ private class ModelBuilder(
             CXXRecordDecl(spec.ptr).definitionOrNull()
         } else {
             partial
-        } ?: return Decl(primaryDecl.ptr).cppUsr()
+        } ?: return Decl(primaryDecl.ptr).cppUsr().also {
+            withInstantiatedBases(primary, spec)?.let {
+                primary.specializations[key] = TemplateSpecialization(it, type.templateArgs)
+            }
+        }
         val params = partial?.let { partialParameters(it) }?.let { TemplateParameterList(it.ptr) }
         val pattern = patterns.getOrPut(body.asDecl().cppUsr()) {
             WrappedTemplate(primary.name).also { pattern ->
@@ -354,8 +360,25 @@ private class ModelBuilder(
             }
         }
         val args = params?.let { deducedTypeArgs(spec, it) }.orEmpty()
-        primary.specializations[key] = TemplateSpecialization(pattern, args)
+        primary.specializations[key] =
+            TemplateSpecialization(withInstantiatedBases(pattern, spec) ?: pattern, args)
         return body.asDecl().cppUsr()
+    }
+
+    // #407: [pattern] with the bases clang instantiated [spec] with, when one of its own is a
+    // dependent member type (`typename std::conditional<false, PV<T>, Box<int>>::type`, which
+    // `std::conditional_t` aliases): substituting the arguments into it names no class. Null
+    // when substituting names them all.
+    private fun withInstantiatedBases(
+        pattern: WrappedTemplate,
+        spec: ClassTemplateSpecializationDecl
+    ): WrappedTemplate? {
+        val bases = pattern.children.filterIsInstance<WrappedBase>()
+        if (bases.none { it.type is WrappedTypename }) return null
+        return (pattern.clone() as WrappedTemplate).also { instantiated ->
+            bases.forEach(instantiated::removeChild)
+            addBases(CXXRecordDecl(spec.ptr), instantiated)
+        }
     }
 
     // Queue [report]'s specialization through [reachedThrough], unless it is already expanded or
@@ -795,6 +818,30 @@ private class ModelBuilder(
         parent: WrappedElement,
         metadata: ClassMetadata
     ) = with(memScope) {
+        addBases(record, parent)
+        for (decl in record.asDeclContext().declList()) {
+            // Implicit members (the injected class name, Sema-injected copy ctor/
+            // assignment) are never visited by libclang's cursor walk; mirror that.
+            if (decl.isImplicit()) continue
+            addMember(decl, parent, metadata)
+        }
+        // #10 GATE 2 (deleted default ctor): generalize the reference-field-only fact
+        // addField already records so the resolver's `_new` guard covers ALL deletion
+        // reasons, not just a reference member. The direct decl scan catches an already-
+        // materialized deleted default ctor (Module::Header family), the structural check
+        // the still-lazy implicit case (TargetInfo::GCCRegAlias const-array family). Runs
+        // AFTER the member loop so it sees the same decls addMember walked.
+        if (defaultCtorIsDeleted(record)) metadata.hasDeletedDefaultConstructor = true
+        // #10 GATE 1 (value-equality): record whether this record has an accessible
+        // `operator==` (member / public base / enclosing-namespace free function). The
+        // consumer (Parsing.typedAs) drops a container `equals`/`operator==` whose
+        // element is a record proven to lack `==`, so the container body never fails to
+        // instantiate `element == element` deep in <stl_algobase.h>.
+        if (recordHasEqualityOperator(record)) metadata.hasEqualityOperator = true
+    }
+
+    // [record]'s public bases, as children of [parent].
+    private fun addBases(record: CXXRecordDecl, parent: WrappedElement) = with(memScope) {
         for (base in record.baseList()) {
             // ModelFactories.map's TOP access filter applies to base specifiers too: a
             // protected/private base (std::vector : protected _Vector_base) never becomes
@@ -816,25 +863,6 @@ private class ModelBuilder(
                 }
             )
         }
-        for (decl in record.asDeclContext().declList()) {
-            // Implicit members (the injected class name, Sema-injected copy ctor/
-            // assignment) are never visited by libclang's cursor walk; mirror that.
-            if (decl.isImplicit()) continue
-            addMember(decl, parent, metadata)
-        }
-        // #10 GATE 2 (deleted default ctor): generalize the reference-field-only fact
-        // addField already records so the resolver's `_new` guard covers ALL deletion
-        // reasons, not just a reference member. The direct decl scan catches an already-
-        // materialized deleted default ctor (Module::Header family), the structural check
-        // the still-lazy implicit case (TargetInfo::GCCRegAlias const-array family). Runs
-        // AFTER the member loop so it sees the same decls addMember walked.
-        if (defaultCtorIsDeleted(record)) metadata.hasDeletedDefaultConstructor = true
-        // #10 GATE 1 (value-equality): record whether this record has an accessible
-        // `operator==` (member / public base / enclosing-namespace free function). The
-        // consumer (Parsing.typedAs) drops a container `equals`/`operator==` whose
-        // element is a record proven to lack `==`, so the container body never fails to
-        // instantiate `element == element` deep in <stl_algobase.h>.
-        if (recordHasEqualityOperator(record)) metadata.hasEqualityOperator = true
     }
 
     // #10 GATE 2 predicate — is [record]'s DEFAULT constructor deleted? Two-step hybrid

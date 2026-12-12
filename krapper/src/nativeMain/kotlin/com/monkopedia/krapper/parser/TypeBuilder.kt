@@ -178,6 +178,10 @@ fun buildWrappedType(type: QualType): WrappedType {
         }
     }
 
+    // #407: an alias template's specialization names the type it aliases, not a class template
+    // of its own, so it decodes as that type.
+    aliasedTemplateType(type)?.let { return buildWrappedType(it).maybeConst(isConst) }
+
     // invoke lines 80-104: template arguments detected on the type itself OR its canonical
     // form (alias/elaborated sugar hides them) -> WrappedTemplateType(baseRef, args).
     // #45 brick 3: decoded through the CIndex GetTemplateArguments MIRROR (kppbridge):
@@ -258,7 +262,14 @@ fun buildWrappedType(type: QualType): WrappedType {
     // names. Substitution accepts either key (Parsing.typedAs maps each param's name AND
     // usr), so resolution is unaffected. Read off the SUGARED type: the canonical
     // TemplateTypeParmType carries no decl (TypeBase.h: `assert(!TTPDecl == Canon.isNull())`).
-    ty.asTemplateTypeParmType()?.let { parm ->
+    // #407: an alias template's parameter substituted with one of the enclosing template's
+    // (`Al<T>` aliasing `Box<U>`) is that parameter.
+    val parmTy = if (ty.getTypeClassName() == "SubstTemplateTypeParm") {
+        ty.getLocallyUnqualifiedSingleStepDesugaredType().typePtr()
+    } else {
+        ty
+    }
+    parmTy?.asTemplateTypeParmType()?.let { parm ->
         val decl = parm.getDecl() ?: return UNRESOLVABLE
         val name = decl.asNamedDecl().getNameAsString() ?: return UNRESOLVABLE
         return WrappedTemplateRef(name).maybeConst(isConst)
@@ -378,6 +389,25 @@ fun buildWrappedType(type: QualType): WrappedType {
     // uniqueCNames and broke the wrapper compile (#46 Phase D finding).
     if (spelling.contains("type-parameter-")) return UNRESOLVABLE
     return WrappedTypeReference(spelling).maybeConst(isConst)
+}
+
+// #407: the type the template specialization [type] spells aliases, when its template is an alias
+// template (`std::conditional_t<false, PV<T>, Box<int>>` aliases `Box<int>`); null otherwise. The
+// specialization is the first one its sugar spells, the one numTemplateArgs reads. Desugaring a
+// class template's specialization gives its own record (a dependent one does not desugar), whose
+// name is the template's; an alias's gives the aliased type, whose name is not the alias's.
+context(scope: MemScope)
+private fun aliasedTemplateType(type: QualType): QualType? {
+    var sugar = type
+    while (true) {
+        val ty = sugar.typePtr() ?: return null
+        val next = ty.getLocallyUnqualifiedSingleStepDesugaredType()
+        if (ty.getTypeClassName() == "TemplateSpecialization") {
+            return next.takeIf { templateBaseName(it) != templateBaseName(sugar) }
+        }
+        if (next.typePtr()?.ptr == ty.ptr) return null
+        sugar = next
+    }
 }
 
 // D1b's discrimination (#46): a dependent initializer_list ELEMENT qualifies for the
