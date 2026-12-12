@@ -437,7 +437,10 @@ class PointerSpecializationTest {
             "template<class U> constexpr int szf() { return sizeof(U); }\n" +
             "template<class T> struct Zf { int a[szf<PV<T>>()]; int z; };\n" +
             "template<class T> struct Am { alignas(PV<T>) char buf[4]; int m; };\n" +
-            "template<class T> struct alignas(PV<T>) Ar { int r; };\n"
+            "template<class T> struct alignas(PV<T>) Ar { int r; };\n" +
+            "template<class U> struct BoxV { U v; int q; };\n" +
+            "template<class T> struct Tb {\n" +
+            "  static_assert(std::is_trivially_copyable<BoxV<PV<T>>>::value, \"x\"); int t; };\n"
         for (user in listOf("$sizer<int> *o; PV<int> *a;", "PV<int> *a; $sizer<int> *o;")) {
             val out = generateBounded("$user Tm<float*> *ptr;", decls, "#include <type_traits>\n")
             for ((spec, field) in listOf("p::PV<int>" to "a", "p::$sizer<int>" to "o")) {
@@ -472,6 +475,12 @@ class PointerSpecializationTest {
     fun a_static_assert_on_a_variable_trait_of_such_a_chain_is_dropped_in_either_order() =
         assertSizingDropped("Tv")
 
+    // #404: the trait's argument holds the chain by value, so instantiating the trait completes
+    // it as surely as naming the chain itself.
+    @Test
+    fun a_static_assert_on_a_trait_of_a_box_holding_such_a_chain_is_dropped_in_either_order() =
+        assertSizingDropped("Tb")
+
     @Test
     fun a_member_sized_by_a_trait_struct_of_such_a_chain_is_dropped_in_either_order() =
         assertSizingDropped("Zs")
@@ -488,8 +497,8 @@ class PointerSpecializationTest {
 
     // #384: a cut record as a template argument is a need only when the template's instantiation
     // needs it complete. A holder reaching `PV<int>` through a `Box` that only points at it, a
-    // pointer to such a `Box`, a method taking one by reference, or the unchosen branch of a
-    // `std::conditional_t`, binds whichever of it and the chain is named first.
+    // pointer to such a `Box`, a method taking one by reference, (#404) a trait of one, or the
+    // unchosen branch of a `std::conditional_t`, binds whichever of it and the chain is named first.
     @Test
     fun a_holder_using_such_a_chain_only_indirectly_binds_in_either_order() {
         val decls = "template<class T> struct PV { int c; PV<T*> next; };\n" +
@@ -497,8 +506,10 @@ class PointerSpecializationTest {
             "template<class T> struct Bv { Box<PV<T>> b; int s; };\n" +
             "template<class T> struct Bp { Box<PV<T>> *b; int s; };\n" +
             "template<class T> struct Bm { int f(const Box<PV<T>> &b) { return 0; } int s; };\n" +
-            "template<class T> struct Bc { std::conditional_t<false, PV<T>, int> m; int s; };\n"
-        val holders = listOf("Bv", "Bp", "Bm", "Bc")
+            "template<class T> struct Bc { std::conditional_t<false, PV<T>, int> m; int s; };\n" +
+            "template<class T> struct Bt {\n" +
+            "  static_assert(std::is_trivially_copyable<Box<PV<T>>>::value, \"x\"); int s; };\n"
+        val holders = listOf("Bv", "Bp", "Bm", "Bc", "Bt")
         val all = holders.joinToString(" ") { "$it<int> *${it.lowercase()};" }
         for (user in listOf("PV<int> *a; $all", "$all PV<int> *a;")) {
             val out = generateBounded("$user Tm<float*> *ptr;", decls, "#include <type_traits>\n")
