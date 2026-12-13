@@ -22,6 +22,7 @@
 #include <clang/Sema/Sema.h>
 #include <clang/Sema/SemaConsumer.h>
 #include <clang/Sema/TemplateInstCallback.h>
+#include <clang/Sema/Template.h>
 #include <clang/Sema/TemplateDeduction.h>
 #include <llvm/ADT/STLExtras.h>
 #include <llvm/ADT/SmallPtrSet.h>
@@ -821,6 +822,8 @@ inline int bindableState(clang::QualType type) {
 inline bool anyInCompletion(const clang::CXXRecordDecl *from,
                             llvm::function_ref<bool(const clang::CXXRecordDecl *)> visit,
                             bool dependentOnly);
+// Defined below, with CutUseFinder.
+inline bool droppedAssertNeedsCut(clang::Sema &sema, const clang::CXXRecordDecl *record);
 
 // #371 BRIDGE: the template recursion depth PostParseSema allows, well below clang's default 1024.
 inline unsigned postParseTemplateDepth() { return 128; }
@@ -846,7 +849,10 @@ inline unsigned postParseTemplateDepth() { return 128; }
 // `static_assert`), and the wrapper's compile still fails on it. (#404) So too every record under
 // way when one completed that holds, by value, a record an earlier guard cut: a trait of such a
 // holder (`is_trivially_copyable<BoxV<PV<T>>>`) fails to instantiate, and clang leaves only an
-// empty RecoveryExpr where the needsCut walk would have found it.
+// empty RecoveryExpr where the needsCut walk would have found it. (#412) And every record under
+// way when one completed that dropped, needing such a record, a `static_assert` its pattern has:
+// a second holder of that trait finds it already instantiated, and its own instantiation keeps
+// nothing of the assertion at all.
 class PostParseSema {
   public:
     explicit PostParseSema(clang::ASTUnit *unit)
@@ -917,7 +923,8 @@ class PostParseSema {
         llvm::SmallVector<clang::Decl *, 16> instantiated;
         // (#380) Those under way when an instantiation reached the limit.
         llvm::SmallPtrSet<clang::Decl *, 16> atLimit;
-        // (#404) Those under way when one completed holding a record an earlier guard cut.
+        // (#404) Those under way when one completed holding a record an earlier guard cut, or
+        // (#412) dropping a `static_assert` that needs one.
         llvm::SmallPtrSet<clang::Decl *, 16> completingCut;
         void initialize(const clang::Sema &) override {}
         void finalize(const clang::Sema &) override {}
@@ -938,9 +945,10 @@ class PostParseSema {
         }
         void atTemplateEnd(const clang::Sema &sema,
                            const clang::Sema::CodeSynthesisContext &context) override {
-            if (isRecordInstantiation(context) && anyCut(sema.getASTContext()) &&
-                anyInCompletion(llvm::cast<clang::CXXRecordDecl>(context.Entity),
-                                cutAtDepthLimit, false))
+            if (!isRecordInstantiation(context) || !anyCut(sema.getASTContext())) return;
+            const auto *record = llvm::cast<clang::CXXRecordDecl>(context.Entity);
+            if (anyInCompletion(record, cutAtDepthLimit, false) ||
+                droppedAssertNeedsCut(const_cast<clang::Sema &>(sema), record))
                 for (const auto &active : sema.CodeSynthesisContexts)
                     if (isRecordInstantiation(active))
                         completingCut.insert(active.Entity->getCanonicalDecl());
@@ -966,7 +974,8 @@ namespace detail {
 // one nothing completed, needs nothing; a function or variable not instantiated may be by the
 // wrapper, so it counts. A member function's body is not instantiated with its class (#383: the
 // wrapper may instantiate one), nor is a nested class, so of the one only the signature is walked
-// and of the other nothing.
+// and of the other nothing. (#413) A specialization named through a pointer or reference is not
+// completed by that use, so its completion is not walked however complete another use left it.
 class CutUseFinder : public clang::RecursiveASTVisitor<CutUseFinder> {
   public:
     bool found = false;
@@ -982,6 +991,20 @@ class CutUseFinder : public clang::RecursiveASTVisitor<CutUseFinder> {
         for (clang::Decl *member : record->decls())
             if (!TraverseDecl(member)) return true;
         return false;
+    }
+
+    // (#413) Whether the type being walked is named through a pointer or reference. An
+    // expression within it (an array bound, a `decltype`) is walked as any other.
+    bool TraverseType(clang::QualType type, bool qualifier = true) {
+        return walk(indirect || (!type.isNull() && type->isPointerOrReferenceType()),
+                    [&] { return RecursiveASTVisitor::TraverseType(type, qualifier); });
+    }
+    bool TraverseTypeLoc(clang::TypeLoc loc, bool qualifier = true) {
+        return walk(indirect || (!loc.isNull() && loc.getType()->isPointerOrReferenceType()),
+                    [&] { return RecursiveASTVisitor::TraverseTypeLoc(loc, qualifier); });
+    }
+    bool TraverseStmt(clang::Stmt *stmt, DataRecursionQueue *queue = nullptr) {
+        return walk(false, [&] { return RecursiveASTVisitor::TraverseStmt(stmt, queue); });
     }
 
     bool TraverseDecl(clang::Decl *decl) {
@@ -1041,6 +1064,14 @@ class CutUseFinder : public clang::RecursiveASTVisitor<CutUseFinder> {
   private:
     // The template specializations already asked, so a recursive one is asked once.
     llvm::SmallPtrSet<const clang::Decl *, 8> asked;
+    bool indirect = false;
+
+    bool walk(bool through, llvm::function_ref<bool()> traverse) {
+        bool was = std::exchange(indirect, through);
+        bool result = traverse();
+        indirect = was;
+        return result;
+    }
 
     static bool isCut(clang::QualType type) {
         const auto *record =
@@ -1067,12 +1098,34 @@ class CutUseFinder : public clang::RecursiveASTVisitor<CutUseFinder> {
     }
 
     bool checkClass(const clang::Decl *decl) {
+        if (indirect) return true;
         const auto *spec = llvm::dyn_cast_or_null<clang::ClassTemplateSpecializationDecl>(decl);
         if (spec && takesCut(spec, spec->getTemplateArgs().asArray()))
             anyInCompletion(spec, [&](const clang::CXXRecordDecl *record) { return needs(record); },
                             false);
         return !found;
     }
+};
+
+// droppedAssertNeedsCut's walk: CutUseFinder's, of each type a pattern's expression names, once
+// substituted with an instantiation's arguments.
+class SubstitutedCutUseFinder : public clang::RecursiveASTVisitor<SubstitutedCutUseFinder> {
+  public:
+    SubstitutedCutUseFinder(clang::Sema &sema, clang::MultiLevelTemplateArgumentList args)
+        : sema(sema), args(std::move(args)) {}
+
+    bool TraverseTypeLoc(clang::TypeLoc loc, bool = true) {
+        clang::TypeSourceInfo *type =
+            loc.isNull() ? nullptr
+                         : sema.SubstType(loc, args, loc.getBeginLoc(), clang::DeclarationName());
+        return !type || finder.TraverseTypeLoc(type->getTypeLoc());
+    }
+    bool found() const { return finder.found; }
+
+  private:
+    clang::Sema &sema;
+    clang::MultiLevelTemplateArgumentList args;
+    CutUseFinder finder;
 };
 } // namespace detail
 
@@ -1083,6 +1136,23 @@ class CutUseFinder : public clang::RecursiveASTVisitor<CutUseFinder> {
 // cleanly; the wrapper's compile completes `PV<int>` afresh and fails.
 inline bool needsCut(const clang::CXXRecordDecl *record) {
     return detail::CutUseFinder().needs(record);
+}
+
+// #412: whether [record]'s instantiation dropped a `static_assert` of its pattern whose condition
+// names, substituted with [record]'s arguments, a type that needs a cut record (CutUseFinder).
+// Clang drops one whose condition it cannot instantiate, as a lookup into a trait an earlier
+// guard left invalid (`is_trivially_copyable<BoxV<PV<int>>>::value`), and keeps [record] valid.
+inline bool droppedAssertNeedsCut(clang::Sema &sema, const clang::CXXRecordDecl *record) {
+    const clang::CXXRecordDecl *pattern = record->getTemplateInstantiationPattern();
+    auto asserts = [](const clang::CXXRecordDecl *of) {
+        return llvm::count_if(of->decls(), llvm::IsaPred<clang::StaticAssertDecl>);
+    };
+    if (!pattern || asserts(record) == asserts(pattern)) return false;
+    detail::SubstitutedCutUseFinder finder(sema, sema.getTemplateInstantiationArgs(record));
+    for (const clang::Decl *decl : pattern->decls())
+        if (const auto *assert = llvm::dyn_cast<clang::StaticAssertDecl>(decl))
+            finder.TraverseStmt(const_cast<clang::Expr *>(assert->getAssertExpr()));
+    return finder.found();
 }
 
 // The partial specializations of [spec]'s template that clang deduces [spec]'s arguments for.

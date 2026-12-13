@@ -522,6 +522,79 @@ class PointerSpecializationTest {
         }
     }
 
+    // #412: every holder of a trait of a box holding such a chain by value drops, not only the one
+    // whose instantiation completed the box: a second finds the trait already instantiated and
+    // keeps nothing of its `static_assert`. (#413) A holder pointing at that box binds, however
+    // complete another holder left it, as does (#410) one asserting a trait of a pointer-only box.
+    private val boxHolders = "template<class T> struct PV { int c; PV<T*> next; };\n" +
+        "template<class U> struct BoxV { U v; int q; };\n" +
+        "template<class U> struct Box { U *p; int q; };\n" +
+        "template<class T> struct Tb {\n" +
+        "  static_assert(std::is_trivially_copyable<BoxV<PV<T>>>::value, \"x\"); int t; };\n" +
+        "template<class T> struct Tb2 {\n" +
+        "  static_assert(std::is_trivially_copyable<BoxV<PV<T>>>::value, \"x\"); int s; };\n" +
+        "template<class T> struct Pp { BoxV<PV<T>> *p; int s; };\n" +
+        "template<class T> struct Bt {\n" +
+        "  static_assert(std::is_trivially_copyable<Box<PV<T>>>::value, \"x\"); int s; };\n"
+
+    private fun assertBoxHolders(vararg orders: String) {
+        val fields = mapOf(
+            "PV" to "PV<int> *a;",
+            "BoxV" to "BoxV<PV<int>> *bv;",
+            "Tb" to "Tb<int> *tb;",
+            "Tb2" to "Tb2<int> *tb2;",
+            "Pp" to "Pp<int> *pp;",
+            "Bt" to "Bt<int> *bt;"
+        )
+        for (order in orders) {
+            val named = order.split(' ')
+            val user = named.joinToString(" ") { fields.getValue(it) }
+            val out = generateBounded(
+                "$user Tm<float*> *ptr;",
+                boxHolders,
+                "#include <type_traits>\n"
+            )
+            for ((holder, field) in listOf("PV" to "a", "Tb" to "tb", "Tb2" to "tb2")) {
+                if (holder !in named) continue
+                val spec = "p::$holder<int>"
+                assertDropped(out, spec, field)
+                val reason = out.drops.single { it.symbol == spec }.message
+                val expected = "template recursion too deep: completing $spec reaches the " +
+                    "parse's recursion depth limit of ${postParseTemplateDepth()}"
+                assertTrue(expected in reason, "$order: $reason")
+            }
+            for (holder in listOf("Pp", "Bt").filter { it in named }) {
+                val spec = "p::$holder<int>"
+                assertFalse(out.drops.any { it.symbol == spec }, "$order: ${out.drops}")
+                assertTrue("var s: Int" in out.bindingOf(spec), "$order: $spec")
+            }
+        }
+    }
+
+    @Test
+    fun every_static_assert_on_a_trait_of_a_box_holding_such_a_chain_is_dropped_in_any_order() =
+        assertBoxHolders(
+            "PV Tb Tb2",
+            "Tb Tb2 PV",
+            "Tb2 Tb PV",
+            "PV Tb2 Tb",
+            "BoxV Tb Tb2 PV"
+        )
+
+    @Test
+    fun a_pointer_to_a_box_holding_such_a_chain_binds_whatever_completed_the_box() =
+        assertBoxHolders(
+            "PV Pp",
+            "Pp PV",
+            "PV Tb Pp Bt",
+            "Tb Pp PV",
+            "Pp Tb PV",
+            "PV Tb2 Tb Pp Bt",
+            "Tb Tb2 Pp PV",
+            "Pp Tb2 Tb PV",
+            "BoxV Pp Tb PV"
+        )
+
     // #403: a holder deriving from such a `Box`, as a template or not, is not bound: a
     // specialization with an unbound argument does not resolve, so neither does a base naming
     // one. Whichever of it and the chain is named first, it is ledgered under its own name, with
