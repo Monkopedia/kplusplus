@@ -76,6 +76,29 @@ class AliasTemplateBaseTest {
         assertTrue("fun m(): Box__Int?" in hm && "fun n(): Box__Int?" in hm, hm)
     }
 
+    // #411: a base written as a dependent member type, with no alias, takes its instantiated base.
+    @Test
+    fun a_dependent_member_type_base_binds_as_the_instantiated_base() {
+        val hq = "template<class T> struct Traits { typedef Box<int> Base; };\n" +
+            "template<class T> struct Hq : Traits<T>::Base { int s; };\n"
+        val (kotlin, drops) = generate(decls + hq, "Hq<int> *hq;")
+        assertEquals(emptyList(), drops.filter { "Hq" in it })
+        assertBindsBox(kotlin, "p::Hq<int>", "Hq")
+    }
+
+    // #411: a member typed through a dependent alias of a dependent member type drops under the
+    // alias's written spelling, arguments included, so two such members keep two rows.
+    @Test
+    fun a_dependent_alias_keeps_its_spelling_in_drop_rows() {
+        val hx = "template<class T> struct Id { typedef T type; };\n" +
+            "template<class T> using IdT = typename Id<T>::type;\n" +
+            "template<class T> struct Hx { void f(IdT<T> a); void f(IdT<Box<T>> a); int s; };\n"
+        val (_, drops) = generate(decls + hx, "Hx<int> *hx;")
+        val rows = drops.filter { it.startsWith("fun f(") }
+        assertEquals(2, rows.size, "$rows")
+        assertTrue(rows.any { "IdT<T>" in it } && rows.any { "IdT<Box<T>" in it }, "$rows")
+    }
+
     private fun generate(decls: String, user: String) = runBlocking {
         val dir = File.createTempDir("krapper_alias_template_base")
         try {
