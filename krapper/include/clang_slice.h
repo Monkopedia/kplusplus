@@ -866,7 +866,7 @@ class PostParseSema {
         sema.TUScope = &scope;
         diags.setSuppressAllDiagnostics(true);
         langOpts.InstantiationDepth = std::min(parseDepth, postParseTemplateDepth());
-        sema.TemplateInstCallbacks.push_back(std::make_unique<DepthProbe>());
+        sema.TemplateInstCallbacks.push_back(std::make_unique<DepthProbe>(sema));
         probe = static_cast<DepthProbe *>(sema.TemplateInstCallbacks.back().get());
     }
     ~PostParseSema() {
@@ -918,6 +918,9 @@ class PostParseSema {
     bool reachedDepthLimit() const { return probe->deepest > langOpts.InstantiationDepth; }
 
     struct DepthProbe : clang::TemplateInstantiationCallback {
+        // The callbacks are handed it const; droppedAssertNeedsCut substitutes with it.
+        clang::Sema &sema;
+        explicit DepthProbe(clang::Sema &sema) : sema(sema) {}
         size_t deepest = 0;
         // The records whose instantiation started, by their canonical decl.
         llvm::SmallVector<clang::Decl *, 16> instantiated;
@@ -943,12 +946,12 @@ class PostParseSema {
             return context.Kind == clang::Sema::CodeSynthesisContext::TemplateInstantiation &&
                    llvm::isa_and_nonnull<clang::CXXRecordDecl>(context.Entity);
         }
-        void atTemplateEnd(const clang::Sema &sema,
+        void atTemplateEnd(const clang::Sema &,
                            const clang::Sema::CodeSynthesisContext &context) override {
             if (!isRecordInstantiation(context) || !anyCut(sema.getASTContext())) return;
             const auto *record = llvm::cast<clang::CXXRecordDecl>(context.Entity);
             if (anyInCompletion(record, cutAtDepthLimit, false) ||
-                droppedAssertNeedsCut(const_cast<clang::Sema &>(sema), record))
+                droppedAssertNeedsCut(sema, record))
                 for (const auto &active : sema.CodeSynthesisContexts)
                     if (isRecordInstantiation(active))
                         completingCut.insert(active.Entity->getCanonicalDecl());
@@ -993,14 +996,15 @@ class CutUseFinder : public clang::RecursiveASTVisitor<CutUseFinder> {
         return false;
     }
 
-    // (#413) Whether the type being walked is named through a pointer or reference. An
+    // (#413) Whether the type being walked is named through a pointer or reference, or (#415) is
+    // a member pointer, which completes neither its class nor its pointee (Itanium ABI). An
     // expression within it (an array bound, a `decltype`) is walked as any other.
     bool TraverseType(clang::QualType type, bool qualifier = true) {
-        return walk(indirect || (!type.isNull() && type->isPointerOrReferenceType()),
+        return walk(indirect || isIndirect(type),
                     [&] { return RecursiveASTVisitor::TraverseType(type, qualifier); });
     }
     bool TraverseTypeLoc(clang::TypeLoc loc, bool qualifier = true) {
-        return walk(indirect || (!loc.isNull() && loc.getType()->isPointerOrReferenceType()),
+        return walk(indirect || isIndirect(loc.getType()),
                     [&] { return RecursiveASTVisitor::TraverseTypeLoc(loc, qualifier); });
     }
     bool TraverseStmt(clang::Stmt *stmt, DataRecursionQueue *queue = nullptr) {
@@ -1066,6 +1070,11 @@ class CutUseFinder : public clang::RecursiveASTVisitor<CutUseFinder> {
     llvm::SmallPtrSet<const clang::Decl *, 8> asked;
     bool indirect = false;
 
+    static bool isIndirect(clang::QualType type) {
+        return !type.isNull() &&
+               (type->isPointerOrReferenceType() || type->isMemberPointerType());
+    }
+
     bool walk(bool through, llvm::function_ref<bool()> traverse) {
         bool was = std::exchange(indirect, through);
         bool result = traverse();
@@ -1108,17 +1117,34 @@ class CutUseFinder : public clang::RecursiveASTVisitor<CutUseFinder> {
 };
 
 // droppedAssertNeedsCut's walk: CutUseFinder's, of each type a pattern's expression names, once
-// substituted with an instantiation's arguments.
+// substituted with an instantiation's arguments. (#415) A type holding an unexpanded pack
+// (`is_trivially_copyable<BoxV<PV<Ts>>>` in `all<...::value...>`) is substituted once per
+// element of it, and one that does not substitute (`all<...>`, whose argument looks into a trait
+// left invalid) is walked into, so the types within it are substituted in turn.
 class SubstitutedCutUseFinder : public clang::RecursiveASTVisitor<SubstitutedCutUseFinder> {
   public:
     SubstitutedCutUseFinder(clang::Sema &sema, clang::MultiLevelTemplateArgumentList args)
         : sema(sema), args(std::move(args)) {}
 
-    bool TraverseTypeLoc(clang::TypeLoc loc, bool = true) {
-        clang::TypeSourceInfo *type =
-            loc.isNull() ? nullptr
-                         : sema.SubstType(loc, args, loc.getBeginLoc(), clang::DeclarationName());
-        return !type || finder.TraverseTypeLoc(type->getTypeLoc());
+    bool TraverseTypeLoc(clang::TypeLoc loc, bool qualifier = true) {
+        if (loc.isNull()) return true;
+        if (!sema.ArgPackSubstIndex && loc.getType()->containsUnexpandedParameterPack()) {
+            llvm::SmallVector<clang::UnexpandedParameterPack, 2> packs;
+            sema.collectUnexpandedParameterPacks(loc, packs);
+            if (clang::UnsignedOrNone size =
+                    sema.getNumArgumentsInExpansionFromUnexpanded(packs, args)) {
+                for (unsigned index = 0; index < *size; ++index) {
+                    clang::Sema::ArgPackSubstIndexRAII element(sema, index);
+                    if (!TraverseTypeLoc(loc, qualifier)) return false;
+                }
+                return true;
+            }
+        }
+        clang::Sema::SFINAETrap trap(sema);
+        if (clang::TypeSourceInfo *type =
+                sema.SubstType(loc, args, loc.getBeginLoc(), clang::DeclarationName()))
+            return finder.TraverseTypeLoc(type->getTypeLoc());
+        return RecursiveASTVisitor::TraverseTypeLoc(loc, qualifier);
     }
     bool found() const { return finder.found; }
 
