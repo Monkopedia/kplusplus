@@ -42,6 +42,7 @@ import com.monkopedia.krapper.generator.model.type.WrappedType.Companion.const
 import com.monkopedia.krapper.generator.model.type.WrappedType.Companion.pointerTo
 import com.monkopedia.krapper.generator.model.type.WrappedType.Companion.referenceTo
 import com.monkopedia.krapper.generator.model.type.WrappedTypeReference
+import com.monkopedia.krapper.generator.model.type.WrappedTypename
 import kotlinx.cinterop.MemScope
 import kotlinx.cinterop.memScoped
 import kppbridge.numTemplateArgs
@@ -179,8 +180,16 @@ fun buildWrappedType(type: QualType): WrappedType {
     }
 
     // #407: an alias template's specialization names the type it aliases, not a class template
-    // of its own, so it decodes as that type.
-    aliasedTemplateType(type)?.let { return buildWrappedType(it).maybeConst(isConst) }
+    // of its own, so it decodes as that type. #411: unless that is a dependent type naming no
+    // class (`__type_identity_t<_Alloc>` aliases `typename __type_identity<_Alloc>::type`), which
+    // keeps the alias's written spelling, arguments included, for the rows that drop it.
+    aliasedTemplateType(type)?.let { aliased ->
+        val decoded = buildWrappedType(aliased)
+        val namesNoClass = aliased.typePtr()?.isDependentType() == true &&
+            (decoded is WrappedTypename || decoded == UNRESOLVABLE)
+        val written = type.getUnqualifiedType().getAsString()?.trim()?.takeIf { namesNoClass }
+        return (written?.let(::WrappedTypename) ?: decoded).maybeConst(isConst)
+    }
 
     // invoke lines 80-104: template arguments detected on the type itself OR its canonical
     // form (alias/elaborated sugar hides them) -> WrappedTemplateType(baseRef, args).
@@ -293,10 +302,15 @@ fun buildWrappedType(type: QualType): WrappedType {
     // bare-typedef qualifier of the unordered containers survives whole
     // (`typename _Hashtable::hasher` -> `typename!<_Hashtable::hasher>`) — both pinned
     // against the live oracle by goldenCompare's MiniHash shapes.
+    // #411: a dependent name written without `typename` (a base `Traits<T>::Base`) is the same
+    // leaf.
     if (ty.isDependentType()) {
         val written = type.getUnqualifiedType().getAsString()?.trim()
-        if (written != null && written.startsWith("typename ")) {
-            return WrappedType(written.substringBefore('<')).maybeConst(isConst)
+        if (written != null &&
+            (written.startsWith("typename ") || ty.getTypeClassName() == "DependentName")
+        ) {
+            val name = written.removePrefix("typename ").substringBefore('<')
+            return WrappedTypename(name).maybeConst(isConst)
         }
     }
 
