@@ -535,7 +535,12 @@ class PointerSpecializationTest {
         "  static_assert(std::is_trivially_copyable<BoxV<PV<T>>>::value, \"x\"); int s; };\n" +
         "template<class T> struct Pp { BoxV<PV<T>> *p; int s; };\n" +
         "template<class T> struct Bt {\n" +
-        "  static_assert(std::is_trivially_copyable<Box<PV<T>>>::value, \"x\"); int s; };\n"
+        "  static_assert(std::is_trivially_copyable<Box<PV<T>>>::value, \"x\"); int s; };\n" +
+        "template<bool... B> struct all { static constexpr bool value = (B && ...); };\n" +
+        "template<class... Ts> struct Tpk {\n" +
+        "  static_assert(all<std::is_trivially_copyable<BoxV<PV<Ts>>>::value...>::value,\n" +
+        "    \"x\"); int s; };\n" +
+        "template<class T> struct Mp { int BoxV<PV<T>>::*m; int s; };\n"
 
     private fun assertBoxHolders(vararg orders: String) {
         val fields = mapOf(
@@ -544,7 +549,9 @@ class PointerSpecializationTest {
             "Tb" to "Tb<int> *tb;",
             "Tb2" to "Tb2<int> *tb2;",
             "Pp" to "Pp<int> *pp;",
-            "Bt" to "Bt<int> *bt;"
+            "Bt" to "Bt<int> *bt;",
+            "Tpk" to "Tpk<int> *tpk;",
+            "Mp" to "Mp<int> *mp;"
         )
         for (order in orders) {
             val named = order.split(' ')
@@ -554,7 +561,8 @@ class PointerSpecializationTest {
                 boxHolders,
                 "#include <type_traits>\n"
             )
-            for ((holder, field) in listOf("PV" to "a", "Tb" to "tb", "Tb2" to "tb2")) {
+            val dropped = listOf("PV" to "a", "Tb" to "tb", "Tb2" to "tb2", "Tpk" to "tpk")
+            for ((holder, field) in dropped) {
                 if (holder !in named) continue
                 val spec = "p::$holder<int>"
                 assertDropped(out, spec, field)
@@ -563,7 +571,7 @@ class PointerSpecializationTest {
                     "parse's recursion depth limit of ${postParseTemplateDepth()}"
                 assertTrue(expected in reason, "$order: $reason")
             }
-            for (holder in listOf("Pp", "Bt").filter { it in named }) {
+            for (holder in listOf("Pp", "Bt", "Mp").filter { it in named }) {
                 val spec = "p::$holder<int>"
                 assertFalse(out.drops.any { it.symbol == spec }, "$order: ${out.drops}")
                 assertTrue("var s: Int" in out.bindingOf(spec), "$order: $spec")
@@ -593,6 +601,36 @@ class PointerSpecializationTest {
             "Tb Tb2 Pp PV",
             "Pp Tb2 Tb PV",
             "BoxV Pp Tb PV"
+        )
+
+    // #415: a `static_assert` expanding a pack over such a trait drops as one naming it does: the
+    // condition's types are substituted for each element of the pack, not left holding it.
+    @Test
+    fun a_static_assert_expanding_a_pack_over_such_a_trait_is_dropped_in_any_order() =
+        assertBoxHolders(
+            "PV Tpk",
+            "Tpk PV",
+            "PV Tb Tpk",
+            "Tb Tpk PV",
+            "Tpk Tb PV",
+            "PV Tpk Tb",
+            "BoxV Tb Tpk PV"
+        )
+
+    // #415: a member pointer completes neither its class nor its pointee (Itanium ABI), so a
+    // holder of one into that box binds as a holder of a pointer to it does.
+    @Test
+    fun a_member_pointer_into_a_box_holding_such_a_chain_binds_whatever_completed_the_box() =
+        assertBoxHolders(
+            "PV Mp",
+            "Mp PV",
+            "PV Tb Mp Bt",
+            "Tb Mp PV",
+            "Mp Tb PV",
+            "PV Tb2 Tb Mp Bt",
+            "Tb Tb2 Mp PV",
+            "Mp Tb2 Tb PV",
+            "BoxV Mp Tb PV"
         )
 
     // #403: a holder deriving from such a `Box`, as a template or not, is not bound: a
