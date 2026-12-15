@@ -294,8 +294,10 @@ private fun WrappedClass.dropConstOverloadDuplicates() {
         val constOverload = overloads.singleOrNull { it.isConst } ?: return@forEach
         val nonConst = overloads.single { it !== constOverload }
         if (nonConst.isConst) return@forEach
+        // #408: named by type, as notifyFailed names a class: a specialization's own name is
+        // its template's, and a bare name drops the namespace.
         dropLedger.record(
-            "$name::${nonConst.name}",
+            "$type::${nonConst.name}",
             "Non-const overload duplicates a const overload (kept the const half)",
             DropPhase.DEDUP,
             nonConst.sourceLocation,

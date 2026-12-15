@@ -60,6 +60,7 @@ class SkipNotCrashResolveTest {
     /** A namespaced class wired into a fresh [WrappedTU], ready for resolve. */
     private fun classInTu(
         name: String,
+        type: WrappedType? = null,
         build: WrappedClass.() -> Unit
     ): Pair<WrappedTU, WrappedClass> {
         val tu = WrappedTU()
@@ -67,7 +68,7 @@ class SkipNotCrashResolveTest {
             tu.addChild(it)
             it.parent = tu
         }
-        val cls = WrappedClass(name).also {
+        val cls = WrappedClass(name, specifiedType = type).also {
             ns.addChild(it)
             it.parent = ns
             it.build()
@@ -215,5 +216,27 @@ class SkipNotCrashResolveTest {
         // Diagnostic the service channel reports — only its severity changed.
         val diagnostic = testRun.drops.diagnostics().single { it.symbol == dedup.symbol }
         assertEquals(Severity.INFO, diagnostic.severity)
+    }
+
+    // #408: the DEDUP row names the class by its type. A specialization's own name is its
+    // template's, so the row said `Box::get` for `Skip::Box<int>`, and a plain class's row
+    // dropped its namespace.
+    @Test
+    fun const_overload_dedup_row_names_the_class_by_its_type() {
+        val cases = listOf(
+            Triple("Box", WrappedType("Skip::Box<int>"), "Skip::Box<int>::get"),
+            Triple("Accessor", null, "Skip::Accessor::get")
+        )
+        for ((name, type, symbol) in cases) {
+            val (tu, _) = classInTu(name, type) {
+                addChild(method("get", intType(), isConst = false))
+                addChild(method("get", intType(), isConst = true))
+            }
+            resolve(tu)
+            assertEquals(
+                listOf(symbol),
+                testRun.drops.drops.filter { it.phase == DropPhase.DEDUP }.map { it.symbol }
+            )
+        }
     }
 }
