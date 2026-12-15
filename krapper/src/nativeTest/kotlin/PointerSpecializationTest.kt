@@ -540,7 +540,10 @@ class PointerSpecializationTest {
         "template<class... Ts> struct Tpk {\n" +
         "  static_assert(all<std::is_trivially_copyable<BoxV<PV<Ts>>>::value...>::value,\n" +
         "    \"x\"); int s; };\n" +
-        "template<class T> struct Mp { int BoxV<PV<T>>::*m; int s; };\n"
+        "template<class T> struct Mp { int BoxV<PV<T>>::*m; int s; };\n" +
+        "template<class... Ts> struct Tf {\n" +
+        "  static_assert((std::is_trivially_copyable<BoxV<PV<Ts>>>::value && ...), \"x\");\n" +
+        "  int s; };\n"
 
     private fun assertBoxHolders(vararg orders: String) {
         val fields = mapOf(
@@ -616,6 +619,26 @@ class PointerSpecializationTest {
             "PV Tpk Tb",
             "BoxV Tb Tpk PV"
         )
+
+    // #418: a specialization whose only argument is an empty pack spells `Tpk<>`, not
+    // `Tpk<unresolveable>`, and binds named before or after the chain: its `static_assert`
+    // expands over no element, so it names no `PV`. An empty pack after a defaulted argument
+    // (`Td<>`) leaves just that argument.
+    @Test
+    fun an_empty_pack_specialization_binds_in_either_order() {
+        val decls = boxHolders + "template<class T = int, class... Ts> struct Td { int s; };\n"
+        val empty = "Tpk<> *e; Tf<> *f; Td<> *d;"
+        for (user in listOf("$empty PV<int> *a; Tb<int> *tb;", "PV<int> *a; Tb<int> *tb; $empty")) {
+            val out = generateBounded("$user Tm<float*> *ptr;", decls, "#include <type_traits>\n")
+            assertDropped(out, "p::Tb<int>", "tb")
+            val holder = out.bindingOf("p::User")
+            assertTrue("var e" in holder && "var f" in holder && "var d" in holder, holder)
+            for (spec in listOf("p::Tpk<>", "p::Tf<>", "p::Td<int>")) {
+                assertFalse(out.drops.any { it.symbol == spec }, "$user: ${out.drops}")
+                assertTrue("var s: Int" in out.bindingOf(spec), "$user: $spec")
+            }
+        }
+    }
 
     // #415: a member pointer completes neither its class nor its pointee (Itanium ABI), so a
     // holder of one into that box binds as a holder of a pointer to it does.

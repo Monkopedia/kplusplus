@@ -350,8 +350,10 @@ fun buildWrappedType(type: QualType): WrappedType {
         // recover it here and emit a real `WrappedTemplateType` (`BumpPtrAllocatorImpl<...>`).
         // Only fully-defaulted specializations reach this point — any with ≥1 written arg
         // took the sugared branch — so the `vector<Item*>` written-arg preference is intact.
+        // #418: a specialization whose only argument is an empty pack (`Tpk<>`) has none, and
+        // spells `Tpk<>`.
         val canonArgCount = numTemplateArgs(canonical)
-        if (canonArgCount > 0) {
+        if (canonArgCount >= 0) {
             val args = (0u until canonArgCount.toUInt()).map { i ->
                 val arg = templateArgAsType(canonical, i)
                 if (arg.typePtr() == null) UNRESOLVABLE else buildWrappedType(arg)
