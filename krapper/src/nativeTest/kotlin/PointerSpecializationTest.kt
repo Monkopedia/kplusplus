@@ -640,6 +640,26 @@ class PointerSpecializationTest {
         }
     }
 
+    // #418: a global template's `G<>` gets no facade, which would declare `interface G_<>`, nor
+    // a supertype; `G<int>` named with it still gets the one-parameter facade.
+    @Test
+    fun an_empty_pack_specialization_of_a_global_template_gets_no_facade() {
+        val global = "template<class... Ts> struct G { int s; int get() const { return s; } };\n"
+        for (user in listOf("::G<> *g0;", "::G<> *g0; ::G<int> *g1;", "::G<int> *g1; ::G<> *g0;")) {
+            val out = generate("$user Tm<float*> *ptr;", include = global)
+            for ((file, text) in out.kotlin) {
+                // Only the C++ spelling, in the binding's annotation and marker, may say `<>`.
+                val code = text.lines().filterNot { "CppBinding(" in it || it.startsWith("//") }
+                assertFalse(code.any { "<>" in it }, "$user: $file\n$text")
+            }
+            assertTrue("var s: Int" in out.bindingOf("G<>"), user)
+            if ("G<int>" !in user) continue
+            val facade = out.kotlin.values.single { "interface G_<T>" in it }
+            assertTrue("fun <T> G_(): G_<T>" in facade, facade)
+            assertTrue(": G_<Int>" in out.bindingOf("G<int>"), user)
+        }
+    }
+
     // #415: a member pointer completes neither its class nor its pointee (Itanium ABI), so a
     // holder of one into that box binds as a holder of a pointer to it does.
     @Test
