@@ -1024,7 +1024,8 @@ class KotlinWriter(
      * with an un-namespaced base — namespaced std:: templates use the hardcoded
      * cppVector/cppMap/cppPair facades instead), return its [TemplateFacade];
      * else null. Returns null if any arg is neither a supported primitive nor a
-     * generated binding.
+     * generated binding, or (#418) if there are none: `G<>` has no type to parameterize, so
+     * it neither declares nor implements a facade.
      */
     private fun templateInstantiationFacade(cls: ResolvedClass): TemplateFacade? {
         val cppType = cls.type.toString()
@@ -1032,7 +1033,7 @@ class KotlinWriter(
         val base = cppType.substringBefore("<")
         if (base.contains("::")) return null
         val argString = cppType.substringAfter("<").substringBeforeLast(">")
-        val cppArgs = splitTopLevelArgs(argString)
+        val cppArgs = splitTopLevelArgs(argString).ifEmpty { return null }
         val kotlinArgs = cppArgs.map { cppArgToKotlinType(it) ?: return null }
         return TemplateFacade(
             base = base,

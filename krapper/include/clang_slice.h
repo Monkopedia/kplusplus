@@ -763,36 +763,43 @@ inline std::string wrapperErrors(const char *filename, const char *joinedArgs) {
 // canonical specialization decl's full list. The TST half also catches DEPENDENT
 // specializations (`vector<_Tp, _Alloc>` inside the template's own member signatures),
 // which have no canonical record at all. TemplateName / ArrayRef<TemplateArgument>
-// aren't bindable surfaces yet, hence the bridge. -1 = not a template specialization.
-inline int numTemplateArgs(const clang::QualType &type) {
-    if (type.isNull()) return -1;
+// aren't bindable surfaces yet, hence the bridge. False when [type] is not a template
+// specialization. #418: a pack argument is expanded into its elements, so `Tpk<>`'s empty
+// pack reads as no arguments and `Tpk<int, float>`'s as two, not one that is not a type.
+inline bool templateArgs(const clang::QualType &type,
+                         llvm::SmallVectorImpl<clang::TemplateArgument> &out) {
+    if (type.isNull()) return false;
+    llvm::ArrayRef<clang::TemplateArgument> args;
     if (const auto *spec = type->getAs<clang::TemplateSpecializationType>())
-        return (int)spec->template_arguments().size();
-    if (const auto *record = type->getAsCXXRecordDecl())
-        if (const auto *decl =
-                llvm::dyn_cast<clang::ClassTemplateSpecializationDecl>(record))
-            return (int)decl->getTemplateArgs().size();
-    return -1;
+        args = spec->template_arguments();
+    else if (const auto *decl = llvm::dyn_cast_or_null<clang::ClassTemplateSpecializationDecl>(
+                 type->getAsCXXRecordDecl()))
+        args = decl->getTemplateArgs().asArray();
+    else
+        return false;
+    for (const clang::TemplateArgument &arg : args) {
+        if (arg.getKind() == clang::TemplateArgument::Pack)
+            out.append(arg.pack_begin(), arg.pack_end());
+        else
+            out.push_back(arg);
+    }
+    return true;
+}
+
+// -1 = not a template specialization.
+inline int numTemplateArgs(const clang::QualType &type) {
+    llvm::SmallVector<clang::TemplateArgument, 4> args;
+    return templateArgs(type, args) ? (int)args.size() : -1;
 }
 
 // args[index] when it is a TYPE argument; a null QualType otherwise — mirroring
 // clang_Type_getTemplateArgumentAsType's CXType_Invalid for value/template args,
 // which TypeFactories drops via filterNotNull.
 inline clang::QualType templateArgAsType(const clang::QualType &type, unsigned index) {
-    if (const auto *spec = type->getAs<clang::TemplateSpecializationType>()) {
-        auto args = spec->template_arguments();
-        if (index < args.size() && args[index].getKind() == clang::TemplateArgument::Type)
-            return args[index].getAsType();
-        return clang::QualType();
-    }
-    if (const auto *record = type->getAsCXXRecordDecl())
-        if (const auto *decl =
-                llvm::dyn_cast<clang::ClassTemplateSpecializationDecl>(record)) {
-            const auto &args = decl->getTemplateArgs();
-            if (index < args.size() &&
-                args[index].getKind() == clang::TemplateArgument::Type)
-                return args[index].getAsType();
-        }
+    llvm::SmallVector<clang::TemplateArgument, 4> args;
+    if (templateArgs(type, args) && index < args.size() &&
+        args[index].getKind() == clang::TemplateArgument::Type)
+        return args[index].getAsType();
     return clang::QualType();
 }
 
