@@ -25,6 +25,10 @@ import com.monkopedia.krapper.generator.model.WrappedElement
 import com.monkopedia.krapper.generator.model.WrappedMethod
 import com.monkopedia.krapper.generator.model.WrappedNamespace
 import com.monkopedia.krapper.generator.model.WrappedTU
+import com.monkopedia.krapper.generator.model.WrappedTemplate
+import com.monkopedia.krapper.generator.model.WrappedTemplateParam
+import com.monkopedia.krapper.generator.model.type.WrappedTemplateRef
+import com.monkopedia.krapper.generator.model.type.WrappedTemplateType
 import com.monkopedia.krapper.generator.model.type.WrappedType
 import com.monkopedia.krapper.generator.resolvedmodel.ResolvedClass
 import com.monkopedia.krapper.generator.resolvedmodel.ResolvedMethod
@@ -236,6 +240,42 @@ class SkipNotCrashResolveTest {
             assertEquals(
                 listOf(symbol),
                 testRun.drops.drops.filter { it.phase == DropPhase.DEDUP }.map { it.symbol }
+            )
+        }
+    }
+
+    // #421: instantiating a template de-duplicated its members on a signature blind to
+    // `this`-constness, so a specialization kept whichever half of a const pair came first and
+    // dropped the other with no row. The pair must reach the DEDUP step, in either order.
+    @Test
+    fun instantiated_const_overload_pair_keeps_the_const_half_and_is_ledgered() {
+        for (constFirst in listOf(true, false)) {
+            val param = WrappedTemplateParam("T", "T")
+            val (tu, _) = classInTu("User") {
+                val box = WrappedTemplateType(WrappedType("Skip::Box"), listOf(intType()))
+                addChild(method("box", WrappedType.pointerTo(box)))
+            }
+            val ns = tu.children.single() as WrappedNamespace
+            WrappedTemplate("Box").also { template ->
+                ns.addChild(template)
+                template.parent = ns
+                template.addChild(param)
+                for (isConst in listOf(constFirst, !constFirst)) {
+                    template.addChild(method("get", WrappedTemplateRef(param.usr), isConst))
+                }
+            }
+            val box = resolve(tu, ReferencePolicy.INCLUDE_MISSING)
+                .single { it.type.typeString == "Skip::Box<int>" }
+
+            assertEquals(
+                listOf("get"),
+                box.methodNames().filter { it == "get" || it == "_get" },
+                "constFirst=$constFirst"
+            )
+            assertEquals(
+                listOf("Skip::Box<int>::get"),
+                testRun.drops.drops.filter { it.phase == DropPhase.DEDUP }.map { it.symbol },
+                "constFirst=$constFirst: ${testRun.drops.drops}"
             )
         }
     }
