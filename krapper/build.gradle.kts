@@ -414,4 +414,5 @@ tasks.withType<org.jetbrains.kotlin.gradle.targets.native.tasks.KotlinNativeTest
         .withPropertyName("defWriterGolden")
         .withPathSensitivity(PathSensitivity.NONE)
     environment("KRAPPER_TEST_KONAN_HOME", konanHome)
+    inputs.property("konanHome", konanHome)
 }

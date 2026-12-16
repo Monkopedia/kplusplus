@@ -671,8 +671,10 @@ class PointerSpecializationTest {
         val global = "template<class... Ts> struct G { int s; };\n"
         val user = "::G<int> *g1; ::G<int, float> *g2; Tm<float*> *ptr;"
         val error = assertFails { generate(user, include = global, compileKotlin = true) }
-        val expected = "one type argument expected for 'interface G<T> : Any'"
-        assertTrue(expected in error.message.orEmpty(), "${error.message}")
+        // Every error is #422's, so a new one in this module still fails here.
+        val errors = error.message.orEmpty().lines().filter { "error:" in it }
+        val expected = "error: one type argument expected for 'interface G<T> : Any'"
+        assertTrue(errors.isNotEmpty() && errors.all { expected in it }, "${error.message}")
     }
 
     // #415: a member pointer completes neither its class nor its pointee (Itanium ABI), so a
