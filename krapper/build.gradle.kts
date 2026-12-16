@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 import com.monkopedia.klinker.klinkedExecutable
+import org.jetbrains.kotlin.gradle.plugin.getKotlinPluginVersion
 import org.jetbrains.kotlin.gradle.plugin.mpp.DisableCacheInKotlinVersion
 import org.jetbrains.kotlin.gradle.plugin.mpp.KotlinNativeCacheApi
 
@@ -393,6 +394,18 @@ tasks.named("check") {
     dependsOn(noncopyableDeterminismCheck)
 }
 
+// #424: the tests compile the Kotlin a run generates (KotlinCompileCheck.kt) with the
+// Kotlin/Native distribution this build compiles with: `kotlin.native.home` when set (CI's
+// konan-cache sets it), else where KGP provisions this Kotlin version.
+val konanHome =
+    providers.gradleProperty("kotlin.native.home").orNull ?: run {
+        val dataDir =
+            providers.gradleProperty("konan.data.dir").orNull
+                ?: providers.environmentVariable("KONAN_DATA_DIR").orNull
+                ?: "${System.getProperty("user.home")}/.konan"
+        "$dataDir/kotlin-native-prebuilt-linux-x86_64-${getKotlinPluginVersion()}"
+    }
+
 // #251: DefWriterGoldenTest compares DefWriter's output against the Gradle plugin's test fixture.
 // It lives outside this project, so declare it, or editing it leaves nativeTest UP-TO-DATE.
 tasks.withType<org.jetbrains.kotlin.gradle.targets.native.tasks.KotlinNativeTest>().configureEach {
@@ -400,4 +413,5 @@ tasks.withType<org.jetbrains.kotlin.gradle.targets.native.tasks.KotlinNativeTest
         .file(rootProject.file("compiler/gradle/src/test/resources/defwriter-golden.def"))
         .withPropertyName("defWriterGolden")
         .withPathSensitivity(PathSensitivity.NONE)
+    environment("KRAPPER_TEST_KONAN_HOME", konanHome)
 }

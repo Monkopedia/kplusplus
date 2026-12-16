@@ -115,7 +115,9 @@ class PointerSpecializationTest {
         user: String,
         decls: String = "",
         include: String = "",
-        maxSpecializationDepth: Int = KrapperConfig.DEFAULT_MAX_SPECIALIZATION_DEPTH
+        maxSpecializationDepth: Int = KrapperConfig.DEFAULT_MAX_SPECIALIZATION_DEPTH,
+        // #424: also compile the generated Kotlin. ~5s a run, so only where it is the point.
+        compileKotlin: Boolean = false
     ) = runBlocking {
         val dir = File.createTempDir("krapper_pointer_specialization")
         try {
@@ -137,6 +139,7 @@ class PointerSpecializationTest {
             indexed.filterAndResolve(AllowListFilter(listOf("p::User")))
             // Compiles P.cc: a member the specialization lacks fails the run here.
             indexed.writeTo(out.path)
+            if (compileKotlin) assertKotlinCompiles(out, "P")
             val src = File(out, "src").listFiles()
             val index = File(out, BindingIndex.FILE_NAME).readText()
             Output(
@@ -160,7 +163,7 @@ class PointerSpecializationTest {
 
     @Test
     fun a_partial_match_seen_through_a_pointer_binds_the_partial() =
-        assertPartial(generate("Tm<float*> *ptr;"))
+        assertPartial(generate("Tm<float*> *ptr;", compileKotlin = true))
 
     @Test
     fun a_partial_match_seen_through_a_reference_binds_the_partial() =
@@ -646,7 +649,7 @@ class PointerSpecializationTest {
     fun an_empty_pack_specialization_of_a_global_template_gets_no_facade() {
         val global = "template<class... Ts> struct G { int s; int get() const { return s; } };\n"
         for (user in listOf("::G<> *g0;", "::G<> *g0; ::G<int> *g1;", "::G<int> *g1; ::G<> *g0;")) {
-            val out = generate("$user Tm<float*> *ptr;", include = global)
+            val out = generate("$user Tm<float*> *ptr;", include = global, compileKotlin = true)
             for ((file, text) in out.kotlin) {
                 // Only the C++ spelling, in the binding's annotation and marker, may say `<>`.
                 val code = text.lines().filterNot { "CppBinding(" in it || it.startsWith("//") }
@@ -658,6 +661,18 @@ class PointerSpecializationTest {
             assertTrue("fun <T> G_(): G_<T>" in facade, facade)
             assertTrue(": G_<Int>" in out.bindingOf("G<int>"), user)
         }
+    }
+
+    // #422: a global variadic template named at two arities gets one facade, of the arity it
+    // saw first, which the other's supertype does not fit, so the generated Kotlin does not
+    // compile. A known failure: when #422 is fixed this fails, and should assert it compiles.
+    @Test
+    fun a_global_template_at_two_arities_does_not_compile_yet() {
+        val global = "template<class... Ts> struct G { int s; };\n"
+        val user = "::G<int> *g1; ::G<int, float> *g2; Tm<float*> *ptr;"
+        val error = assertFails { generate(user, include = global, compileKotlin = true) }
+        val expected = "one type argument expected for 'interface G<T> : Any'"
+        assertTrue(expected in error.message.orEmpty(), "${error.message}")
     }
 
     // #415: a member pointer completes neither its class nor its pointee (Itanium ABI), so a
