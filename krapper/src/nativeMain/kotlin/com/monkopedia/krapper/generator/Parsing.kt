@@ -1009,10 +1009,13 @@ fun removeDuplicateMethods(element: WrappedElement) {
     }
 }
 
+// `this`-constness is part of the signature: a const/non-const pair is one logical accessor
+// that T1.5 `dropConstOverloadDuplicates` resolves to its const half and ledgers (#421).
 private fun WrappedMethod.generateSignatureString(): String = buildString {
     append(methodType.ordinal)
     append('#')
     append(name)
+    if (isConst) append(" const")
     append(',')
     for (argument in args) {
         append(argument.type.maybeUnconst.maybeUnreferenced.toString())
