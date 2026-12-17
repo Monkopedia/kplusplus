@@ -663,18 +663,48 @@ class PointerSpecializationTest {
         }
     }
 
-    // #422: a global variadic template named at two arities gets one facade, of the arity it
-    // saw first, which the other's supertype does not fit, so the generated Kotlin does not
-    // compile. A known failure: when #422 is fixed this fails, and should assert it compiles.
+    // #422: a global template named at two arities gets no facade, as no one-arity interface
+    // fits both, nor a supertype or an `override` of one, so the generated Kotlin compiles. A
+    // pack is one way to two arities (alone or after a fixed parameter), a default another.
     @Test
-    fun a_global_template_at_two_arities_does_not_compile_yet() {
-        val global = "template<class... Ts> struct G { int s; };\n"
-        val user = "::G<int> *g1; ::G<int, float> *g2; Tm<float*> *ptr;"
-        val error = assertFails { generate(user, include = global, compileKotlin = true) }
-        // Every error is #422's, so a new one in this module still fails here.
-        val errors = error.message.orEmpty().lines().filter { "error:" in it }
-        val expected = "error: one type argument expected for 'interface G<T> : Any'"
-        assertTrue(errors.isNotEmpty() && errors.all { expected in it }, "${error.message}")
+    fun a_global_template_at_two_arities_gets_no_facade_and_compiles() {
+        val specs = listOf("G<int>", "G<int, float>")
+        for (params in listOf("class... Ts", "class A, class... B", "class A, class B = int")) {
+            val global = "template<$params> struct G { int s; int get() const { return s; } };\n"
+            for (order in listOf(specs, specs.reversed())) {
+                val user = order.withIndex().joinToString(" ") { (i, spec) -> "::$spec *g$i;" }
+                val out = generate("$user Tm<float*> *ptr;", include = global, compileKotlin = true)
+                assertFalse(out.kotlin.values.any { "interface G" in it }, "$global$user")
+                for (spec in specs) {
+                    val binding = out.bindingOf(spec)
+                    assertTrue("fun get()" in binding && "override" !in binding, binding)
+                }
+            }
+        }
+    }
+
+    // #422: a global template named at one arity keeps its facade, pack or not, however many
+    // instantiations share that arity.
+    @Test
+    fun a_global_template_at_one_arity_keeps_its_facade() {
+        val get = "int s; int get() const { return s; }"
+        for ((global, specs) in listOf(
+            "template<class... Ts> struct G { $get };\n" to listOf("G<int>"),
+            "template<class... Ts> struct G { $get };\n" to listOf("G<int>", "G<float>"),
+            "template<class T> struct G { $get };\n" to listOf("G<int>")
+        )) {
+            val user = specs.withIndex().joinToString(" ") { (i, spec) -> "::$spec *g$i;" }
+            val out = generate("$user Tm<float*> *ptr;", include = global, compileKotlin = true)
+            val facade = out.kotlin.values.single { "interface G<T>" in it }
+            assertTrue("fun <T> G(): G<T>" in facade && "fun get()" in facade, facade)
+            for (spec in specs) {
+                val binding = out.bindingOf(spec)
+                assertTrue(
+                    ": G<" in binding && Regex("override .*fun get\\(\\)") in binding,
+                    binding
+                )
+            }
+        }
     }
 
     // #415: a member pointer completes neither its class nor its pointee (Itanium ABI), so a

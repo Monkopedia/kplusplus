@@ -195,12 +195,12 @@ class KotlinWriter(
             classes.filterIsInstance<ResolvedClass>().associateBy { it.type.toString() }
         currentKotlinFqTypes =
             currentClasses.values.mapTo(mutableSetOf()) { it.type.kotlinType.fullyQualified }
-        templateInterfaces = computeTemplateInterfaces()
         val enums = collectEnums(classes)
         claimedStems = (currentKotlinFqTypes + enums.map { it.fullyQualified } + annotationClasses)
             .mapTo(mutableSetOf()) { it.replace(".", "_") }
         declaredStems = mutableMapOf()
         templateFacades = collectTemplateFacades()
+        templateInterfaces = computeTemplateInterfaces()
         baseInterfaces = computeBaseInterfaces()
         baseInterfaceByFqType = baseInterfaces.values.associateBy { it.baseFqType }
         for (cls in currentClasses.values) {
@@ -1024,10 +1024,14 @@ class KotlinWriter(
      * with an un-namespaced base — namespaced std:: templates use the hardcoded
      * cppVector/cppMap/cppPair facades instead), return its [TemplateFacade];
      * else null. Returns null if any arg is neither a supported primitive nor a
-     * generated binding, or (#418) if there are none: `G<>` has no type to parameterize, so
-     * it neither declares nor implements a facade.
+     * generated binding, if there are none (#418: `G<>` has no type to parameterize), or if
+     * its base has no facade (#422: see collectTemplateFacades).
      */
-    private fun templateInstantiationFacade(cls: ResolvedClass): TemplateFacade? {
+    private fun templateInstantiationFacade(cls: ResolvedClass): TemplateFacade? =
+        instantiationFacade(cls)?.takeIf { it.base in templateFacades }
+
+    // templateInstantiationFacade, before collectTemplateFacades decides which bases get one.
+    private fun instantiationFacade(cls: ResolvedClass): TemplateFacade? {
         val cppType = cls.type.toString()
         if (!cppType.contains("<")) return null
         val base = cppType.substringBefore("<")
@@ -1056,10 +1060,16 @@ class KotlinWriter(
      * facade whose name is free keeps it before any facade yields, so `Box`'s, pushed off
      * `Box` by a class, can't take `Box_` from template `Box_`'s (#344). Both rounds go in
      * base order, not class order, so no name depends on the order the classes arrive.
+     *
+     * #422: a base named at more than one arity (`G<int>` and `G<int, float>`, of a pack or
+     * a defaulted parameter) gets none: a Kotlin interface has one fixed arity, which cannot
+     * be the supertype of both.
      */
     private fun collectTemplateFacades(): Map<String, TemplateFacade> {
-        val facades = currentClasses.values.mapNotNull(::templateInstantiationFacade)
-            .distinctBy { it.base }
+        val facades = currentClasses.values.mapNotNull(::instantiationFacade)
+            .groupBy { it.base }.values
+            .filter { sameBase -> sameBase.distinctBy { it.arity }.size == 1 }
+            .map { it.first() }
             .sortedBy { it.base }
         val yielding = facades.filterNot { claimedStems.add(stemOf(it.pkg, it.base)) }
         return facades.associateBy({ it.base }) {
