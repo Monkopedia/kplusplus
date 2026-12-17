@@ -15,8 +15,13 @@
  */
 package com.monkopedia.krapper.generator
 
+import com.monkopedia.krapper.AllowListFilter
+import com.monkopedia.krapper.ErrorPolicy
+import com.monkopedia.krapper.IndexRequest
+import com.monkopedia.krapper.KrapperConfig
 import com.monkopedia.krapper.ReferencePolicy
 import com.monkopedia.krapper.Severity
+import com.monkopedia.krapper.generator.codegen.File
 import com.monkopedia.krapper.generator.model.MethodType
 import com.monkopedia.krapper.generator.model.WrappedArgument
 import com.monkopedia.krapper.generator.model.WrappedClass
@@ -244,28 +249,39 @@ class SkipNotCrashResolveTest {
         }
     }
 
+    /** Resolve `Skip::Box<int>`, instantiated from a template `Box<T>` that [build] fills. */
+    private fun resolveBoxOfInt(
+        build: WrappedTemplate.(t: WrappedTemplateRef) -> Unit
+    ): ResolvedClass {
+        val param = WrappedTemplateParam("T", "T")
+        val (tu, _) = classInTu("User") {
+            val box = WrappedTemplateType(WrappedType("Skip::Box"), listOf(intType()))
+            addChild(method("box", WrappedType.pointerTo(box)))
+        }
+        val ns = tu.children.single() as WrappedNamespace
+        WrappedTemplate("Box").also { template ->
+            ns.addChild(template)
+            template.parent = ns
+            template.addChild(param)
+            template.build(WrappedTemplateRef(param.usr))
+        }
+        return resolve(tu, ReferencePolicy.INCLUDE_MISSING)
+            .single { it.type.typeString == "Skip::Box<int>" }
+    }
+
+    private fun dedupRows() = testRun.drops.drops.filter { it.phase == DropPhase.DEDUP }
+
     // #421: instantiating a template de-duplicated its members on a signature blind to
     // `this`-constness, so a specialization kept whichever half of a const pair came first and
     // dropped the other with no row. The pair must reach the DEDUP step, in either order.
     @Test
     fun instantiated_const_overload_pair_keeps_the_const_half_and_is_ledgered() {
         for (constFirst in listOf(true, false)) {
-            val param = WrappedTemplateParam("T", "T")
-            val (tu, _) = classInTu("User") {
-                val box = WrappedTemplateType(WrappedType("Skip::Box"), listOf(intType()))
-                addChild(method("box", WrappedType.pointerTo(box)))
-            }
-            val ns = tu.children.single() as WrappedNamespace
-            WrappedTemplate("Box").also { template ->
-                ns.addChild(template)
-                template.parent = ns
-                template.addChild(param)
+            val box = resolveBoxOfInt { t ->
                 for (isConst in listOf(constFirst, !constFirst)) {
-                    template.addChild(method("get", WrappedTemplateRef(param.usr), isConst))
+                    addChild(method("get", t, isConst))
                 }
             }
-            val box = resolve(tu, ReferencePolicy.INCLUDE_MISSING)
-                .single { it.type.typeString == "Skip::Box<int>" }
 
             assertEquals(
                 listOf("get"),
@@ -274,9 +290,94 @@ class SkipNotCrashResolveTest {
             )
             assertEquals(
                 listOf("Skip::Box<int>::get"),
-                testRun.drops.drops.filter { it.phase == DropPhase.DEDUP }.map { it.symbol },
+                dedupRows().map { it.symbol },
                 "constFirst=$constFirst: ${testRun.drops.drops}"
             )
+        }
+    }
+
+    // #427: the instantiation dedup also keyed on argument types with constness and reference
+    // stripped, so `set(T&)` / `set(const T&)` collapsed to whichever came first, silently. The
+    // pair are distinct overloads; a specialization binds both, as a plain class does.
+    @Test
+    fun instantiated_argument_constness_pair_binds_both() {
+        val box = resolveBoxOfInt { t ->
+            for (arg in listOf(WrappedType.referenceTo(t), WrappedType.referenceTo(WrappedType.const(t)))) {
+                addChild(method("set", WrappedType.VOID).also { it.addChild(WrappedArgument("v", arg)) })
+            }
+        }
+
+        val sets = box.children.filterIsInstance<ResolvedMethod>().filter { it.name == "set" }
+        assertEquals(2, sets.size, "both overloads must bind: ${box.methodNames()}")
+        assertEquals(emptyList<DropRecord>(), testRun.drops.drops)
+    }
+
+    // #427: an exact duplicate the instantiation still removes is ledgered, named by the
+    // specialization's type (#419), at INFO: the binding it duplicates is kept.
+    @Test
+    fun instantiated_exact_duplicate_is_ledgered() {
+        val box = resolveBoxOfInt { t ->
+            repeat(2) {
+                addChild(method("put", WrappedType.VOID).also { it.addChild(WrappedArgument("v", t)) })
+            }
+        }
+
+        assertEquals(listOf("put"), box.methodNames().filter { it == "put" || it == "_put" })
+        val row = dedupRows().single()
+        assertEquals("Skip::Box<int>::put", row.symbol)
+        assertEquals(Severity.INFO, row.severity)
+    }
+
+    // #427 end to end: a specialization binds both halves of an argument-constness pair, as a
+    // plain class does, and the generated wrapper (compiled by the run) and Kotlin both compile.
+    @Test
+    fun argument_constness_pair_binds_and_compiles_on_a_specialization() = runBlocking {
+        val dir = File.createTempDir("krapper_arg_constness")
+        try {
+            val header = File(dir, "s.h").also {
+                it.writeText(
+                    "#pragma once\n" +
+                        "namespace s {\n" +
+                        "template<class T> struct Box {\n" +
+                        "  T v;\n" +
+                        "  void set(T &x) { v = x; }\n" +
+                        "  void set(const T &x) { v = x; }\n" +
+                        "};\n" +
+                        "struct Plain {\n" +
+                        "  int v;\n" +
+                        "  void set(int &x) { v = x; }\n" +
+                        "  void set(const int &x) { v = x; }\n" +
+                        "};\n" +
+                        "struct User { Box<int> *box; Plain *plain; };\n" +
+                        "}\n"
+                )
+            }
+            val out = File(dir, "out")
+            val service = KrapperServiceImpl()
+            service.setConfig(
+                KrapperConfig(
+                    pkg = "s",
+                    compiler = "clang++",
+                    moduleName = "S",
+                    errorPolicy = ErrorPolicy.LOG,
+                    referencePolicy = ReferencePolicy.INCLUDE_MISSING,
+                    debug = false
+                )
+            )
+            val indexed = service.index(IndexRequest(listOf(header.path), emptyList()))
+            indexed.filterAndResolve(AllowListFilter(listOf("s::User")))
+            indexed.writeTo(out.path)
+            assertKotlinCompiles(out, "S")
+            val wrapper = File(out, "S.cc").readText()
+            for (cName in listOf("s_Box_int", "s_Plain")) {
+                assertEquals(
+                    2,
+                    Regex("void ${cName}_set\\w*\\(").findAll(wrapper).count(),
+                    "$cName must bind both set overloads:\n$wrapper"
+                )
+            }
+        } finally {
+            dir.rmR()
         }
     }
 }

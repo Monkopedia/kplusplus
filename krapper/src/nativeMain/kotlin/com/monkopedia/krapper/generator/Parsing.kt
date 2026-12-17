@@ -998,8 +998,16 @@ fun removeDuplicateMethods(element: WrappedElement) {
     if (element is WrappedClass) {
         val signaturesSeen = mutableSetOf<String>()
         for (child in element.children.filterIsInstance<WrappedMethod>()) {
-            val signature = child.generateSignatureString()
-            if (!signaturesSeen.add(signature)) {
+            if (!signaturesSeen.add(child.generateSignatureString())) {
+                // #427: only an exact duplicate reaches here, and the copy kept binds it, so
+                // the row is INFO. Named by type, as a specialization's name is its template's.
+                dropLedger.record(
+                    "${element.type}::${child.name}",
+                    "Duplicates an identical declaration (kept the first)",
+                    DropPhase.DEDUP,
+                    child.sourceLocation,
+                    severity = Severity.INFO
+                )
                 element.removeChild(child)
             }
         }
@@ -1009,8 +1017,9 @@ fun removeDuplicateMethods(element: WrappedElement) {
     }
 }
 
-// `this`-constness is part of the signature: a const/non-const pair is one logical accessor
-// that T1.5 `dropConstOverloadDuplicates` resolves to its const half and ledgers (#421).
+// The signature is exact: `this`-constness and argument types as declared. A const/non-const
+// pair reaches T1.5 `dropConstOverloadDuplicates`, which keeps the const half and ledgers it
+// (#421); `f(T&)` / `f(const T&)` are distinct overloads and both bind, as on a plain class (#427).
 private fun WrappedMethod.generateSignatureString(): String = buildString {
     append(methodType.ordinal)
     append('#')
@@ -1018,7 +1027,7 @@ private fun WrappedMethod.generateSignatureString(): String = buildString {
     if (isConst) append(" const")
     append(',')
     for (argument in args) {
-        append(argument.type.maybeUnconst.maybeUnreferenced.toString())
+        append(argument.type.toString())
         append(',')
     }
 }
