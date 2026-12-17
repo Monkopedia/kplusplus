@@ -170,6 +170,13 @@ class KotlinWriter(
     // Built once in generate(), claiming each name; see claimName.
     private var templateFacades = mapOf<String, TemplateFacade>()
 
+    /**
+     * C++ template base -> why it got no facade (#422), for the caller to ledger: [generate]
+     * runs again each round a wrapper fails to compile, and only the last round's are true.
+     */
+    var droppedFacades = mapOf<String, String>()
+        private set
+
     // The file stems and declaration names this generate() has given out; see [claimStem].
     private var claimedStems = mutableSetOf<String>()
 
@@ -195,12 +202,12 @@ class KotlinWriter(
             classes.filterIsInstance<ResolvedClass>().associateBy { it.type.toString() }
         currentKotlinFqTypes =
             currentClasses.values.mapTo(mutableSetOf()) { it.type.kotlinType.fullyQualified }
-        templateInterfaces = computeTemplateInterfaces()
         val enums = collectEnums(classes)
         claimedStems = (currentKotlinFqTypes + enums.map { it.fullyQualified } + annotationClasses)
             .mapTo(mutableSetOf()) { it.replace(".", "_") }
         declaredStems = mutableMapOf()
         templateFacades = collectTemplateFacades()
+        templateInterfaces = computeTemplateInterfaces()
         baseInterfaces = computeBaseInterfaces()
         baseInterfaceByFqType = baseInterfaces.values.associateBy { it.baseFqType }
         for (cls in currentClasses.values) {
@@ -1024,10 +1031,14 @@ class KotlinWriter(
      * with an un-namespaced base — namespaced std:: templates use the hardcoded
      * cppVector/cppMap/cppPair facades instead), return its [TemplateFacade];
      * else null. Returns null if any arg is neither a supported primitive nor a
-     * generated binding, or (#418) if there are none: `G<>` has no type to parameterize, so
-     * it neither declares nor implements a facade.
+     * generated binding, if there are none (#418: `G<>` has no type to parameterize), or if
+     * its base has no facade (#422: see collectTemplateFacades).
      */
-    private fun templateInstantiationFacade(cls: ResolvedClass): TemplateFacade? {
+    private fun templateInstantiationFacade(cls: ResolvedClass): TemplateFacade? =
+        instantiationFacade(cls)?.takeIf { it.base in templateFacades }
+
+    // templateInstantiationFacade, before collectTemplateFacades decides which bases get one.
+    private fun instantiationFacade(cls: ResolvedClass): TemplateFacade? {
         val cppType = cls.type.toString()
         if (!cppType.contains("<")) return null
         val base = cppType.substringBefore("<")
@@ -1056,11 +1067,23 @@ class KotlinWriter(
      * facade whose name is free keeps it before any facade yields, so `Box`'s, pushed off
      * `Box` by a class, can't take `Box_` from template `Box_`'s (#344). Both rounds go in
      * base order, not class order, so no name depends on the order the classes arrive.
+     *
+     * #422: a base named at more than one arity (`G<int>` and `G<int, float>`, of a pack or
+     * a defaulted parameter) gets none, in [droppedFacades]: a Kotlin interface has one fixed
+     * arity, which cannot be the supertype of both.
      */
     private fun collectTemplateFacades(): Map<String, TemplateFacade> {
-        val facades = currentClasses.values.mapNotNull(::templateInstantiationFacade)
-            .distinctBy { it.base }
-            .sortedBy { it.base }
+        val (oneArity, mixed) = currentClasses.values
+            .mapNotNull { cls -> instantiationFacade(cls)?.let { it to cls } }
+            .groupBy { (facade, _) -> facade.base }.values
+            .partition { sameBase -> sameBase.distinctBy { (facade, _) -> facade.arity }.size == 1 }
+        droppedFacades = mixed.associate { sameBase ->
+            val arities = sameBase.map { (facade, _) -> facade.arity }.distinct().sorted()
+            val specs = sameBase.map { (_, cls) -> "${cls.type}" }.sorted()
+            sameBase.first().first.base to "template facade dropped: named at arities " +
+                "$arities (${specs.joinToString()}); a Kotlin interface has one arity"
+        }
+        val facades = oneArity.map { it.first().first }.sortedBy { it.base }
         val yielding = facades.filterNot { claimedStems.add(stemOf(it.pkg, it.base)) }
         return facades.associateBy({ it.base }) {
             if (it in yielding) it.copy(name = claimName(it.pkg, it.base)) else it

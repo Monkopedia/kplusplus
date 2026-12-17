@@ -16,8 +16,10 @@
 package com.monkopedia.krapper.generator.codegen
 
 import com.monkopedia.krapper.ReferencePolicy
+import com.monkopedia.krapper.generator.DropPhase
 import com.monkopedia.krapper.generator.builders.CodeGenerationPolicy
 import com.monkopedia.krapper.generator.builders.CppCodeBuilder
+import com.monkopedia.krapper.generator.dropLedger
 import com.monkopedia.krapper.generator.resolvedmodel.MethodType
 import com.monkopedia.krapper.generator.resolvedmodel.ResolvedClass
 import com.monkopedia.krapper.generator.resolvedmodel.ResolvedElement
@@ -96,10 +98,15 @@ suspend fun generateBindings(
         val writer = CppWriter(cppFile, CppCodeBuilder(qualifyFunctionPointers = true), failures)
         writer.generate(moduleName, headers, model)
         val wrapper = writer.codeBuilder.toString()
-        KotlinWriter(kotlinPkg, failures, annotationPkg).generate(srcDir, model)
+        val kotlinWriter = KotlinWriter(kotlinPkg, failures, annotationPkg)
+        kotlinWriter.generate(srcDir, model)
         if (failures.failed.isEmpty()) {
             val bindings = GeneratedBindings(header, wrapper, model)
-            val failure = compile(bindings) ?: return bindings
+            val failure = compile(bindings) ?: return bindings.also {
+                for ((base, reason) in kotlinWriter.droppedFacades) {
+                    dropLedger.record(base, reason, DropPhase.GENERATE)
+                }
+            }
             if (++failedCompiles > maxFailedCompiles) {
                 failure.raise(
                     "still failing after dropping what failed $maxFailedCompiles times: " +
