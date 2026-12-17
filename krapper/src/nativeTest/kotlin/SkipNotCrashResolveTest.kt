@@ -266,8 +266,12 @@ class SkipNotCrashResolveTest {
             template.build(WrappedTemplateRef(param.usr))
         }
         return resolve(tu, ReferencePolicy.INCLUDE_MISSING)
-            .single { it.type.typeString == "Skip::Box<int>" }
+            .singleOrNull { it.type.typeString == "Skip::Box<int>" }
+            ?: error("Skip::Box<int> did not resolve: ${testRun.drops.drops}")
     }
+
+    private fun voidMethod(name: String, argType: WrappedType) =
+        method(name, WrappedType.VOID).also { it.addChild(WrappedArgument("v", argType)) }
 
     private fun dedupRows() = testRun.drops.drops.filter { it.phase == DropPhase.DEDUP }
 
@@ -302,13 +306,11 @@ class SkipNotCrashResolveTest {
     @Test
     fun instantiated_argument_constness_pair_binds_both() {
         val box = resolveBoxOfInt { t ->
-            for (arg in listOf(WrappedType.referenceTo(t), WrappedType.referenceTo(WrappedType.const(t)))) {
-                addChild(method("set", WrappedType.VOID).also { it.addChild(WrappedArgument("v", arg)) })
-            }
+            addChild(voidMethod("set", WrappedType.referenceTo(t)))
+            addChild(voidMethod("set", WrappedType.referenceTo(WrappedType.const(t))))
         }
 
-        val sets = box.children.filterIsInstance<ResolvedMethod>().filter { it.name == "set" }
-        assertEquals(2, sets.size, "both overloads must bind: ${box.methodNames()}")
+        assertEquals(2, box.methodNames().count { it == "set" }, "${box.methodNames()}")
         assertEquals(emptyList<DropRecord>(), testRun.drops.drops)
     }
 
@@ -317,15 +319,30 @@ class SkipNotCrashResolveTest {
     @Test
     fun instantiated_exact_duplicate_is_ledgered() {
         val box = resolveBoxOfInt { t ->
-            repeat(2) {
-                addChild(method("put", WrappedType.VOID).also { it.addChild(WrappedArgument("v", t)) })
-            }
+            repeat(2) { addChild(voidMethod("put", t)) }
         }
 
         assertEquals(listOf("put"), box.methodNames().filter { it == "put" || it == "_put" })
         val row = dedupRows().single()
         assertEquals("Skip::Box<int>::put", row.symbol)
         assertEquals(Severity.INFO, row.severity)
+    }
+
+    // #427: two overloads the model cannot spell (`f(T&&)`, `f(initializer_list<T>)`) both read
+    // `f(unresolveable)`. They are not duplicates: each reaches resolve and is ledgered there.
+    @Test
+    fun instantiated_unmodelable_overloads_are_not_deduped() {
+        resolveBoxOfInt {
+            addChild(method("size", intType()))
+            repeat(2) { addChild(voidMethod("take", WrappedType.UNRESOLVABLE)) }
+        }
+
+        assertEquals(emptyList<DropRecord>(), dedupRows())
+        assertEquals(
+            2,
+            testRun.drops.drops.count { it.phase == DropPhase.RESOLVE && "take" in it.symbol },
+            "${testRun.drops.drops}"
+        )
     }
 
     // #427 end to end: a specialization binds both halves of an argument-constness pair, as a

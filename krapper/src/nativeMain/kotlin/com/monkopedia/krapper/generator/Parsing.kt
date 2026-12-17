@@ -71,6 +71,7 @@ import com.monkopedia.krapper.generator.model.parentClass
 import com.monkopedia.krapper.generator.model.type.WrappedTemplateRef
 import com.monkopedia.krapper.generator.model.type.WrappedTemplateType
 import com.monkopedia.krapper.generator.model.type.WrappedType
+import com.monkopedia.krapper.generator.model.type.WrappedType.Companion.UNRESOLVABLE
 import com.monkopedia.krapper.generator.model.type.WrappedType.Companion.pointerTo
 import com.monkopedia.krapper.generator.resolvedmodel.MethodType.STATIC
 import com.monkopedia.krapper.generator.resolvedmodel.ResolvedClass
@@ -998,9 +999,14 @@ fun removeDuplicateMethods(element: WrappedElement) {
     if (element is WrappedClass) {
         val signaturesSeen = mutableSetOf<String>()
         for (child in element.children.filterIsInstance<WrappedMethod>()) {
-            if (!signaturesSeen.add(child.generateSignatureString())) {
-                // #427: only an exact duplicate reaches here, and the copy kept binds it, so
-                // the row is INFO. Named by type, as a specialization's name is its template's.
+            val signature = child.generateSignatureString()
+            // A signature spelling an unmodelable type (`f(T&&)` and `f(initializer_list<T>)`
+            // both read `f(unresolveable)`) names no one declaration: each goes on to resolve,
+            // which drops it with its own reason (#427).
+            if (UNRESOLVABLE.toString() in signature) continue
+            if (!signaturesSeen.add(signature)) {
+                // #427: an exact duplicate; the copy kept binds it, so the row is INFO. Named
+                // by type, as a specialization's own name is its template's (#419).
                 dropLedger.record(
                     "${element.type}::${child.name}",
                     "Duplicates an identical declaration (kept the first)",
