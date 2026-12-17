@@ -664,8 +664,9 @@ class PointerSpecializationTest {
     }
 
     // #422: a global template named at two arities gets no facade, as no one-arity interface
-    // fits both, nor a supertype or an `override` of one, so the generated Kotlin compiles. A
-    // pack is one way to two arities (alone or after a fixed parameter), a default another.
+    // fits both, nor a supertype or an `override` of one, so the generated Kotlin compiles; the
+    // drop is ledgered. A pack is one way to two arities (alone or after a fixed parameter), a
+    // default another.
     @Test
     fun a_global_template_at_two_arities_gets_no_facade_and_compiles() {
         val specs = listOf("G<int>", "G<int, float>")
@@ -675,6 +676,11 @@ class PointerSpecializationTest {
                 val user = order.withIndex().joinToString(" ") { (i, spec) -> "::$spec *g$i;" }
                 val out = generate("$user Tm<float*> *ptr;", include = global, compileKotlin = true)
                 assertFalse(out.kotlin.values.any { "interface G" in it }, "$global$user")
+                val reason = "template facade dropped: named at arities [1, 2] (G<int, float>, " +
+                    "G<int>); a Kotlin interface has one arity"
+                val row = out.drops.single { it.symbol == "G" }
+                assertEquals(reason, row.message, "$global$user")
+                assertEquals(Severity.WARNING, row.severity)
                 for (spec in specs) {
                     val binding = out.bindingOf(spec)
                     assertTrue("fun get()" in binding && "override" !in binding, binding)
@@ -697,6 +703,7 @@ class PointerSpecializationTest {
             val out = generate("$user Tm<float*> *ptr;", include = global, compileKotlin = true)
             val facade = out.kotlin.values.single { "interface G<T>" in it }
             assertTrue("fun <T> G(): G<T>" in facade && "fun get()" in facade, facade)
+            assertFalse(out.drops.any { "template facade" in it.message }, "${out.drops}")
             for (spec in specs) {
                 val binding = out.bindingOf(spec)
                 assertTrue(

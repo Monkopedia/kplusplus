@@ -170,6 +170,13 @@ class KotlinWriter(
     // Built once in generate(), claiming each name; see claimName.
     private var templateFacades = mapOf<String, TemplateFacade>()
 
+    /**
+     * C++ template base -> why it got no facade (#422), for the caller to ledger: [generate]
+     * runs again each round a wrapper fails to compile, and only the last round's are true.
+     */
+    var droppedFacades = mapOf<String, String>()
+        private set
+
     // The file stems and declaration names this generate() has given out; see [claimStem].
     private var claimedStems = mutableSetOf<String>()
 
@@ -1062,15 +1069,21 @@ class KotlinWriter(
      * base order, not class order, so no name depends on the order the classes arrive.
      *
      * #422: a base named at more than one arity (`G<int>` and `G<int, float>`, of a pack or
-     * a defaulted parameter) gets none: a Kotlin interface has one fixed arity, which cannot
-     * be the supertype of both.
+     * a defaulted parameter) gets none, in [droppedFacades]: a Kotlin interface has one fixed
+     * arity, which cannot be the supertype of both.
      */
     private fun collectTemplateFacades(): Map<String, TemplateFacade> {
-        val facades = currentClasses.values.mapNotNull(::instantiationFacade)
-            .groupBy { it.base }.values
-            .filter { sameBase -> sameBase.distinctBy { it.arity }.size == 1 }
-            .map { it.first() }
-            .sortedBy { it.base }
+        val (oneArity, mixed) = currentClasses.values
+            .mapNotNull { cls -> instantiationFacade(cls)?.let { it to cls } }
+            .groupBy { (facade, _) -> facade.base }.values
+            .partition { sameBase -> sameBase.distinctBy { (facade, _) -> facade.arity }.size == 1 }
+        droppedFacades = mixed.associate { sameBase ->
+            val arities = sameBase.map { (facade, _) -> facade.arity }.distinct().sorted()
+            val specs = sameBase.map { (_, cls) -> "${cls.type}" }.sorted()
+            sameBase.first().first.base to "template facade dropped: named at arities " +
+                "$arities (${specs.joinToString()}); a Kotlin interface has one arity"
+        }
+        val facades = oneArity.map { it.first().first }.sortedBy { it.base }
         val yielding = facades.filterNot { claimedStems.add(stemOf(it.pkg, it.base)) }
         return facades.associateBy({ it.base }) {
             if (it in yielding) it.copy(name = claimName(it.pkg, it.base)) else it
