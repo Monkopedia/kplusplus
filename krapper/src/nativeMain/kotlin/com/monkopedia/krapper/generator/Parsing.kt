@@ -71,6 +71,7 @@ import com.monkopedia.krapper.generator.model.parentClass
 import com.monkopedia.krapper.generator.model.type.WrappedTemplateRef
 import com.monkopedia.krapper.generator.model.type.WrappedTemplateType
 import com.monkopedia.krapper.generator.model.type.WrappedType
+import com.monkopedia.krapper.generator.model.type.WrappedType.Companion.UNRESOLVABLE
 import com.monkopedia.krapper.generator.model.type.WrappedType.Companion.pointerTo
 import com.monkopedia.krapper.generator.resolvedmodel.MethodType.STATIC
 import com.monkopedia.krapper.generator.resolvedmodel.ResolvedClass
@@ -999,7 +1000,20 @@ fun removeDuplicateMethods(element: WrappedElement) {
         val signaturesSeen = mutableSetOf<String>()
         for (child in element.children.filterIsInstance<WrappedMethod>()) {
             val signature = child.generateSignatureString()
+            // A signature spelling an unmodelable type (`f(T&&)` and `f(initializer_list<T>)`
+            // both read `f(unresolveable)`) names no one declaration: each goes on to resolve,
+            // which drops it with its own reason (#427).
+            if (UNRESOLVABLE.toString() in signature) continue
             if (!signaturesSeen.add(signature)) {
+                // #427: an exact duplicate; the copy kept binds it, so the row is INFO. Named
+                // by type, as a specialization's own name is its template's (#419).
+                dropLedger.record(
+                    "${element.type}::${child.name}",
+                    "Duplicates an identical declaration (kept the first)",
+                    DropPhase.DEDUP,
+                    child.sourceLocation,
+                    severity = Severity.INFO
+                )
                 element.removeChild(child)
             }
         }
@@ -1009,8 +1023,9 @@ fun removeDuplicateMethods(element: WrappedElement) {
     }
 }
 
-// `this`-constness is part of the signature: a const/non-const pair is one logical accessor
-// that T1.5 `dropConstOverloadDuplicates` resolves to its const half and ledgers (#421).
+// The signature is exact: `this`-constness and argument types as declared. A const/non-const
+// pair reaches T1.5 `dropConstOverloadDuplicates`, which keeps the const half and ledgers it
+// (#421); `f(T&)` / `f(const T&)` are distinct overloads and both bind, as on a plain class (#427).
 private fun WrappedMethod.generateSignatureString(): String = buildString {
     append(methodType.ordinal)
     append('#')
@@ -1018,7 +1033,7 @@ private fun WrappedMethod.generateSignatureString(): String = buildString {
     if (isConst) append(" const")
     append(',')
     for (argument in args) {
-        append(argument.type.maybeUnconst.maybeUnreferenced.toString())
+        append(argument.type.toString())
         append(',')
     }
 }
