@@ -714,6 +714,36 @@ class PointerSpecializationTest {
         }
     }
 
+    // #433: an instantiation over an argument with no Kotlin type implements no facade, and
+    // ledgers the argument once, though `Hd<int>` failing to compile makes the wrapper take a
+    // second round. It is INFO when the argument is itself a drop, whose own row is the one to
+    // act on. `G<int>` keeps the facade and writes no row.
+    @Test
+    fun an_instantiation_over_an_unbound_argument_gets_no_facade_and_is_ledgered() {
+        val global = "template<class T> struct G { int s; int get() const { return s; } };\n"
+        val decls = "template<class T> struct Hd { ~Hd() { T::foo(); } int k; };\n"
+        val user = "::G<int> *g0; ::G<bool> *g1; ::G<Hd<int>> *g2; Hd<int> *d; Tm<float*> *ptr;"
+        val out = generate(user, decls, global, compileKotlin = true)
+        assertTrue(out.drops.any { it.symbol == "p::Hd<int>" }, "${out.drops}")
+        val rows = out.drops.filter { "template facade" in it.message }
+        fun reason(arg: String) = "template facade dropped: argument $arg is neither a " +
+            "supported primitive nor a generated binding"
+        assertEquals(
+            listOf(
+                Triple("G<bool>", reason("bool"), Severity.WARNING),
+                Triple("G<p::Hd<int>>", reason("p::Hd<int>"), Severity.INFO)
+            ),
+            rows.map { Triple(it.symbol, it.message, it.severity) }.sortedBy { it.first },
+            "${out.drops}"
+        )
+        assertTrue(rows.all { it.phase == DiagnosticPhase.GENERATE }, "$rows")
+        for (spec in listOf("G<bool>", "G<p::Hd<int>>")) {
+            val binding = out.bindingOf(spec)
+            assertTrue("fun get()" in binding && ": G<" !in binding, binding)
+        }
+        assertTrue(": G<Int>" in out.bindingOf("G<int>"))
+    }
+
     // #415: a member pointer completes neither its class nor its pointee (Itanium ABI), so a
     // holder of one into that box binds as a holder of a pointer to it does.
     @Test
