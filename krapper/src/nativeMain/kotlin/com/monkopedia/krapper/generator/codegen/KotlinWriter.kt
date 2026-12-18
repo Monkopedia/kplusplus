@@ -177,6 +177,13 @@ class KotlinWriter(
     var droppedFacades = mapOf<String, String>()
         private set
 
+    /**
+     * User template instantiation -> the argument that kept it from its facade (#433): neither
+     * a supported primitive nor a generated binding. For the caller to ledger, as [droppedFacades].
+     */
+    var unboundFacadeArgs = mapOf<String, String>()
+        private set
+
     // The file stems and declaration names this generate() has given out; see [claimStem].
     private var claimedStems = mutableSetOf<String>()
 
@@ -1037,15 +1044,24 @@ class KotlinWriter(
     private fun templateInstantiationFacade(cls: ResolvedClass): TemplateFacade? =
         instantiationFacade(cls)?.takeIf { it.base in templateFacades }
 
-    // templateInstantiationFacade, before collectTemplateFacades decides which bases get one.
-    private fun instantiationFacade(cls: ResolvedClass): TemplateFacade? {
+    // templateInstantiationFacade, before collectTemplateFacades decides which bases get one;
+    // [onUnbound] hears the argument, if any, that has no Kotlin type.
+    private fun instantiationFacade(
+        cls: ResolvedClass,
+        onUnbound: (String) -> Unit = {}
+    ): TemplateFacade? {
         val cppType = cls.type.toString()
         if (!cppType.contains("<")) return null
         val base = cppType.substringBefore("<")
         if (base.contains("::")) return null
         val argString = cppType.substringAfter("<").substringBeforeLast(">")
         val cppArgs = splitTopLevelArgs(argString).ifEmpty { return null }
-        val kotlinArgs = cppArgs.map { cppArgToKotlinType(it) ?: return null }
+        val kotlinArgs = cppArgs.map { arg ->
+            cppArgToKotlinType(arg) ?: run {
+                onUnbound(arg.trim())
+                return null
+            }
+        }
         return TemplateFacade(
             base = base,
             pkg = cls.type.kotlinType.pkg,
@@ -1070,11 +1086,15 @@ class KotlinWriter(
      *
      * #422: a base named at more than one arity (`G<int>` and `G<int, float>`, of a pack or
      * a defaulted parameter) gets none, in [droppedFacades]: a Kotlin interface has one fixed
-     * arity, which cannot be the supertype of both.
+     * arity, which cannot be the supertype of both. #433: an instantiation with an argument of
+     * no Kotlin type implements none, in [unboundFacadeArgs].
      */
     private fun collectTemplateFacades(): Map<String, TemplateFacade> {
+        val unbound = mutableMapOf<String, String>()
         val (oneArity, mixed) = currentClasses.values
-            .mapNotNull { cls -> instantiationFacade(cls)?.let { it to cls } }
+            .mapNotNull { cls ->
+                instantiationFacade(cls) { unbound["${cls.type}"] = it }?.let { it to cls }
+            }
             .groupBy { (facade, _) -> facade.base }.values
             .partition { sameBase -> sameBase.distinctBy { (facade, _) -> facade.arity }.size == 1 }
         droppedFacades = mixed.associate { sameBase ->
@@ -1083,6 +1103,7 @@ class KotlinWriter(
             sameBase.first().first.base to "template facade dropped: named at arities " +
                 "$arities (${specs.joinToString()}); a Kotlin interface has one arity"
         }
+        unboundFacadeArgs = unbound
         val facades = oneArity.map { it.first().first }.sortedBy { it.base }
         val yielding = facades.filterNot { claimedStems.add(stemOf(it.pkg, it.base)) }
         return facades.associateBy({ it.base }) {

@@ -16,6 +16,7 @@
 package com.monkopedia.krapper.generator.codegen
 
 import com.monkopedia.krapper.ReferencePolicy
+import com.monkopedia.krapper.Severity
 import com.monkopedia.krapper.generator.DropPhase
 import com.monkopedia.krapper.generator.builders.CodeGenerationPolicy
 import com.monkopedia.krapper.generator.builders.CppCodeBuilder
@@ -28,6 +29,25 @@ import com.monkopedia.krapper.generator.resolvedmodel.ResolvedMethod
 import com.monkopedia.krapper.generator.resolvedmodel.recursiveSequence
 import com.monkopedia.krapper.generator.resolvedmodel.type.ResolvedCppType
 import com.monkopedia.krapper.generator.resolvedmodel.type.ResolvedKotlinType
+
+/**
+ * Ledgers the facades this, the final round's writer, left out: a base at two arities (#422), an
+ * instantiation over an argument of no Kotlin type (#433). Such an argument that is itself a
+ * drop is INFO: its own row says what to act on, and this one is its consequence.
+ */
+private fun KotlinWriter.ledgerDroppedFacades() {
+    for ((base, reason) in droppedFacades) dropLedger.record(base, reason, DropPhase.GENERATE)
+    val droppedSymbols = dropLedger.drops.mapTo(mutableSetOf()) { it.symbol }
+    for ((spec, arg) in unboundFacadeArgs) {
+        dropLedger.record(
+            spec,
+            "template facade dropped: argument $arg is neither a supported primitive nor a " +
+                "generated binding",
+            DropPhase.GENERATE,
+            severity = if (arg in droppedSymbols) Severity.INFO else Severity.WARNING
+        )
+    }
+}
 
 /** What [generateBindings] emitted: the `.h` and `.cc` text, and the model all writers used. */
 class GeneratedBindings(val header: String, val wrapper: String, val emitted: List<ResolvedElement>)
@@ -103,9 +123,7 @@ suspend fun generateBindings(
         if (failures.failed.isEmpty()) {
             val bindings = GeneratedBindings(header, wrapper, model)
             val failure = compile(bindings) ?: return bindings.also {
-                for ((base, reason) in kotlinWriter.droppedFacades) {
-                    dropLedger.record(base, reason, DropPhase.GENERATE)
-                }
+                kotlinWriter.ledgerDroppedFacades()
             }
             if (++failedCompiles > maxFailedCompiles) {
                 failure.raise(
