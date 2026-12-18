@@ -71,7 +71,6 @@ import com.monkopedia.krapper.generator.model.parentClass
 import com.monkopedia.krapper.generator.model.type.WrappedTemplateRef
 import com.monkopedia.krapper.generator.model.type.WrappedTemplateType
 import com.monkopedia.krapper.generator.model.type.WrappedType
-import com.monkopedia.krapper.generator.model.type.WrappedType.Companion.UNRESOLVABLE
 import com.monkopedia.krapper.generator.model.type.WrappedType.Companion.pointerTo
 import com.monkopedia.krapper.generator.resolvedmodel.MethodType.STATIC
 import com.monkopedia.krapper.generator.resolvedmodel.ResolvedClass
@@ -538,7 +537,7 @@ class ParsedResolver(val tu: WrappedTU) : Resolver {
     //     scan ANDs in is evaluated at QUERY time on the (small) candidate list, NOT frozen at build
     //     time: `isNotEmpty()` reflects the class's live children, and although the resolve loop can
     //     mutate a class's children (modifyMethodsIfNeeded adds a default ctor + sizeOf/alignOf;
-    //     dropConstOverloadDuplicates / hasHiddenDelete remove members), evaluating it lazily makes
+    //     resolveDuplicates / hasHiddenDelete remove members), evaluating it lazily makes
     //     the index observe the exact same value the live `filterRecursive` scan would have. (In
     //     practice the synthetic additions are excluded by `calculateNotEmpty`, so emptiness is
     //     stable, but querying live keeps us correct without relying on that.)
@@ -741,7 +740,6 @@ suspend fun WrappedTemplate.typedAs(
     outputClass.metadata = metadata.copy()
     outputClass.parent = parent
     outputClass.addAllChildren(children.map { it.cloneRecursive() })
-    removeDuplicateMethods(outputClass)
     dropMistypedInitializerListMembers(outputClass, fullyQualified)
     rewritePairSecondReturns(outputClass, fullyQualified)
     rewriteViewReturns(outputClass)
@@ -994,49 +992,6 @@ internal suspend fun rewriteUniquePtrReturns(element: WrappedElement) =
         )
         rewritten
     }
-
-fun removeDuplicateMethods(element: WrappedElement) {
-    if (element is WrappedClass) {
-        val signaturesSeen = mutableSetOf<String>()
-        for (child in element.children.filterIsInstance<WrappedMethod>()) {
-            val signature = child.generateSignatureString()
-            // A signature spelling an unmodelable type (`f(T&&)` and `f(initializer_list<T>)`
-            // both read `f(unresolveable)`) names no one declaration: each goes on to resolve,
-            // which drops it with its own reason (#427).
-            if (UNRESOLVABLE.toString() in signature) continue
-            if (!signaturesSeen.add(signature)) {
-                // #427: an exact duplicate; the copy kept binds it, so the row is INFO. Named
-                // by type, as a specialization's own name is its template's (#419).
-                dropLedger.record(
-                    "${element.type}::${child.name}",
-                    "Duplicates an identical declaration (kept the first)",
-                    DropPhase.DEDUP,
-                    child.sourceLocation,
-                    severity = Severity.INFO
-                )
-                element.removeChild(child)
-            }
-        }
-    }
-    for (child in element.children) {
-        removeDuplicateMethods(child)
-    }
-}
-
-// The signature is exact: `this`-constness and argument types as declared. A const/non-const
-// pair reaches T1.5 `dropConstOverloadDuplicates`, which keeps the const half and ledgers it
-// (#421); `f(T&)` / `f(const T&)` are distinct overloads and both bind, as on a plain class (#427).
-private fun WrappedMethod.generateSignatureString(): String = buildString {
-    append(methodType.ordinal)
-    append('#')
-    append(name)
-    if (isConst) append(" const")
-    append(',')
-    for (argument in args) {
-        append(argument.type.toString())
-        append(',')
-    }
-}
 
 private val WrappedType.maybeUnconst: WrappedType
     get() = if (isConst) unconst else this

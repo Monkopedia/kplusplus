@@ -249,6 +249,32 @@ class SkipNotCrashResolveTest {
         }
     }
 
+    // #428: the const half is kept only if it resolves. When it cannot, the non-const half
+    // binds instead, and no DEDUP row claims a const half was kept. The resolvable case is the
+    // control: the const half (returning `long`) binds, and the non-const one is ledgered.
+    @Test
+    fun const_half_that_fails_to_resolve_falls_back_to_the_non_const_half() {
+        for ((constReturn, keptReturn) in listOf("long" to "long", "Skip::Missing" to "int")) {
+            val (tu, _) = classInTu("Accessor") {
+                addChild(method("get", intType()))
+                addChild(method("get", WrappedType(constReturn), isConst = true))
+            }
+            val gets = resolve(tu).single { it.name == "Accessor" }.children
+                .filterIsInstance<ResolvedMethod>().filter { it.name.trimStart('_') == "get" }
+
+            assertEquals(
+                listOf(keptReturn),
+                gets.map { it.returnType.toString() },
+                "const half returns $constReturn: ${testRun.drops.drops}"
+            )
+            assertEquals(
+                if (constReturn == "long") listOf("Skip::Accessor::get") else emptyList(),
+                dedupRows().map { it.symbol },
+                "const half returns $constReturn: ${testRun.drops.drops}"
+            )
+        }
+    }
+
     /** Resolve `Skip::Box<int>`, instantiated from a template `Box<T>` that [build] fills. */
     private fun resolveBoxOfInt(
         build: WrappedTemplate.(t: WrappedTemplateRef) -> Unit
@@ -326,6 +352,24 @@ class SkipNotCrashResolveTest {
         val row = dedupRows().single()
         assertEquals("Skip::Box<int>::put", row.symbol)
         assertEquals(Severity.INFO, row.severity)
+    }
+
+    // #428: the first exact copy is kept only if it resolves. When it cannot, the next copy
+    // binds, and no DEDUP row claims the first was kept.
+    @Test
+    fun instantiated_exact_duplicate_that_fails_to_resolve_falls_back_to_the_next_copy() {
+        val box = resolveBoxOfInt { t ->
+            for (returnType in listOf(WrappedType("Skip::Missing"), WrappedType.VOID)) {
+                addChild(method("put", returnType).also { it.addChild(WrappedArgument("v", t)) })
+            }
+        }
+
+        assertEquals(listOf("put"), box.methodNames().filter { it == "put" || it == "_put" })
+        assertEquals(emptyList<DropRecord>(), dedupRows())
+        assertTrue(
+            testRun.drops.drops.any { it.phase == DropPhase.RESOLVE && "put" in it.symbol },
+            "the first copy must have been tried and failed: ${testRun.drops.drops}"
+        )
     }
 
     // #427: two overloads the model cannot spell (`f(T&&)`, `f(initializer_list<T>)`) both read

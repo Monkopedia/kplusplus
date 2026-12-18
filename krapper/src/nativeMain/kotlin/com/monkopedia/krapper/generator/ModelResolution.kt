@@ -258,57 +258,67 @@ private suspend fun WrappedClass.resolveClass(resolverContext: ResolveContext): 
             )
         }
     ).also {
-        it.addAllChildren(
-            children.toList().mapNotNull { child ->
-                if (isAbstract && child is WrappedConstructor) {
-                    null
-                } else {
-                    child.resolve(resolverContext + this)
-                }
-            }
-        )
+        it.addAllChildren(resolveMembers(resolverContext + this))
     }
 }
 
-// T1.5: a class that declares BOTH a `const` and a non-`const` overload of the
-// same accessor (e.g. `T& at(int)` and `const T& at(int) const`) produces two
-// wrappers differing only in this-constness. They share the same name and the same
-// non-`this` parameter signature, so they are the read-only/mutable halves of ONE
-// logical accessor — not genuinely distinct overloads. Binding both yields a
-// redundant second wrapper (uniquified to `_at`) over the same call. Drop the
-// non-`const` one and keep the `const` overload: read-only is the safe choice (it
-// can't mutate the receiver, and `const`-qualifying the `this` call always
-// compiles), and a single binding avoids the duplicate. Only fires when the names
-// AND the full parameter-type lists match AND exactly one of the pair is `const`;
-// overloads that differ in parameters (genuinely distinct) are untouched.
-//
-// #196: this drop is structurally expected by construction — it fires only when the class
-// itself declares both halves of a const/non-const pair, and the const half is always kept,
-// so there is never a missing binding to act on. INFO, not WARNING (see [DropRecord]).
-private fun WrappedClass.dropConstOverloadDuplicates() {
-    val methods = children.filterIsInstance<WrappedMethod>()
-        .filter { it !is WrappedConstructor && it !is WrappedDestructor }
-    val signature = { m: WrappedMethod -> m.name to m.args.map { it.type.toString() } }
-    methods.groupBy(signature).values.forEach { overloads ->
-        if (overloads.size != 2) return@forEach
-        val constOverload = overloads.singleOrNull { it.isConst } ?: return@forEach
-        val nonConst = overloads.single { it !== constOverload }
-        if (nonConst.isConst) return@forEach
-        // #408: named by type, as notifyFailed names a class: a specialization's own name is
-        // its template's, and a bare name drops the namespace.
-        dropLedger.record(
-            "$type::${nonConst.name}",
-            "Non-const overload duplicates a const overload (kept the const half)",
-            DropPhase.DEDUP,
-            nonConst.sourceLocation,
-            severity = Severity.INFO
-        )
-        removeChild(nonConst)
+private suspend fun WrappedClass.resolveMembers(context: ResolveContext): List<ResolvedElement> {
+    val members = children.filterNot { isAbstract && it is WrappedConstructor }
+    val duplicates = members.filterIsInstance<WrappedMethod>()
+        .groupBy { m -> Triple(m.methodType, m.name, m.args.map { it.type.toString() }) }
+        .values.filter { it.size > 1 }
+        .flatMap { copies -> copies.map { it to copies } }
+        .toMap()
+    val kept = mutableMapOf<WrappedMethod, ResolvedElement>()
+    return members.mapNotNull { member ->
+        val copies = duplicates[member] ?: return@mapNotNull member.resolve(context)
+        if (copies.first() === member) resolveDuplicates(copies, context)?.let { kept += it }
+        kept[member]
     }
+}
+
+// Duplicates: methods sharing a name and parameter types bind once, not as `f` and `_f`. An
+// instantiation can repeat a declaration exactly (#427). T1.5: a class that declares both
+// `T& at(int)` and `const T& at(int) const` declares the mutable and read-only halves of one
+// accessor. The const half is preferred: CppWriter calls through a non-const `thiz_cast`
+// either way, so C++ still picks the non-const overload, and the choice only sets the declared
+// C return type, read-only. Overloads that differ in parameters are distinct and untouched.
+//
+// #428: the copy kept is the first, const halves first, that RESOLVES. Choosing it beforehand
+// ledgered "kept" for a copy that then failed (`vector<int>::begin`). A copy that fails is
+// ledgered by its RESOLVE row; one never tried, because an earlier copy bound, by a DEDUP row
+// at INFO, since the binding it duplicates exists (#196). If none binds, every copy's RESOLVE
+// row says why and nothing is removed.
+private suspend fun WrappedClass.resolveDuplicates(
+    copies: List<WrappedMethod>,
+    context: ResolveContext
+): Pair<WrappedMethod, ResolvedElement>? {
+    val ordered = copies.sortedByDescending { it.isConst }
+    for ((index, copy) in ordered.withIndex()) {
+        val resolved = copy.resolve(context) ?: continue
+        for (other in ordered.drop(index + 1)) {
+            // #408: named by type, as notifyFailed names a class: a specialization's own name
+            // is its template's, and a bare name drops the namespace.
+            dropLedger.record(
+                "$type::${other.name}",
+                if (other.isConst == copy.isConst) {
+                    "Duplicates an identical declaration (kept the first that binds)"
+                } else {
+                    "Non-const overload duplicates a const overload (kept the const half)"
+                },
+                DropPhase.DEDUP,
+                other.sourceLocation,
+                severity = Severity.INFO
+            )
+        }
+        // Settled: a later resolve of this shared class sees only the copy kept.
+        copies.filter { it !== copy }.forEach(::removeChild)
+        return copy to resolved
+    }
+    return null
 }
 
 private fun WrappedClass.modifyMethodsIfNeeded(baseClasses: List<WrappedClass>) {
-    dropConstOverloadDuplicates()
     if (!metadata.hasConstructor && children.any { it is WrappedConstructor }) {
         metadata.hasConstructor = true
     }
