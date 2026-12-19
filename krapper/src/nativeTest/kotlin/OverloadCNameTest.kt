@@ -19,6 +19,7 @@ import com.monkopedia.krapper.ReferencePolicy
 import com.monkopedia.krapper.generator.model.MethodType
 import com.monkopedia.krapper.generator.model.WrappedArgument
 import com.monkopedia.krapper.generator.model.WrappedClass
+import com.monkopedia.krapper.generator.model.WrappedConstructor
 import com.monkopedia.krapper.generator.model.WrappedMethod
 import com.monkopedia.krapper.generator.model.WrappedNamespace
 import com.monkopedia.krapper.generator.model.WrappedTU
@@ -37,47 +38,64 @@ import kotlinx.coroutines.runBlocking
 class OverloadCNameTest {
 
     /** The C names of `Ns::Box<int>::insert`, whose template `Box<T>` declares [inserts]. */
-    private fun insertCNames(vararg inserts: (WrappedTemplateRef) -> WrappedType): List<String> =
-        runBlocking {
-            val tu = WrappedTU()
-            val ns = WrappedNamespace("Ns").also {
-                tu.addChild(it)
-                it.parent = tu
-            }
-            val param = WrappedTemplateParam("T", "T")
-            WrappedTemplate("Box").also { template ->
-                ns.addChild(template)
-                template.parent = ns
-                template.addChild(param)
-                for (argType in inserts) {
-                    template.addChild(
-                        WrappedMethod("insert", WrappedType.VOID, MethodType.METHOD).also {
-                            it.addChild(
-                                WrappedArgument("v", argType(WrappedTemplateRef(param.usr)))
-                            )
-                        }
-                    )
-                }
-            }
-            WrappedClass("User").also { user ->
-                ns.addChild(user)
-                user.parent = ns
-                val box = WrappedTemplateType(WrappedType("Ns::Box"), listOf(WrappedType("int")))
-                user.addChild(
-                    WrappedMethod("box", WrappedType.pointerTo(box), MethodType.METHOD)
+    private fun insertCNames(vararg inserts: (WrappedTemplateRef) -> WrappedType) =
+        boxCNames("Ns_Box_int_insert", inserts.toList()) {
+            WrappedMethod("insert", WrappedType.VOID, MethodType.METHOD)
+        }
+
+    /** The C names of `Ns::Box<int>`'s constructors, from a `Box<T>` declaring [ctors]. */
+    private fun constructorCNames(vararg ctors: (WrappedTemplateRef) -> WrappedType) =
+        boxCNames("Ns_Box_int_new", ctors.toList()) {
+            WrappedConstructor("Box", WrappedType.VOID, false, false)
+        }
+
+    /**
+     * The C names starting [prefix] on `Ns::Box<int>`, whose template `Box<T>` declares
+     * `size()` and one [member] for each of [argTypes], taking that one argument.
+     */
+    private fun boxCNames(
+        prefix: String,
+        argTypes: List<(WrappedTemplateRef) -> WrappedType>,
+        member: () -> WrappedMethod
+    ): List<String> = runBlocking {
+        val tu = WrappedTU()
+        val ns = WrappedNamespace("Ns").also {
+            tu.addChild(it)
+            it.parent = tu
+        }
+        val param = WrappedTemplateParam("T", "T")
+        WrappedTemplate("Box").also { template ->
+            ns.addChild(template)
+            template.parent = ns
+            template.addChild(param)
+            // A class with only constructors would be empty and go unbound.
+            template.addChild(WrappedMethod("size", WrappedType("int"), MethodType.METHOD))
+            for (argType in argTypes) {
+                template.addChild(
+                    member().also {
+                        it.addChild(WrappedArgument("v", argType(WrappedTemplateRef(param.usr))))
+                    }
                 )
             }
-            KrapperRun.using(KrapperRun(GenerationContext())) {
-                val resolver = ParsedResolver(tu)
-                resolver.findClasses { defaultFilter() }
-                    .resolveAll(resolver, ReferencePolicy.INCLUDE_MISSING)
-                    .filterIsInstance<ResolvedClass>()
-                    .single { it.type.typeString == "Ns::Box<int>" }
-                    .children.filterIsInstance<ResolvedMethod>()
-                    .filter { it.name == "insert" }
-                    .map { it.uniqueCName!! }
-            }
         }
+        WrappedClass("User").also { user ->
+            ns.addChild(user)
+            user.parent = ns
+            val box = WrappedTemplateType(WrappedType("Ns::Box"), listOf(WrappedType("int")))
+            user.addChild(WrappedMethod("box", WrappedType.pointerTo(box), MethodType.METHOD))
+        }
+        val run = KrapperRun(GenerationContext())
+        KrapperRun.using(run) {
+            val resolver = ParsedResolver(tu)
+            resolver.findClasses { defaultFilter() }
+                .resolveAll(resolver, ReferencePolicy.INCLUDE_MISSING)
+                .filterIsInstance<ResolvedClass>()
+                .singleOrNull { it.type.typeString == "Ns::Box<int>" }
+                .let { it ?: error("Ns::Box<int> did not resolve: ${run.drops.drops}") }
+                .children.filterIsInstance<ResolvedMethod>()
+                .mapNotNull { method -> method.uniqueCName?.takeIf { it.startsWith(prefix) } }
+        }
+    }
 
     // The first-declared overload fails on its argument. It must not hold the base name the
     // overload that binds would otherwise carry suffixed.
@@ -100,5 +118,17 @@ class OverloadCNameTest {
         )
 
         assertEquals(listOf("Ns_Box_int_insert", "Ns_Box_int_insert__const_int_and"), names)
+    }
+
+    // The same for a constructor: the first-declared one fails on its argument, so the one
+    // that binds is the bare `_new`.
+    @Test
+    fun constructor_that_fails_does_not_claim_the_base_name() {
+        val names = constructorCNames(
+            { WrappedType("Ns::Missing") },
+            { t -> WrappedType.referenceTo(WrappedType.const(t)) }
+        )
+
+        assertEquals(listOf("Ns_Box_int_new"), names)
     }
 }
