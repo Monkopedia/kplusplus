@@ -32,6 +32,7 @@ import com.monkopedia.krapper.generator.model.WrappedNamespace
 import com.monkopedia.krapper.generator.model.WrappedTU
 import com.monkopedia.krapper.generator.model.WrappedTemplate
 import com.monkopedia.krapper.generator.model.WrappedTemplateParam
+import com.monkopedia.krapper.generator.model.WrappedTypedef
 import com.monkopedia.krapper.generator.model.type.WrappedTemplateRef
 import com.monkopedia.krapper.generator.model.type.WrappedTemplateType
 import com.monkopedia.krapper.generator.model.type.WrappedType
@@ -386,6 +387,51 @@ class SkipNotCrashResolveTest {
             2,
             testRun.drops.drops.count { it.phase == DropPhase.RESOLVE && "take" in it.symbol },
             "${testRun.drops.drops}"
+        )
+    }
+
+    // #435: on a key->value map whose value_type libclang collapsed to a bare template
+    // parameter, the initializer_list members are dropped before resolve. Each drop is
+    // ledgered, named by the specialization's type, at WARNING: the real member is bindable.
+    @Test
+    fun mistyped_initializer_list_members_are_ledgered() {
+        val (tu, _) = classInTu("User") {
+            val map = WrappedTemplateType(WrappedType("Skip::Map"), listOf(intType(), intType()))
+            addChild(method("map", WrappedType.pointerTo(map)))
+        }
+        val ns = tu.children.single() as WrappedNamespace
+        WrappedTemplate("Map").also { template ->
+            ns.addChild(template)
+            template.parent = ns
+            val (k, v) = listOf("K", "V").map { name ->
+                WrappedTemplateParam(name, name).also { template.addChild(it) }
+            }
+            template.addChild(WrappedTypedef("key_type", WrappedTemplateRef(k.usr)))
+            template.addChild(WrappedTypedef("mapped_type", WrappedTemplateRef(v.usr)))
+            val list = WrappedTemplateType(
+                WrappedType("std::initializer_list"),
+                listOf(WrappedTemplateRef(v.usr))
+            )
+            template.addChild(
+                WrappedConstructor("Map", WrappedType("Skip::Map"), false, false)
+                    .also { it.addChild(WrappedArgument("l", list)) }
+            )
+            template.addChild(voidMethod("insert", list))
+        }
+
+        resolve(tu, ReferencePolicy.INCLUDE_MISSING)
+
+        val memberRows = testRun.drops.drops.filter {
+            it.symbol.endsWith("::Map") || it.symbol.endsWith("::insert")
+        }
+        assertEquals(
+            listOf("Skip::Map<int, int>::Map", "Skip::Map<int, int>::insert"),
+            memberRows.map { it.symbol },
+            "${testRun.drops.drops}"
+        )
+        assertTrue(
+            memberRows.all { it.severity == Severity.WARNING && "value_type" in it.reason },
+            "$memberRows"
         )
     }
 

@@ -740,7 +740,7 @@ suspend fun WrappedTemplate.typedAs(
     outputClass.metadata = metadata.copy()
     outputClass.parent = parent
     outputClass.addAllChildren(children.map { it.cloneRecursive() })
-    dropMistypedInitializerListMembers(outputClass, fullyQualified)
+    dropMistypedInitializerListMembers(outputClass)
     rewritePairSecondReturns(outputClass, fullyQualified)
     rewriteViewReturns(outputClass)
     dropValueEqualityIfElementLacksEquals(outputClass, templateSpec, baseContext, fullyQualified)
@@ -774,31 +774,32 @@ suspend fun WrappedTemplate.typedAs(
  * element (`std::vector<T>`, `std::unordered_set<T>`) — keep their valid
  * initializer_list members.
  */
-private suspend fun dropMistypedInitializerListMembers(
-    element: WrappedElement,
-    fullyQualified: String
-) = rewriteMethods(element) { owner, method ->
-    if (owner !is WrappedClass) return@rewriteMethods method
-    val typedefNames = owner.children
-        .filterIsInstance<WrappedTypedef>()
-        .map { it.name }
-        .toSet()
-    val isKeyValueMap = "key_type" in typedefNames && "mapped_type" in typedefNames
-    if (!isKeyValueMap) return@rewriteMethods method
-    val hasBareTemplateInitializerList = method.args.any { arg ->
-        val type = arg.type.maybeUnconst.maybeUnreferenced
-        type is WrappedTemplateType &&
-            type.baseType.toString() == "std::initializer_list" &&
-            type.templateArgs.singleOrNull() is WrappedTemplateRef
+private suspend fun dropMistypedInitializerListMembers(element: WrappedElement) =
+    rewriteMethods(element) { owner, method ->
+        if (owner !is WrappedClass) return@rewriteMethods method
+        val typedefNames = owner.children
+            .filterIsInstance<WrappedTypedef>()
+            .map { it.name }
+            .toSet()
+        val isKeyValueMap = "key_type" in typedefNames && "mapped_type" in typedefNames
+        if (!isKeyValueMap) return@rewriteMethods method
+        val hasBareTemplateInitializerList = method.args.any { arg ->
+            val type = arg.type.maybeUnconst.maybeUnreferenced
+            type is WrappedTemplateType &&
+                type.baseType.toString() == "std::initializer_list" &&
+                type.templateArgs.singleOrNull() is WrappedTemplateRef
+        }
+        if (!hasBareTemplateInitializerList) return@rewriteMethods method
+        // #435: WARNING, not INFO. The real signature is bindable; only our model of it is wrong.
+        dropLedger.record(
+            "${owner.type}::${method.name}",
+            "initializer_list member takes initializer_list<value_type>, which is bindable, but " +
+                "libclang collapsed value_type to a bare template parameter of this key->value map",
+            DropPhase.RESOLVE,
+            method.sourceLocation
+        )
+        null
     }
-    if (!hasBareTemplateInitializerList) return@rewriteMethods method
-    Log.i(
-        "Dropping mistyped initializer_list member ${method.name} on " +
-            "$fullyQualified (libclang collapsed value_type to a bare " +
-            "template parameter)"
-    )
-    null
-}
 
 /**
  * Shared method-rewrite walker for the structurally-identical recursive passes below
