@@ -194,7 +194,7 @@ kplusplus {
         // `--noncopyable-determinism` guard). The un-instantiability is body-only, invisible
         // to copy-constructibility AST queries, so the front-end can't auto-suppress them;
         // drop both here by uniqueCName (`op_assign` is the libclang-era name, still valid).
-        removeMethod("v8_Persistent_v8_Value_new__const_v8_Persistent_and")
+        removeMethod("v8_Persistent_v8_Value_new__const_v8_Persistent_v8_Value_and")
         removeMethod("v8_Persistent_v8_Value_op_assign")
         removeMethod(
             "v8_platform_tracing_TraceWriter_create_system_instrumentation_trace_writer"

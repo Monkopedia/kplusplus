@@ -1457,7 +1457,7 @@ class KotlinWriter(
         val result = LinkedHashMap<String, BaseInterface>()
         for (typeString in baseTypeStrings) {
             val baseCls = currentClasses[typeString] ?: continue
-            val kotlinName = baseCls.type.kotlinType.plainName
+            val kotlinName = baseCls.type.kotlinType.plainDeclaredName
             val pkg = baseCls.type.kotlinType.pkg
             val interfaceName = claimName(pkg, kotlinName + "Api")
             val interfaceFqType = if (pkg.isEmpty()) interfaceName else "$pkg.$interfaceName"
