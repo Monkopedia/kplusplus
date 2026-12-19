@@ -21,10 +21,13 @@ import com.monkopedia.krapper.generator.model.WrappedElement
 import com.monkopedia.krapper.generator.model.WrappedField
 import com.monkopedia.krapper.generator.model.WrappedMethod
 import com.monkopedia.krapper.generator.model.WrappedNamespace
+import com.monkopedia.krapper.generator.resolvedmodel.ResolvedArgument
 
 interface Namer {
     val cName: String
-    val WrappedMethod.uniqueCName: String
+
+    /** Claims a name for this method, once it binds with [params] (#434). */
+    fun WrappedMethod.uniqueCName(params: List<ResolvedArgument>): String
     val WrappedField.uniqueCGetter: String
     val WrappedField.uniqueCSetter: String
 
@@ -35,8 +38,8 @@ class NameHandler {
     object Empty : Namer {
         override val cName: String
             get() = throw NotImplementedError("Root naming unavailable")
-        override val WrappedMethod.uniqueCName: String
-            get() = throw NotImplementedError("Root naming unavailable")
+        override fun WrappedMethod.uniqueCName(params: List<ResolvedArgument>): String =
+            throw NotImplementedError("Root naming unavailable")
         override val WrappedField.uniqueCGetter: String
             get() = throw NotImplementedError("Root naming unavailable")
         override val WrappedField.uniqueCSetter: String
@@ -71,8 +74,8 @@ class NameHandler {
     private inner class NamerImpl(override val cName: String) : Namer {
         private val nameLookup = mutableMapOf<Any, String>()
 
-        override val WrappedMethod.uniqueCName: String
-            get() = name(this) {
+        override fun WrappedMethod.uniqueCName(params: List<ResolvedArgument>): String =
+            name(this) {
                 val base = when (methodType) {
                     MethodType.CONSTRUCTOR -> cName + "_new"
 
@@ -94,16 +97,24 @@ class NameHandler {
                                 .cleanupName()
                             )
                 }
-                uniqueOverloadName(base, this)
+                uniqueOverloadName(base, this, params)
             }
 
         // First claimant keeps the base name; later overloads of it get an
         // order-independent `__<argtypes>` suffix from their own signature (same
         // convention as KotlinWriter.constructorFactoryName). Falls back to the
-        // `_`-prefix uniquifier on the rare collision after typing.
-        private fun uniqueOverloadName(base: String, method: WrappedMethod): String {
+        // `_`-prefix uniquifier on the rare collision after typing. The suffix spells the
+        // bound types, so a specialization's reads `const_int_and`, not its template's
+        // `const_template_T_and` (#434).
+        private fun uniqueOverloadName(
+            base: String,
+            method: WrappedMethod,
+            params: List<ResolvedArgument>
+        ): String {
             if (allNames.add(base)) return base
-            val suffix = method.args.joinToString("_") { "${it.type}" }.cleanupName()
+            val suffix = method.args.zip(params) { arg, param ->
+                param.type.typeString + if (arg.type.isReference) "&" else ""
+            }.joinToString("_").cleanupName()
             return uniqueNameFor(if (suffix.isEmpty()) base else "${base}__$suffix")
         }
 

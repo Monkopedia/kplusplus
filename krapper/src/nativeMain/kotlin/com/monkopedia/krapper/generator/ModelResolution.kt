@@ -510,19 +510,21 @@ private suspend fun WrappedConstructor.resolveConstructor(
         null,
         "Constructor missing parent ${parentClass?.type}"
     )
+    val resolvedType = resolverContext.resolve(pointedType) ?: return resolverContext.notifyFailed(
+        this@resolveConstructor,
+        pointedType,
+        "Parent class resolve"
+    )
+    // #434: the C name is claimed only once the arguments bind.
+    val params = resolveArguments(resolverContext) ?: return null
+    val postArgs = postArgs(resolverContext) ?: return null
     return ResolvedConstructor(
         name,
-        resolverContext.resolve(pointedType) ?: return resolverContext.notifyFailed(
-            this@resolveConstructor,
-            pointedType,
-            "Parent class resolve"
-        ),
+        resolvedType,
         isCopyConstructor,
         isDefaultConstructor,
-        uniqueCName,
-        thizArg(resolverContext) +
-            (resolveArguments(resolverContext) ?: return null) +
-            (postArgs(resolverContext) ?: return null),
+        uniqueCName(params),
+        thizArg(resolverContext) + params + postArgs,
         allocationStyle
     ).also {
         it.addAllChildren(children.mapNotNull { it.resolve(resolverContext) })
@@ -539,7 +541,7 @@ private suspend fun WrappedDestructor.resolveDestructor(
             returnType,
             "Destructor return type"
         ),
-        uniqueCName,
+        uniqueCName(emptyList()),
         listOf(createThisArg(resolverContext) ?: return null)
     ).also {
         it.isVirtual = isVirtual
@@ -660,14 +662,16 @@ private suspend fun WrappedMethod.resolvePlainMethod(
                     )
         )
     }
+    // #434: the C name is claimed only once the arguments bind.
+    val thiz = thizArg(resolverContext) ?: return null
+    val params = resolveArguments(resolverContext) ?: return null
     return ResolvedMethod(
         name,
         resolvedReturnType,
         methodType,
-        uniqueCName,
+        uniqueCName(params),
         Operator.from(this@resolvePlainMethod)?.resolvedOperator,
-        (thizArg(resolverContext) ?: return null) +
-            (resolveArguments(resolverContext) ?: return null),
+        thiz + params,
         returnStyle,
         argCastNeedsPointer,
         qualified
