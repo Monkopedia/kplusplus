@@ -125,6 +125,8 @@ class AliasTemplateBaseTest {
             val index = File(out, BindingIndex.FILE_NAME).readText()
             File(out, "src").listFiles().associate { it.name to it.readText() } to
                 Json.decodeFromString(BindingIndex.serializer(), index).drops
+                    // Every template here is namespaced, so has no facade (#438): not a drop.
+                    .filterNot { it.message.startsWith("template facade dropped: namespaced") }
                     .map { "${it.symbol}: ${it.message}" }
         } finally {
             dir.rmR()
