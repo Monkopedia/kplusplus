@@ -712,7 +712,8 @@ private class ModelBuilder(
                     param.getNameAsString() ?: continue,
                     // The identity the dependent-T WrappedTemplateRef keys back to
                     // (TypeBuilder's TemplateTypeParmType branch reads the same decl).
-                    Decl(param.ptr).cppUsr()
+                    Decl(param.ptr).cppUsr(),
+                    Decl(param.ptr).isParameterPack()
                 )
             )
             // defaultType capture (#46 Phase D): the model derives defaultType from the

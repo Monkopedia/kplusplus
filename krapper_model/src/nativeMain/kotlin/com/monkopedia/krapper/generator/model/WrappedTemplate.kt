@@ -105,7 +105,9 @@ class WrappedTemplate(val name: String) : WrappedElement() {
  */
 data class TemplateSpecialization(val pattern: WrappedTemplate?, val args: List<WrappedType>)
 
-class WrappedTemplateParam(val name: String, val usr: String) : WrappedElement() {
+// [isPack]: a parameter pack (`class... Ts`), which a pack expansion repeats per element (#423).
+class WrappedTemplateParam(val name: String, val usr: String, val isPack: Boolean = false) :
+    WrappedElement() {
     val defaultType: WrappedType?
         get() {
             if (children.isEmpty()) return null
@@ -115,7 +117,7 @@ class WrappedTemplateParam(val name: String, val usr: String) : WrappedElement()
         }
     val otherParams = mutableListOf<WrappedTemplateParam>()
 
-    override fun cloneImpl(): WrappedTemplateParam = WrappedTemplateParam(name, usr).also {
+    override fun cloneImpl(): WrappedTemplateParam = WrappedTemplateParam(name, usr, isPack).also {
         it.addAllChildren(children)
         it.parent = parent
     }

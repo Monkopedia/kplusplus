@@ -39,6 +39,7 @@ import com.monkopedia.krapper.generator.model.type.WrappedTemplateType
 import com.monkopedia.krapper.generator.model.type.WrappedType
 import com.monkopedia.krapper.generator.model.type.WrappedType.Companion.UNRESOLVABLE
 import com.monkopedia.krapper.generator.model.type.WrappedType.Companion.const
+import com.monkopedia.krapper.generator.model.type.WrappedType.Companion.packExpansionOf
 import com.monkopedia.krapper.generator.model.type.WrappedType.Companion.pointerTo
 import com.monkopedia.krapper.generator.model.type.WrappedType.Companion.referenceTo
 import com.monkopedia.krapper.generator.model.type.WrappedTypeReference
@@ -46,6 +47,7 @@ import com.monkopedia.krapper.generator.model.type.WrappedTypename
 import kotlinx.cinterop.MemScope
 import kotlinx.cinterop.memScoped
 import kppbridge.numTemplateArgs
+import kppbridge.packExpansionPattern
 import kppbridge.qualifiedName
 import kppbridge.templateArgAsType
 import kppbridge.templateBaseName
@@ -249,7 +251,15 @@ fun buildWrappedType(type: QualType): WrappedType {
         }
         val args = (0u until templateArgCount.toUInt()).map { i ->
             val arg = templateArgAsType(type, i)
-            if (arg.typePtr() == null) UNRESOLVABLE else buildWrappedType(arg)
+            if (arg.typePtr() == null) return@map UNRESOLVABLE
+            // #423: a pack expansion (`Pk<Ts *...>` in a template's own members) keeps its
+            // pattern, for the instantiation to repeat per element.
+            val pattern = packExpansionPattern(arg)
+            if (pattern.typePtr() != null) {
+                packExpansionOf(buildWrappedType(pattern))
+            } else {
+                buildWrappedType(arg)
+            }
         }
         return WrappedTemplateType(WrappedTypeReference(baseName), args).reportedFor(type)
             .maybeConst(isConst)

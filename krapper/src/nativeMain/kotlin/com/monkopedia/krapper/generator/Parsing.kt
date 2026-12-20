@@ -68,9 +68,13 @@ import com.monkopedia.krapper.generator.model.filterRecursive
 import com.monkopedia.krapper.generator.model.forEachRecursive
 import com.monkopedia.krapper.generator.model.freeFunctionQualifiedName
 import com.monkopedia.krapper.generator.model.parentClass
+import com.monkopedia.krapper.generator.model.type.WrappedModifiedType
+import com.monkopedia.krapper.generator.model.type.WrappedPrefixedType
 import com.monkopedia.krapper.generator.model.type.WrappedTemplateRef
 import com.monkopedia.krapper.generator.model.type.WrappedTemplateType
 import com.monkopedia.krapper.generator.model.type.WrappedType
+import com.monkopedia.krapper.generator.model.type.WrappedType.Companion.PACK_EXPANSION
+import com.monkopedia.krapper.generator.model.type.WrappedType.Companion.UNRESOLVABLE
 import com.monkopedia.krapper.generator.model.type.WrappedType.Companion.pointerTo
 import com.monkopedia.krapper.generator.resolvedmodel.MethodType.STATIC
 import com.monkopedia.krapper.generator.resolvedmodel.ResolvedClass
@@ -696,7 +700,17 @@ suspend fun WrappedTemplate.typedAs(
             mapping[extra.usr] = mappedType
         }
     }
-    val mapper: TypeMapping = { type, context ->
+    // #423: a trailing parameter pack's elements, which a member's pack expansion repeats over.
+    val pack = templates.lastOrNull()?.takeIf { it.isPack }
+    val packKeys = pack?.let { (it.otherParams + it).flatMap { p -> listOf(p.name, p.usr) } }
+        .orEmpty().toSet()
+    val packElements = pack?.let { args.drop(templates.lastIndex) }.orEmpty().map {
+        baseContext.map(it) ?: throw IllegalArgumentException("Can't resolve $it in $templateSpec")
+    }
+    // An expansion lives in a template's arguments, which operateOn always replaces, so the
+    // expanded type is never lost to an ElementUnchanged.
+    val mapper: TypeMapping = { unexpanded, context ->
+        val type = unexpanded.expandPacks(packKeys, packElements)
         if (type.toString() == fullyQualified) {
             ReplaceWith(templateSpec)
         } else {
@@ -745,6 +759,61 @@ suspend fun WrappedTemplate.typedAs(
     rewriteViewReturns(outputClass)
     dropValueEqualityIfElementLacksEquals(outputClass, templateSpec, baseContext, fullyQualified)
     return outputClass.resolve(localContext)?.let { it to outputClass }
+}
+
+/**
+ * #423: [this] with each pack expansion among its template arguments repeated once per
+ * [elements], substituting each in turn for the pack (any of the [pack] keys) in its pattern:
+ * `Pk<Ts *...>` over `int, float` is `Pk<int *, float *>`, and over none `Pk<>`. An expansion
+ * of a pack this instantiation does not bind is unresolvable. Unchanged parts stay the same
+ * instances, and a type with no expansion is returned as is.
+ */
+private fun WrappedType.expandPacks(
+    pack: Set<String>,
+    elements: List<WrappedType>,
+    element: WrappedType? = null
+): WrappedType {
+    fun WrappedType.expanded() = expandPacks(pack, elements, element)
+    return when (this) {
+        is WrappedTemplateRef -> if (element != null && target in pack) element else this
+
+        is WrappedModifiedType -> {
+            val base = baseType.expanded()
+            if (base === baseType) this else WrappedModifiedType(base, modifier)
+        }
+
+        is WrappedPrefixedType -> {
+            val base = baseType.expanded()
+            if (base === baseType) this else WrappedPrefixedType(base, modifier)
+        }
+
+        is WrappedTemplateType -> {
+            val args = templateArgs.flatMap { arg ->
+                when {
+                    arg !is WrappedModifiedType || arg.modifier != PACK_EXPANSION ->
+                        listOf(arg.expanded())
+
+                    arg.baseType.mentions(pack) ->
+                        elements.map { arg.baseType.expandPacks(pack, elements, it) }
+
+                    else -> listOf(UNRESOLVABLE)
+                }
+            }
+            val same = args.size == templateArgs.size &&
+                args.indices.all { args[it] === templateArgs[it] }
+            if (same) this else WrappedTemplateType(baseType, args)
+        }
+
+        else -> this
+    }
+}
+
+private fun WrappedType.mentions(pack: Set<String>): Boolean = when (this) {
+    is WrappedTemplateRef -> target in pack
+    is WrappedModifiedType -> baseType.mentions(pack)
+    is WrappedPrefixedType -> baseType.mentions(pack)
+    is WrappedTemplateType -> templateArgs.any { it.mentions(pack) }
+    else -> false
 }
 
 /**
