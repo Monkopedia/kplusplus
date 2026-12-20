@@ -184,6 +184,14 @@ class KotlinWriter(
     var unboundFacadeArgs = mapOf<String, String>()
         private set
 
+    /**
+     * Namespaced user template base -> its instantiations, sorted (#438): only a global template
+     * gets a facade (std:: ones have their own; a reserved `__` namespace is the implementation's,
+     * so none is listed). For the caller to ledger, as [droppedFacades].
+     */
+    var namespacedFacades = mapOf<String, List<String>>()
+        private set
+
     // The file stems and declaration names this generate() has given out; see [claimStem].
     private var claimedStems = mutableSetOf<String>()
 
@@ -1045,15 +1053,21 @@ class KotlinWriter(
         instantiationFacade(cls)?.takeIf { it.base in templateFacades }
 
     // templateInstantiationFacade, before collectTemplateFacades decides which bases get one;
-    // [onUnbound] hears the argument, if any, that has no Kotlin type.
+    // [onUnbound] hears the argument, if any, that has no Kotlin type, and [onNamespaced] the
+    // base of a namespaced user template (#438), which gets none.
     private fun instantiationFacade(
         cls: ResolvedClass,
-        onUnbound: (String) -> Unit = {}
+        onUnbound: (String) -> Unit = {},
+        onNamespaced: (String) -> Unit = {}
     ): TemplateFacade? {
         val cppType = cls.type.toString()
         if (!cppType.contains("<")) return null
         val base = cppType.substringBefore("<")
-        if (base.contains("::")) return null
+        if (base.contains("::")) {
+            // std:: and the implementation's reserved `__` namespaces are no user's to act on.
+            if (!base.startsWith("std::") && !base.startsWith("__")) onNamespaced(base)
+            return null
+        }
         val argString = cppType.substringAfter("<").substringBeforeLast(">")
         val cppArgs = splitTopLevelArgs(argString).ifEmpty { return null }
         val kotlinArgs = cppArgs.map { arg ->
@@ -1087,13 +1101,19 @@ class KotlinWriter(
      * #422: a base named at more than one arity (`G<int>` and `G<int, float>`, of a pack or
      * a defaulted parameter) gets none, in [droppedFacades]: a Kotlin interface has one fixed
      * arity, which cannot be the supertype of both. #433: an instantiation with an argument of
-     * no Kotlin type implements none, in [unboundFacadeArgs].
+     * no Kotlin type implements none, in [unboundFacadeArgs]. #438: nor does one of a
+     * namespaced user template, in [namespacedFacades].
      */
     private fun collectTemplateFacades(): Map<String, TemplateFacade> {
         val unbound = mutableMapOf<String, String>()
+        val namespaced = mutableMapOf<String, MutableList<String>>()
         val (oneArity, mixed) = currentClasses.values
             .mapNotNull { cls ->
-                instantiationFacade(cls) { unbound["${cls.type}"] = it }?.let { it to cls }
+                instantiationFacade(
+                    cls,
+                    onUnbound = { unbound["${cls.type}"] = it },
+                    onNamespaced = { namespaced.getOrPut(it) { mutableListOf() } += "${cls.type}" }
+                )?.let { it to cls }
             }
             .groupBy { (facade, _) -> facade.base }.values
             .partition { sameBase -> sameBase.distinctBy { (facade, _) -> facade.arity }.size == 1 }
@@ -1104,6 +1124,8 @@ class KotlinWriter(
                 "$arities (${specs.joinToString()}); a Kotlin interface has one arity"
         }
         unboundFacadeArgs = unbound
+        namespacedFacades =
+            namespaced.keys.sorted().associateWith { namespaced.getValue(it).sorted() }
         val facades = oneArity.map { it.first().first }.sortedBy { it.base }
         val yielding = facades.filterNot { claimedStems.add(stemOf(it.pkg, it.base)) }
         return facades.associateBy({ it.base }) {

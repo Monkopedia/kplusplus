@@ -51,8 +51,12 @@ class PointerSpecializationTest {
     private class Output(
         val wrapper: String,
         val kotlin: Map<String, String>,
-        val drops: List<Diagnostic>
+        val allDrops: List<Diagnostic>
     ) {
+        // Every fixture template is namespaced, so each run ledgers a row per template it names
+        // for having no facade (#438); the tests asserting a run's drops look past them.
+        val drops = allDrops.filterNot { it.message.startsWith(NAMESPACED_FACADE) }
+
         /** The Kotlin file binding [spec]. */
         fun bindingOf(spec: String): String = kotlin.values
             .singleOrNull { "@krapper.CppBinding(\"$spec\")" in it }
@@ -162,8 +166,17 @@ class PointerSpecializationTest {
     }
 
     @Test
-    fun a_partial_match_seen_through_a_pointer_binds_the_partial() =
-        assertPartial(generate("Tm<float*> *ptr;", compileKotlin = true))
+    fun a_partial_match_seen_through_a_pointer_binds_the_partial() {
+        val out = generate("Tm<float*> *ptr;", compileKotlin = true)
+        assertPartial(out)
+        // The whole ledger, unfiltered, so [Output.drops] hides nothing but #438's row.
+        assertEquals(
+            listOf(
+                "p::Tm" to "$NAMESPACED_FACADE (p::Tm<float*>); only a global template gets one"
+            ),
+            out.allDrops.map { it.symbol to it.message }
+        )
+    }
 
     @Test
     fun a_partial_match_seen_through_a_reference_binds_the_partial() =
@@ -742,6 +755,47 @@ class PointerSpecializationTest {
             assertTrue("fun get()" in binding && ": G<" !in binding, binding)
         }
         assertTrue(": G<Int>" in out.bindingOf("G<int>"))
+    }
+
+    // #438: a namespaced user template gets no facade, so its instantiation implements none; the
+    // template is ledgered once, as INFO: no facade was ever generated for it for a caller to
+    // lose. The std:: ones are no user's, and keep their hardcoded facades without a row; nor is
+    // one in an implementation-reserved `__` namespace (`__gnu_cxx::`), which gets no row either.
+    @Test
+    fun a_namespaced_template_gets_no_facade_and_is_ledgered() {
+        val get = "int s; int get() const { return s; }"
+        val ns = "namespace ns { template<class T> struct G { $get }; }\n" +
+            "namespace __impl { template<class T> struct H { $get }; }\n"
+        val user = "::ns::G<int> *g0; ::ns::G<float> *g1; std::vector<int> *v; " +
+            "::__impl::H<int> *h; Tm<float*> *ptr;"
+        val out = generate(user, include = "#include <vector>\n$ns", compileKotlin = true)
+        val rows = out.allDrops.filter { "template facade" in it.message && "ns::G" in it.message }
+        assertEquals(
+            listOf(
+                Triple(
+                    "ns::G",
+                    "$NAMESPACED_FACADE (ns::G<float>, ns::G<int>); only a global template " +
+                        "gets one",
+                    Severity.INFO
+                )
+            ),
+            rows.map { Triple(it.symbol, it.message, it.severity) },
+            "${out.allDrops}"
+        )
+        assertEquals(DiagnosticPhase.GENERATE, rows.single().phase)
+        val stdFacadeRows = out.allDrops.filter {
+            it.symbol?.startsWith("std::") == true && "facade" in it.message
+        }
+        assertEquals(emptyList(), stdFacadeRows)
+        val reservedRows = out.allDrops.filter { "__impl::H" in "${it.symbol} ${it.message}" }
+        assertEquals(emptyList(), reservedRows)
+        val h = out.bindingOf("__impl::H<int>")
+        assertTrue("fun get()" in h && ": H<" !in h, h)
+        assertFalse(out.kotlin.values.any { "interface G" in it })
+        for (spec in listOf("ns::G<int>", "ns::G<float>")) {
+            val binding = out.bindingOf(spec)
+            assertTrue("fun get()" in binding && ": G<" !in binding, binding)
+        }
     }
 
     // #415: a member pointer completes neither its class nor its pointee (Itanium ABI), so a
@@ -1465,3 +1519,6 @@ class PointerSpecializationTest {
 
 /** #371: how long the parse of a growing chain may take before the test process is ended. */
 private const val STALL_BOUND_SECONDS = 60u
+
+// How a namespaced template's row for having no facade begins (#438).
+private const val NAMESPACED_FACADE = "template facade dropped: namespaced"

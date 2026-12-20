@@ -32,8 +32,9 @@ import com.monkopedia.krapper.generator.resolvedmodel.type.ResolvedKotlinType
 
 /**
  * Ledgers the facades this, the final round's writer, left out: a base at two arities (#422), an
- * instantiation over an argument of no Kotlin type (#433). Such an argument that is itself a
- * drop is INFO: its own row says what to act on, and this one is its consequence.
+ * instantiation over an argument of no Kotlin type (#433), a namespaced template (#438). Such an
+ * argument that is itself a drop is INFO: its own row says what to act on, and this one is its
+ * consequence. A namespaced template is INFO too: it never had a facade for a caller to lose.
  */
 private fun KotlinWriter.ledgerDroppedFacades() {
     for ((base, reason) in droppedFacades) dropLedger.record(base, reason, DropPhase.GENERATE)
@@ -45,6 +46,15 @@ private fun KotlinWriter.ledgerDroppedFacades() {
                 "generated binding",
             DropPhase.GENERATE,
             severity = if (arg in droppedSymbols) Severity.INFO else Severity.WARNING
+        )
+    }
+    for ((base, specs) in namespacedFacades) {
+        dropLedger.record(
+            base,
+            "template facade dropped: namespaced (${specs.joinToString()}); only a global " +
+                "template gets one",
+            DropPhase.GENERATE,
+            severity = Severity.INFO
         )
     }
 }
