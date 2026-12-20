@@ -108,6 +108,7 @@ data class TemplateDto(
 data class TemplateParamDto(
     val name: String,
     val usr: String,
+    val isPack: Boolean = false,
     // Same-name params merged from sibling declarations — held OUTSIDE the children
     // list (WrappedTemplateParam.merge), so they need their own slot.
     val otherParams: List<NodeDto> = emptyList(),
@@ -397,6 +398,7 @@ private class ModelEncoder(
                 TemplateParamDto(
                     element.name,
                     element.usr,
+                    element.isPack,
                     element.otherParams.map(::element),
                     kids()
                 )
@@ -512,7 +514,11 @@ private class ModelDecoder {
                 it.templateArgCounter = dto.templateArgCounter
             }
 
-            is TemplateParamDto -> WrappedTemplateParam(dto.name, dto.usr).also { param ->
+            is TemplateParamDto -> WrappedTemplateParam(
+                dto.name,
+                dto.usr,
+                dto.isPack
+            ).also { param ->
                 param.otherParams.addAll(
                     dto.otherParams.map { it.toParam() }
                 )

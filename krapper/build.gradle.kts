@@ -309,6 +309,8 @@ kplusplus {
         "kppbridge::numTemplateArgs",
         "kppbridge::templateArgAsType",
         "kppbridge::templateBaseName",
+        // #423: a pack expansion argument's pattern (PackExpansionType is unbindable).
+        "kppbridge::packExpansionPattern",
         // #332: the partial specialization clang instantiated a specialization from, and its
         // own parameters (ClassTemplatePartialSpecializationDecl is unbound).
         "kppbridge::partialPattern",

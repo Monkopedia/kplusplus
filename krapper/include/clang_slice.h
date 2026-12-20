@@ -803,6 +803,15 @@ inline clang::QualType templateArgAsType(const clang::QualType &type, unsigned i
     return clang::QualType();
 }
 
+// #423: the pattern a pack expansion argument repeats once per element of its pack (`Ts *` in
+// `Pk<Ts *...>`); a null QualType when [type] is no pack expansion. PackExpansionType declares
+// no constructor of its own, so it is no bindable surface (like EnumType).
+inline clang::QualType packExpansionPattern(const clang::QualType &type) {
+    if (const auto *expansion = type->getAs<clang::PackExpansionType>())
+        return expansion->getPattern();
+    return clang::QualType();
+}
+
 // #332 BRIDGE: the partial specialization clang instantiated [spec] from (`Tm<T*>` for
 // `Tm<int*>`), or null when it came from the primary template or is an explicit
 // specialization. The choice is clang's partial ordering, made when it instantiated [spec];

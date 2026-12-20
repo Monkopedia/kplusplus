@@ -16,6 +16,7 @@
 package com.monkopedia.krapper.generator
 
 import com.monkopedia.krapper.AllowListFilter
+import com.monkopedia.krapper.BindingIndex
 import com.monkopedia.krapper.ErrorPolicy
 import com.monkopedia.krapper.IndexRequest
 import com.monkopedia.krapper.InstantiationRequest
@@ -26,6 +27,7 @@ import kotlin.test.Test
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.Json
 
 /**
  * #332: a forced class-template instantiation bound the PRIMARY template's members whatever
@@ -139,5 +141,67 @@ class SpecializationMembersTest {
         val facade = out.kotlin.getValue("root_Bx_Facade.kt")
         assertTrue("interface Bx<T> {\n    fun get(): kotlin.Int\n" in facade, facade)
         assertFalse("twice" in facade, facade)
+    }
+
+    // #423: a member written against the template's pack (`Pk<Ts...> *m`) expands it element by
+    // element, for a pack of two or none. A pattern around the pack (`Ts *...`, `Pr<int, Ts>...`)
+    // expands too.
+    @Test
+    fun a_member_expanding_the_pack_binds_per_element() = runBlocking {
+        val dir = File.createTempDir("krapper_pack_expansion")
+        try {
+            val headerFile = File(dir, "p.h").also {
+                it.writeText(
+                    "#pragma once\n" +
+                        "namespace p {\n" +
+                        "template<class... Ts> struct Pk { int k; };\n" +
+                        "template<class A, class B> struct Pr { int r; };\n" +
+                        "template<class... Ts> struct Wp {\n" +
+                        "  Pk<Ts...> *m; Pk<Ts *...> *mp; Pk<Pr<int, Ts>...> *mr; };\n" +
+                        "struct User { Wp<int, float> *two; Wp<> *none; };\n" +
+                        "}\n"
+                )
+            }
+            val out = File(dir, "out")
+            val service = KrapperServiceImpl()
+            service.setConfig(
+                KrapperConfig(
+                    pkg = "p",
+                    compiler = "clang++",
+                    moduleName = "P",
+                    errorPolicy = ErrorPolicy.LOG,
+                    referencePolicy = ReferencePolicy.INCLUDE_MISSING,
+                    debug = false
+                )
+            )
+            val indexed = service.index(IndexRequest(listOf(headerFile.path), emptyList()))
+            indexed.filterAndResolve(AllowListFilter(listOf("p::User")))
+            indexed.writeTo(out.path)
+            assertKotlinCompiles(out, "P")
+            val bound = Output(
+                File(out, "P.cc").readText(),
+                File(out, "src").listFiles().associate { it.name to it.readText() }
+            )
+            val index = File(out, BindingIndex.FILE_NAME).readText()
+            val drops = Json.decodeFromString(BindingIndex.serializer(), index).drops
+            assertTrue(drops.none { "Pk<" in "${it.symbol}" || "Wp<" in "${it.symbol}" }, "$drops")
+            val two = bound.bindingOf("p::Wp<int, float>")
+            assertTrue("var m: Pk__Int__Float?" in two, two)
+            assertTrue("var mp: Pk__Int_P__Float_P?" in two, two)
+            assertTrue("var mr: " in two, two)
+            val none = bound.bindingOf("p::Wp<>")
+            assertTrue("var m: Pk?" in none && "var mp: Pk?" in none && "var mr: Pk?" in none, none)
+            val user = bound.bindingOf("p::User")
+            assertTrue("var two: Wp__Int__Float?" in user && "var none: Wp?" in user, user)
+            val specs = listOf(
+                "p::Pk<int, float>",
+                "p::Pk<int*, float*>",
+                "p::Pk<p::Pr<int, int>, p::Pr<int, float>>",
+                "p::Pk<>"
+            )
+            for (spec in specs) assertTrue("var k: Int" in bound.bindingOf(spec), spec)
+        } finally {
+            dir.rmR()
+        }
     }
 }

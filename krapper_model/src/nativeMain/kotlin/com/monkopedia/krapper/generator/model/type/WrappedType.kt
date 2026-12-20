@@ -77,6 +77,13 @@ abstract class WrappedType : WrappedElement() {
 
         fun arrayOf(type: WrappedType): WrappedType = WrappedModifiedType(type, "[]")
 
+        // #423: a template argument expanding a pack, `Ts *...` (only ever a template argument;
+        // WrappedTemplate.typedAs repeats [pattern] once per element of the pack).
+        const val PACK_EXPANSION = "..."
+
+        fun packExpansionOf(pattern: WrappedType): WrappedType =
+            WrappedModifiedType(pattern, PACK_EXPANSION)
+
         fun const(type: WrappedType): WrappedType {
             if (type.isConst) return type
             return WrappedPrefixedType(type, "const")
