@@ -186,7 +186,8 @@ class KotlinWriter(
 
     /**
      * Namespaced user template base -> its instantiations, sorted (#438): only a global template
-     * gets a facade (std:: ones have their own). For the caller to ledger, as [droppedFacades].
+     * gets a facade (std:: ones have their own; a reserved `__` namespace is the implementation's,
+     * so none is listed). For the caller to ledger, as [droppedFacades].
      */
     var namespacedFacades = mapOf<String, List<String>>()
         private set
@@ -1063,7 +1064,8 @@ class KotlinWriter(
         if (!cppType.contains("<")) return null
         val base = cppType.substringBefore("<")
         if (base.contains("::")) {
-            if (!base.startsWith("std::")) onNamespaced(base)
+            // std:: and the implementation's reserved `__` namespaces are no user's to act on.
+            if (!base.startsWith("std::") && !base.startsWith("__")) onNamespaced(base)
             return null
         }
         val argString = cppType.substringAfter("<").substringBeforeLast(">")

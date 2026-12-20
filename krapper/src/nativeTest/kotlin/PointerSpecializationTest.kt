@@ -759,12 +759,15 @@ class PointerSpecializationTest {
 
     // #438: a namespaced user template gets no facade, so its instantiation implements none; the
     // template is ledgered once, as INFO: no facade was ever generated for it for a caller to
-    // lose. The std:: ones are no user's, and keep their hardcoded facades without a row.
+    // lose. The std:: ones are no user's, and keep their hardcoded facades without a row; nor is
+    // one in an implementation-reserved `__` namespace (`__gnu_cxx::`), which gets no row either.
     @Test
     fun a_namespaced_template_gets_no_facade_and_is_ledgered() {
         val get = "int s; int get() const { return s; }"
-        val ns = "namespace ns { template<class T> struct G { $get }; }\n"
-        val user = "::ns::G<int> *g0; ::ns::G<float> *g1; std::vector<int> *v; Tm<float*> *ptr;"
+        val ns = "namespace ns { template<class T> struct G { $get }; }\n" +
+            "namespace __impl { template<class T> struct H { $get }; }\n"
+        val user = "::ns::G<int> *g0; ::ns::G<float> *g1; std::vector<int> *v; " +
+            "::__impl::H<int> *h; Tm<float*> *ptr;"
         val out = generate(user, include = "#include <vector>\n$ns", compileKotlin = true)
         val rows = out.allDrops.filter { "template facade" in it.message && "ns::G" in it.message }
         assertEquals(
@@ -784,6 +787,10 @@ class PointerSpecializationTest {
             it.symbol?.startsWith("std::") == true && "facade" in it.message
         }
         assertEquals(emptyList(), stdFacadeRows)
+        val reservedRows = out.allDrops.filter { "__impl::H" in "${it.symbol} ${it.message}" }
+        assertEquals(emptyList(), reservedRows)
+        val h = out.bindingOf("__impl::H<int>")
+        assertTrue("fun get()" in h && ": H<" !in h, h)
         assertFalse(out.kotlin.values.any { "interface G" in it })
         for (spec in listOf("ns::G<int>", "ns::G<float>")) {
             val binding = out.bindingOf(spec)
