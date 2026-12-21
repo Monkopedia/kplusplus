@@ -53,6 +53,7 @@ import com.monkopedia.krapper.filter
 import com.monkopedia.krapper.generator.codegen.File
 import com.monkopedia.krapper.generator.model.ForcingHeader
 import com.monkopedia.krapper.generator.model.ModelIo
+import com.monkopedia.krapper.generator.model.WrappedArgument
 import com.monkopedia.krapper.generator.model.WrappedClass
 import com.monkopedia.krapper.generator.model.WrappedElement
 import com.monkopedia.krapper.generator.model.WrappedField
@@ -754,6 +755,7 @@ suspend fun WrappedTemplate.typedAs(
     outputClass.metadata = metadata.copy()
     outputClass.parent = parent
     outputClass.addAllChildren(children.map { it.cloneRecursive() })
+    expandPackArguments(outputClass, packKeys, packElements)
     dropMistypedInitializerListMembers(outputClass)
     rewritePairSecondReturns(outputClass, fullyQualified)
     rewriteViewReturns(outputClass)
@@ -789,15 +791,7 @@ private fun WrappedType.expandPacks(
 
         is WrappedTemplateType -> {
             val args = templateArgs.flatMap { arg ->
-                when {
-                    arg !is WrappedModifiedType || arg.modifier != PACK_EXPANSION ->
-                        listOf(arg.expanded())
-
-                    arg.baseType.mentions(pack) ->
-                        elements.map { arg.baseType.expandPacks(pack, elements, it) }
-
-                    else -> listOf(UNRESOLVABLE)
-                }
+                arg.perElement(pack, elements) ?: listOf(arg.expanded())
             }
             val same = args.size == templateArgs.size &&
                 args.indices.all { args[it] === templateArgs[it] }
@@ -806,6 +800,41 @@ private fun WrappedType.expandPacks(
 
         else -> this
     }
+}
+
+/**
+ * #423: a pack expansion's pattern once per [elements] (see [expandPacks]), or null when [this]
+ * is no expansion.
+ */
+private fun WrappedType.perElement(pack: Set<String>, elements: List<WrappedType>) = when {
+    this !is WrappedModifiedType || modifier != PACK_EXPANSION -> null
+    baseType.mentions(pack) -> elements.map { baseType.expandPacks(pack, elements, it) }
+    else -> listOf(UNRESOLVABLE)
+}
+
+/**
+ * #453: each method or constructor argument declared as a pack (`Ts... v`) becomes one argument
+ * per element, `v_0`, `v_1`, ...: `set(Ts... v)` over `int, float` is `set(int v_0, float v_1)`,
+ * and over none `set()`.
+ */
+private suspend fun expandPackArguments(
+    element: WrappedElement,
+    pack: Set<String>,
+    elements: List<WrappedType>
+) = rewriteMethods(element) { _, method ->
+    if (method.args.none {
+            it.type.perElement(pack, elements) != null
+        }
+    ) {
+        return@rewriteMethods method
+    }
+    method.copy(
+        children = method.children.flatMap { arg ->
+            val types = (arg as? WrappedArgument)?.type?.perElement(pack, elements)
+                ?: return@flatMap listOf(arg)
+            types.mapIndexed { i, type -> WrappedArgument("${arg.name}_$i", type, "${arg.usr}_$i") }
+        }
+    )
 }
 
 private fun WrappedType.mentions(pack: Set<String>): Boolean = when (this) {

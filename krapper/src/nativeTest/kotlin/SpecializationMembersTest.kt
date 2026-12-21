@@ -204,4 +204,72 @@ class SpecializationMembersTest {
             dir.rmR()
         }
     }
+
+    // #453: a member taking the template's pack (`Ts... v`) takes one argument per element, for
+    // a pack of two or none, and a pack of the member's own stays unbound.
+    @Test
+    fun a_parameter_pack_binds_one_argument_per_element() = runBlocking {
+        val dir = File.createTempDir("krapper_parameter_pack")
+        try {
+            val headerFile = File(dir, "p.h").also {
+                it.writeText(
+                    "#pragma once\n" +
+                        "namespace p {\n" +
+                        "template<class... Ts> struct Wp {\n" +
+                        "  Wp(Ts... v) {}\n" +
+                        "  void set(Ts... v) {}\n" +
+                        "  void setp(Ts *... v) {}\n" +
+                        "  void mix(int a, Ts... v) {}\n" +
+                        "  template<class... Us> void own(Us... u) {}\n" +
+                        "};\n" +
+                        "template<class... Us> void freeOwn(Us... u) {}\n" +
+                        "struct User { Wp<int, float> *two; Wp<> *none; };\n" +
+                        "}\n"
+                )
+            }
+            val out = File(dir, "out")
+            val service = KrapperServiceImpl()
+            service.setConfig(
+                KrapperConfig(
+                    pkg = "p",
+                    compiler = "clang++",
+                    moduleName = "P",
+                    errorPolicy = ErrorPolicy.LOG,
+                    referencePolicy = ReferencePolicy.INCLUDE_MISSING,
+                    debug = false
+                )
+            )
+            val indexed = service.index(IndexRequest(listOf(headerFile.path), emptyList()))
+            indexed.filterAndResolve(AllowListFilter(listOf("p::User", "p::freeOwn")))
+            indexed.writeTo(out.path)
+            assertKotlinCompiles(out, "P")
+            val bound = Output(
+                File(out, "P.cc").readText(),
+                File(out, "src").listFiles().associate { it.name to it.readText() }
+            )
+            val index = File(out, BindingIndex.FILE_NAME).readText()
+            val drops = Json.decodeFromString(BindingIndex.serializer(), index).drops
+            assertTrue(drops.none { "Wp<" in "${it.symbol}" }, "$drops")
+            val two = bound.bindingOf("p::Wp<int, float>")
+            for (sig in listOf("set(v_0: Int, v_1: Float)", "mix(a: Int, v_0: Int, v_1: Float)")) {
+                assertTrue("fun $sig" in two, two)
+            }
+            assertTrue("fun setp(v_0: CValuesRef<IntVar>?, v_1: CValuesRef<FloatVar>?)" in two, two)
+            assertTrue("fun Wp__Int__Float(v_0: Int, v_1: Float)" in two, two)
+            assertFalse("own" in two, two)
+            val none = bound.bindingOf("p::Wp<>")
+            assertTrue(
+                "fun set()" in none && "fun setp()" in none && "fun mix(a: Int)" in none,
+                none
+            )
+            assertTrue("fun Wp(): Wp" in none, none)
+            val calls = listOf("p::Wp<int, float>(v_0, v_1)", "->set(v_0, v_1)", "->setp(v_0, v_1)")
+            for (call in calls + "->mix(a, v_0, v_1)") {
+                assertTrue(call in bound.wrapper, bound.wrapper)
+            }
+            assertFalse("freeOwn" in bound.wrapper || "own(" in bound.wrapper, bound.wrapper)
+        } finally {
+            dir.rmR()
+        }
+    }
 }
