@@ -85,6 +85,11 @@ class IndexedServiceImpl(private val config: KrapperConfig, private val request:
     private var classes: List<ResolvedElement> = emptyList()
     private val mappings = mutableListOf<MappingService>()
 
+    // #447: every fixup registered, and those that have changed an element in ANY writeTo so
+    // far. A fixup that changed nothing is warned about by name after the mappings run.
+    private val appliedFixups = linkedSetOf<Fixup>()
+    private val matchedFixups = mutableSetOf<Fixup>()
+
     // Forcing specializations recorded by requestInstantiation for the targets the cpp
     // front-end forced. Keyed forceName -> the instantiation target spec. The header CONTENT
     // is synthesized later, in writeTo: only then is the output dir known, and the consumer
@@ -165,7 +170,8 @@ class IndexedServiceImpl(private val config: KrapperConfig, private val request:
     private suspend fun applyFixupsInRun(fixups: List<Fixup>) {
         if (fixups.isEmpty()) return
         Log.i("Applying ${fixups.size} fixup(s)")
-        FixupApplier.apply(this, fixups)
+        appliedFixups += fixups
+        FixupApplier.apply(this, fixups) { matchedFixups += it }
     }
 
     override suspend fun requestInstantiation(req: InstantiationRequest) =
@@ -273,6 +279,10 @@ class IndexedServiceImpl(private val config: KrapperConfig, private val request:
         }
         if (mappings.isNotEmpty()) {
             executeMappings()
+        }
+        // A warning, not a failure: the sync completes, and the dead fixup is named.
+        for (fixup in appliedFixups - matchedFixups) {
+            Log.w("Fixup ${fixup.declaration} matched nothing; remove or update it")
         }
         if (config.debug) {
             val resolvedClasses = classes
