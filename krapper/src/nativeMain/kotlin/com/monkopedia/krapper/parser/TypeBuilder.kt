@@ -142,6 +142,11 @@ fun buildWrappedType(type: QualType): WrappedType {
     val ty = type.typePtr() ?: return UNRESOLVABLE
     val isConst = type.isConstQualified()
 
+    // #423/#453: a pack expansion (`Pk<Ts *...>`'s argument, or a parameter `Ts... v`) keeps its
+    // pattern, for the instantiation to repeat per element.
+    val pattern = packExpansionPattern(type)
+    if (pattern.typePtr() != null) return packExpansionOf(buildWrappedType(pattern))
+
     // Alias sugar detection must come FIRST: clang's shape predicates (isPointerType & co)
     // classify the CANONICAL type, while TypeFactories' pointer/reference dispatch keys on
     // the SUGARED spelling (`endsWith("*")`/`endsWith("&")`) — and an alias spells its own
@@ -251,15 +256,7 @@ fun buildWrappedType(type: QualType): WrappedType {
         }
         val args = (0u until templateArgCount.toUInt()).map { i ->
             val arg = templateArgAsType(type, i)
-            if (arg.typePtr() == null) return@map UNRESOLVABLE
-            // #423: a pack expansion (`Pk<Ts *...>` in a template's own members) keeps its
-            // pattern, for the instantiation to repeat per element.
-            val pattern = packExpansionPattern(arg)
-            if (pattern.typePtr() != null) {
-                packExpansionOf(buildWrappedType(pattern))
-            } else {
-                buildWrappedType(arg)
-            }
+            if (arg.typePtr() == null) UNRESOLVABLE else buildWrappedType(arg)
         }
         return WrappedTemplateType(WrappedTypeReference(baseName), args).reportedFor(type)
             .maybeConst(isConst)
