@@ -37,6 +37,15 @@ import com.monkopedia.krapper.generator.resolvedmodel.ReturnStyle.COPY_CONSTRUCT
 import com.monkopedia.krapper.generator.resolvedmodel.ReturnStyle.VOIDP
 import com.monkopedia.krapper.generator.resolvedmodel.type.ResolvedCType
 
+/** [this] as the `kplusplus { fixup { ... } }` call that declares it. */
+internal val Fixup.declaration: String
+    get() = when (this) {
+        is RemoveMethodByCName -> "removeMethod(\"$uniqueCName\")"
+        is StripConstFromReturnType -> "stripConstFromReturnType(\"$matchPrefix\")"
+        ScriptOriginOptionsFix -> "scriptOriginOptionsFix()"
+        AddUniquePtrGet -> "addUniquePtrGet()"
+    }
+
 /**
  * Translate the declarative [Fixup] directives into the existing krapper_gen
  * mapping pipeline (addMapping). One [apply] call registers mappings for all
@@ -60,22 +69,35 @@ import com.monkopedia.krapper.generator.resolvedmodel.type.ResolvedCType
  */
 internal object FixupApplier {
 
-    suspend fun apply(indexService: IndexedService, fixups: List<Fixup>) {
+    /**
+     * Register [fixups]; [onMatch] is called with a fixup each time it changes an element, so
+     * the caller can name the ones that changed nothing (#447): a fixup keys on generated
+     * names, and a generator change that renames them would otherwise leave it silently dead.
+     */
+    suspend fun apply(indexService: IndexedService, fixups: List<Fixup>, onMatch: (Fixup) -> Unit) {
         for (fixup in fixups) {
             when (fixup) {
-                is RemoveMethodByCName -> registerRemoveMethod(indexService, fixup.uniqueCName)
+                is RemoveMethodByCName ->
+                    registerRemoveMethod(indexService, fixup.uniqueCName) { onMatch(fixup) }
 
                 is StripConstFromReturnType ->
-                    registerStripConstReturnType(indexService, fixup.matchPrefix)
+                    registerStripConstReturnType(indexService, fixup.matchPrefix) {
+                        onMatch(fixup)
+                    }
 
-                ScriptOriginOptionsFix -> registerScriptOriginOptionsFix(indexService)
+                ScriptOriginOptionsFix ->
+                    registerScriptOriginOptionsFix(indexService) { onMatch(fixup) }
 
-                AddUniquePtrGet -> registerAddUniquePtrGet(indexService)
+                AddUniquePtrGet -> registerAddUniquePtrGet(indexService) { onMatch(fixup) }
             }
         }
     }
 
-    private suspend fun registerRemoveMethod(indexService: IndexedService, cName: String) {
+    private suspend fun registerRemoveMethod(
+        indexService: IndexedService,
+        cName: String,
+        matched: () -> Unit
+    ) {
         // No selector for uniqueCName, so match every ResolvedMethod and
         // discriminate in the handler. Cheap enough for the v8-scale fixup
         // list (single-digit count).
@@ -85,6 +107,7 @@ internal object FixupApplier {
                 val element = request.child as? ResolvedMethod ?: return@addMapping noChange()
                 if (element.uniqueCName != cName) return@addMapping noChange()
                 Log.i("Removing $element (fixup: removeMethod $cName)")
+                matched()
                 listOf(RemoveChild)
             }
         )
@@ -92,7 +115,8 @@ internal object FixupApplier {
 
     private suspend fun registerStripConstReturnType(
         indexService: IndexedService,
-        matchPrefix: String
+        matchPrefix: String,
+        matched: () -> Unit
     ) {
         val constMatch = "const $matchPrefix"
         indexService.addMapping(
@@ -103,6 +127,7 @@ internal object FixupApplier {
                     "Stripping const from return type of $element " +
                         "(fixup: stripConstFromReturnType $matchPrefix)"
                 )
+                matched()
                 listOf(
                     ReplaceChild(
                         element.copy(
@@ -116,7 +141,10 @@ internal object FixupApplier {
         )
     }
 
-    private suspend fun registerScriptOriginOptionsFix(indexService: IndexedService) {
+    private suspend fun registerScriptOriginOptionsFix(
+        indexService: IndexedService,
+        matched: () -> Unit
+    ) {
         indexService.addMapping(
             filter = {
                 (thiz isType ResolvedMethod) and
@@ -129,6 +157,7 @@ internal object FixupApplier {
                     "Applying scriptOriginOptionsFix to $element " +
                         "(strip const, trim trailing *, switch to COPY_CONSTRUCTOR)"
                 )
+                matched()
                 listOf(
                     ReplaceChild(
                         element.copy(
@@ -145,7 +174,7 @@ internal object FixupApplier {
         )
     }
 
-    private suspend fun registerAddUniquePtrGet(indexService: IndexedService) {
+    private suspend fun registerAddUniquePtrGet(indexService: IndexedService, matched: () -> Unit) {
         indexService.addMapping(
             filter = {
                 (thiz isType ResolvedClass) and
@@ -154,6 +183,7 @@ internal object FixupApplier {
             },
             handler = { request ->
                 val parent = request.child as? ResolvedClass ?: return@addMapping noChange()
+                matched()
                 val wrappedType = WrappedType(
                     parent.type.typeString
                         .replace("std::unique_ptr<", "")
