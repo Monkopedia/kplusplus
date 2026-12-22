@@ -59,6 +59,7 @@ import com.monkopedia.krapper.generator.model.WrappedTypedef
 import com.monkopedia.krapper.generator.model.type.WrappedTemplateType
 import com.monkopedia.krapper.generator.model.type.WrappedType
 import com.monkopedia.krapper.generator.model.type.WrappedType.Companion.UNRESOLVABLE
+import com.monkopedia.krapper.generator.model.type.WrappedType.Companion.packExpansionOf
 import com.monkopedia.krapper.generator.model.type.WrappedTypename
 import com.monkopedia.krapper.generator.model.type.growsFrom
 import com.monkopedia.krapper.generator.resolvedmodel.MethodType
@@ -853,9 +854,12 @@ private class ModelBuilder(
             // ModelFactories.map's CXCursor_CXXBaseSpecifier branch: the base's type built
             // through the CXType factory (structural buildWrappedType here, brick 4),
             // isPublic from the access specifier, isVirtualBase from `virtual` inheritance.
+            // #458: a base pack (`: Bs...`) keeps its pattern, for the instantiation to repeat
+            // per element.
+            val type = buildWrappedType(base.getType())
             parent.addChild(
                 WrappedBase(
-                    buildWrappedType(base.getType()),
+                    if (base.isPackExpansion()) packExpansionOf(type) else type,
                     isPublic = true,
                     isVirtualBase = base.isVirtual()
                 ).also {
