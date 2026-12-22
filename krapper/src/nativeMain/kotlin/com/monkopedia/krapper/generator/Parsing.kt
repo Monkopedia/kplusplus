@@ -54,6 +54,7 @@ import com.monkopedia.krapper.generator.codegen.File
 import com.monkopedia.krapper.generator.model.ForcingHeader
 import com.monkopedia.krapper.generator.model.ModelIo
 import com.monkopedia.krapper.generator.model.WrappedArgument
+import com.monkopedia.krapper.generator.model.WrappedBase
 import com.monkopedia.krapper.generator.model.WrappedClass
 import com.monkopedia.krapper.generator.model.WrappedElement
 import com.monkopedia.krapper.generator.model.WrappedField
@@ -754,7 +755,11 @@ suspend fun WrappedTemplate.typedAs(
     outputClass.sourceLocation = sourceLocation
     outputClass.metadata = metadata.copy()
     outputClass.parent = parent
-    outputClass.addAllChildren(children.map { it.cloneRecursive() })
+    outputClass.addAllChildren(
+        children.flatMap {
+            it.expandPackBase(packKeys, packElements) ?: listOf(it.cloneRecursive())
+        }
+    )
     expandPackArguments(outputClass, packKeys, packElements)
     dropMistypedInitializerListMembers(outputClass)
     rewritePairSecondReturns(outputClass, fullyQualified)
@@ -832,10 +837,25 @@ private suspend fun expandPackArguments(
         children = method.children.flatMap { arg ->
             val types = (arg as? WrappedArgument)?.type?.perElement(pack, elements)
                 ?: return@flatMap listOf(arg)
-            types.mapIndexed { i, type -> WrappedArgument("${arg.name}_$i", type, "${arg.usr}_$i") }
+            types.mapIndexed { i, type ->
+                WrappedArgument("${arg.name}_$i", type, "${arg.usr}_$i").located(arg)
+            }
         }
     )
 }
+
+/**
+ * #458: a base declared as a pack (`struct Ov : Bs...`) becomes one base per element, and over
+ * none no base; null when [this] is no such base.
+ */
+private fun WrappedElement.expandPackBase(pack: Set<String>, elements: List<WrappedType>) =
+    (this as? WrappedBase)?.type?.perElement(pack, elements)?.map {
+        WrappedBase(it, isPublic, isVirtualBase).located(this)
+    }
+
+/** #460: an element expanded from [source] is reported where [source] is declared. */
+private fun <T : WrappedElement> T.located(source: WrappedElement): T =
+    also { it.sourceLocation = source.sourceLocation }
 
 private fun WrappedType.mentions(pack: Set<String>): Boolean = when (this) {
     is WrappedTemplateRef -> target in pack

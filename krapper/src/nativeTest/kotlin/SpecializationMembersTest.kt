@@ -17,6 +17,7 @@ package com.monkopedia.krapper.generator
 
 import com.monkopedia.krapper.AllowListFilter
 import com.monkopedia.krapper.BindingIndex
+import com.monkopedia.krapper.Diagnostic
 import com.monkopedia.krapper.ErrorPolicy
 import com.monkopedia.krapper.IndexRequest
 import com.monkopedia.krapper.InstantiationRequest
@@ -24,6 +25,7 @@ import com.monkopedia.krapper.KrapperConfig
 import com.monkopedia.krapper.ReferencePolicy
 import com.monkopedia.krapper.generator.codegen.File
 import kotlin.test.Test
+import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 import kotlinx.coroutines.runBlocking
@@ -272,4 +274,68 @@ class SpecializationMembersTest {
             dir.rmR()
         }
     }
+
+    // #458: a base pack (`struct Ov : Bs...`) binds one base per element, and none over an empty
+    // pack, rather than its first element alone.
+    @Test
+    fun a_base_pack_binds_one_base_per_element() = bindUser(
+        "struct A { int getA() const { return 1; } };\n" +
+            "struct B { int getB() const { return 2; } };\n" +
+            "template<class... Bs> struct Ov : Bs... { int own() const { return 0; } };\n" +
+            "struct User { Ov<A, B> *two; Ov<> *none; };\n"
+    ) { out, drops ->
+        assertKotlinCompiles(out, "P")
+        val kotlin = File(out, "src").listFiles().associate { it.name to it.readText() }
+        val bound = Output(File(out, "P.cc").readText(), kotlin)
+        assertTrue(drops.none { "Ov<" in "${it.symbol}" }, "$drops")
+        val two = bound.bindingOf("p::Ov<p::A, p::B>")
+        // As for `struct Ov : A, B`: the primary base flattens, and each base upcasts.
+        assertTrue("fun getA()" in two && "fun own()" in two, two)
+        assertTrue("fun asA(): A" in two && "fun asB(): B" in two, two)
+        val none = bound.bindingOf("p::Ov<>")
+        assertTrue("fun own()" in none, none)
+        assertFalse("getA" in none || "fun as" in none, none)
+    }
+
+    // #460: an argument expanded from a pack (here an unbindable `Ts &&...`) drops at its
+    // parameter's location.
+    @Test
+    fun an_expanded_argument_drops_at_its_parameter() = bindUser(
+        "template<class... Ts> struct Wq {\n" +
+            "  void mv(Ts &&... v) {}\n" +
+            "};\n" +
+            "struct User { Wq<int> *w; };\n"
+    ) { _, drops ->
+        val row = drops.single { "${it.symbol}".startsWith("v_0:") }
+        assertEquals(4, row.location?.line, "$drops")
+    }
+
+    /** Binds `p::User` from [decls] in `namespace p` (from line 3 of `p.h`), pulling in the rest. */
+    private fun bindUser(decls: String, check: (out: File, drops: List<Diagnostic>) -> Unit) =
+        runBlocking {
+            val dir = File.createTempDir("krapper_pack")
+            try {
+                val headerFile = File(dir, "p.h")
+                headerFile.writeText("#pragma once\nnamespace p {\n$decls}\n")
+                val out = File(dir, "out")
+                val service = KrapperServiceImpl()
+                service.setConfig(
+                    KrapperConfig(
+                        pkg = "p",
+                        compiler = "clang++",
+                        moduleName = "P",
+                        errorPolicy = ErrorPolicy.LOG,
+                        referencePolicy = ReferencePolicy.INCLUDE_MISSING,
+                        debug = false
+                    )
+                )
+                val indexed = service.index(IndexRequest(listOf(headerFile.path), emptyList()))
+                indexed.filterAndResolve(AllowListFilter(listOf("p::User")))
+                indexed.writeTo(out.path)
+                val index = File(out, BindingIndex.FILE_NAME).readText()
+                check(out, Json.decodeFromString(BindingIndex.serializer(), index).drops)
+            } finally {
+                dir.rmR()
+            }
+        }
 }
