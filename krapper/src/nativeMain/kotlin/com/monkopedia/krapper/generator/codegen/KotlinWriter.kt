@@ -178,10 +178,11 @@ class KotlinWriter(
         private set
 
     /**
-     * User template instantiation -> the argument that kept it from its facade (#433): neither
-     * a supported primitive nor a generated binding. For the caller to ledger, as [droppedFacades].
+     * User template instantiation -> the arguments that kept it from its facade (#433), in
+     * order: each neither a supported primitive nor a generated binding. For the caller to
+     * ledger, as [droppedFacades].
      */
-    var unboundFacadeArgs = mapOf<String, String>()
+    var unboundFacadeArgs = mapOf<String, List<String>>()
         private set
 
     /**
@@ -1053,11 +1054,12 @@ class KotlinWriter(
         instantiationFacade(cls)?.takeIf { it.base in templateFacades }
 
     // templateInstantiationFacade, before collectTemplateFacades decides which bases get one;
-    // [onUnbound] hears the argument, if any, that has no Kotlin type, and [onNamespaced] the
-    // base of a namespaced user template (#438), which gets none.
+    // [onUnbound] hears the arguments, if any, that have no Kotlin type (#440: every one, so one
+    // run names all there is to fix), and [onNamespaced] the base of a namespaced user template
+    // (#438), which gets none.
     private fun instantiationFacade(
         cls: ResolvedClass,
-        onUnbound: (String) -> Unit = {},
+        onUnbound: (List<String>) -> Unit = {},
         onNamespaced: (String) -> Unit = {}
     ): TemplateFacade? {
         val cppType = cls.type.toString()
@@ -1070,17 +1072,17 @@ class KotlinWriter(
         }
         val argString = cppType.substringAfter("<").substringBeforeLast(">")
         val cppArgs = splitTopLevelArgs(argString).ifEmpty { return null }
-        val kotlinArgs = cppArgs.map { arg ->
-            cppArgToKotlinType(arg) ?: run {
-                onUnbound(arg.trim())
-                return null
-            }
+        val kotlinArgs = cppArgs.map { cppArgToKotlinType(it) }
+        val unbound = cppArgs.filterIndexed { i, _ -> kotlinArgs[i] == null }.map { it.trim() }
+        if (unbound.isNotEmpty()) {
+            onUnbound(unbound)
+            return null
         }
         return TemplateFacade(
             base = base,
             pkg = cls.type.kotlinType.pkg,
             arity = cppArgs.size,
-            kotlinArgs = kotlinArgs
+            kotlinArgs = kotlinArgs.requireNoNulls()
         )
     }
 
@@ -1105,7 +1107,7 @@ class KotlinWriter(
      * namespaced user template, in [namespacedFacades].
      */
     private fun collectTemplateFacades(): Map<String, TemplateFacade> {
-        val unbound = mutableMapOf<String, String>()
+        val unbound = mutableMapOf<String, List<String>>()
         val namespaced = mutableMapOf<String, MutableList<String>>()
         val (oneArity, mixed) = currentClasses.values
             .mapNotNull { cls ->

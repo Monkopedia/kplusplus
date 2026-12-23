@@ -67,8 +67,19 @@ data class DropRecord(
     val phase: DropPhase,
     /** Where the dropped declaration lives in C++, when the model carried a location. */
     val location: SourceLocation? = null,
-    val severity: Severity = Severity.WARNING
+    val severity: Severity = Severity.WARNING,
+    /** What the consumer sees in Kotlin; see [DropLedger.diagnostics]. */
+    val hint: String = NO_BINDING_HINT
 )
+
+/** The hint of a drop that leaves its symbol with no Kotlin binding: almost every one. */
+const val NO_BINDING_HINT = "no Kotlin binding is generated for this symbol"
+
+/**
+ * The hint of a template facade's drop (#439): the bindings ARE generated, each without the
+ * facade supertype (`: G<…>`) a caller would reach it through.
+ */
+const val NO_FACADE_HINT = "the binding is generated without its template facade supertype"
 
 /**
  * Run-scoped collector for skip-not-crash binding drops.
@@ -104,7 +115,8 @@ class DropLedger {
         reason: String,
         phase: DropPhase,
         location: SourceLocation? = null,
-        severity: Severity = Severity.WARNING
+        severity: Severity = Severity.WARNING,
+        hint: String = NO_BINDING_HINT
     ) {
         // Clang reports a location spelled as the path reached it — relative to krapper's cwd
         // when the header was passed relatively, `/../lib64/gcc/.../../..` for a toolchain
@@ -114,7 +126,7 @@ class DropLedger {
         // two would name the file differently (#279).
         val canonical = location?.let { it.copy(file = canonicalPath(it.file)) }
         val named = if (location != null && symbol == location.toString()) "$canonical" else symbol
-        records.add(DropRecord(named, reason, phase, canonical, severity))
+        records.add(DropRecord(named, reason, phase, canonical, severity, hint))
     }
 
     /**
@@ -135,7 +147,7 @@ class DropLedger {
             symbol = record.symbol,
             location = record.location,
             phase = record.phase.diagnosticPhase,
-            hint = "no Kotlin binding is generated for this symbol"
+            hint = record.hint
         )
     }
 
