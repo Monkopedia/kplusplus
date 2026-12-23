@@ -18,6 +18,7 @@ package com.monkopedia.krapper.generator.codegen
 import com.monkopedia.krapper.ReferencePolicy
 import com.monkopedia.krapper.Severity
 import com.monkopedia.krapper.generator.DropPhase
+import com.monkopedia.krapper.generator.NO_FACADE_HINT
 import com.monkopedia.krapper.generator.builders.CodeGenerationPolicy
 import com.monkopedia.krapper.generator.builders.CppCodeBuilder
 import com.monkopedia.krapper.generator.dropLedger
@@ -32,29 +33,36 @@ import com.monkopedia.krapper.generator.resolvedmodel.type.ResolvedKotlinType
 
 /**
  * Ledgers the facades this, the final round's writer, left out: a base at two arities (#422), an
- * instantiation over an argument of no Kotlin type (#433), a namespaced template (#438). Such an
- * argument that is itself a drop is INFO: its own row says what to act on, and this one is its
- * consequence. A namespaced template is INFO too: it never had a facade for a caller to lose.
+ * instantiation over arguments of no Kotlin type (#433, every one of them: #440), a namespaced
+ * template (#438). Such an instantiation whose every such argument is itself a drop is INFO: their
+ * own rows say what to act on, and this one is their consequence. A namespaced template is INFO
+ * too: it never had a facade for a caller to lose. Each row's bindings are still generated, so
+ * each carries [NO_FACADE_HINT] (#439).
  */
 private fun KotlinWriter.ledgerDroppedFacades() {
-    for ((base, reason) in droppedFacades) dropLedger.record(base, reason, DropPhase.GENERATE)
+    fun record(symbol: String, reason: String, severity: Severity) =
+        dropLedger.record(symbol, reason, DropPhase.GENERATE, null, severity, NO_FACADE_HINT)
+    for ((base, reason) in droppedFacades) record(base, reason, Severity.WARNING)
     val droppedSymbols = dropLedger.drops.mapTo(mutableSetOf()) { it.symbol }
-    for ((spec, arg) in unboundFacadeArgs) {
-        dropLedger.record(
+    for ((spec, args) in unboundFacadeArgs) {
+        val what = if (args.size == 1) {
+            "argument ${args.single()} is neither a supported primitive nor a generated binding"
+        } else {
+            "arguments ${args.joinToString()} are neither supported primitives nor generated " +
+                "bindings"
+        }
+        record(
             spec,
-            "template facade dropped: argument $arg is neither a supported primitive nor a " +
-                "generated binding",
-            DropPhase.GENERATE,
-            severity = if (arg in droppedSymbols) Severity.INFO else Severity.WARNING
+            "template facade dropped: $what",
+            if (droppedSymbols.containsAll(args)) Severity.INFO else Severity.WARNING
         )
     }
     for ((base, specs) in namespacedFacades) {
-        dropLedger.record(
+        record(
             base,
             "template facade dropped: namespaced (${specs.joinToString()}); only a global " +
                 "template gets one",
-            DropPhase.GENERATE,
-            severity = Severity.INFO
+            Severity.INFO
         )
     }
 }

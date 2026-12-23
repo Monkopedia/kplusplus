@@ -26,6 +26,8 @@ import com.monkopedia.krapper.KrapperConfig
 import com.monkopedia.krapper.ReferencePolicy
 import com.monkopedia.krapper.RemoteLogger
 import com.monkopedia.krapper.Severity
+import com.monkopedia.krapper.generator.NO_BINDING_HINT
+import com.monkopedia.krapper.generator.NO_FACADE_HINT
 import com.monkopedia.krapper.generator.codegen.File
 import com.monkopedia.krapper.generator.codegen.MAX_FAILED_COMPILES
 import kotlin.test.Test
@@ -694,6 +696,7 @@ class PointerSpecializationTest {
                 val row = out.drops.single { it.symbol == "G" }
                 assertEquals(reason, row.message, "$global$user")
                 assertEquals(Severity.WARNING, row.severity)
+                assertEquals(NO_FACADE_HINT, row.hint)
                 for (spec in specs) {
                     val binding = out.bindingOf(spec)
                     assertTrue("fun get()" in binding && "override" !in binding, binding)
@@ -729,20 +732,35 @@ class PointerSpecializationTest {
 
     // #433: an instantiation over an argument with no Kotlin type implements no facade, and
     // ledgers the argument once, though `Hd<int>` failing to compile makes the wrapper take a
-    // second round. It is INFO when the argument is itself a drop, whose own row is the one to
-    // act on. `G<int>` keeps the facade and writes no row.
+    // second round. It is INFO when every such argument is itself a drop, whose own row is the one
+    // to act on. #440: the row names every such argument, so one run says all there is to fix.
+    // `G<int>` keeps the facade and writes no row. #439: each row's binding is still generated.
     @Test
     fun an_instantiation_over_an_unbound_argument_gets_no_facade_and_is_ledgered() {
-        val global = "template<class T> struct G { int s; int get() const { return s; } };\n"
+        val get = "int s; int get() const { return s; }"
+        val global = "template<class T> struct G { $get };\n" +
+            "template<class T, class U> struct G2 { $get };\n"
         val decls = "template<class T> struct Hd { ~Hd() { T::foo(); } int k; };\n"
-        val user = "::G<int> *g0; ::G<bool> *g1; ::G<Hd<int>> *g2; Hd<int> *d; Tm<float*> *ptr;"
+        val user = "::G<int> *g0; ::G<bool> *g1; ::G<Hd<int>> *g2; ::G2<bool, char> *g3; " +
+            "::G2<Hd<int>, bool> *g4; ::G2<Hd<int>, Hd<int>> *g5; ::G2<int, char> *g6; " +
+            "Hd<int> *d; Tm<float*> *ptr;"
         val out = generate(user, decls, global, compileKotlin = true)
         assertTrue(out.drops.any { it.symbol == "p::Hd<int>" }, "${out.drops}")
         val rows = out.drops.filter { "template facade" in it.message }
         fun reason(arg: String) = "template facade dropped: argument $arg is neither a " +
             "supported primitive nor a generated binding"
+        fun reasons(args: String) = "template facade dropped: arguments $args are neither " +
+            "supported primitives nor generated bindings"
         assertEquals(
             listOf(
+                Triple("G2<bool, char>", reasons("bool, char"), Severity.WARNING),
+                Triple("G2<int, char>", reason("char"), Severity.WARNING),
+                Triple("G2<p::Hd<int>, bool>", reasons("p::Hd<int>, bool"), Severity.WARNING),
+                Triple(
+                    "G2<p::Hd<int>, p::Hd<int>>",
+                    reasons("p::Hd<int>, p::Hd<int>"),
+                    Severity.INFO
+                ),
                 Triple("G<bool>", reason("bool"), Severity.WARNING),
                 Triple("G<p::Hd<int>>", reason("p::Hd<int>"), Severity.INFO)
             ),
@@ -750,11 +768,14 @@ class PointerSpecializationTest {
             "${out.drops}"
         )
         assertTrue(rows.all { it.phase == DiagnosticPhase.GENERATE }, "$rows")
-        for (spec in listOf("G<bool>", "G<p::Hd<int>>")) {
+        assertTrue(rows.all { it.hint == NO_FACADE_HINT }, "$rows")
+        for (spec in rows.map { it.symbol!! }) {
             val binding = out.bindingOf(spec)
-            assertTrue("fun get()" in binding && ": G<" !in binding, binding)
+            assertTrue("fun get()" in binding && ": G<" !in binding && ": G2<" !in binding, binding)
         }
         assertTrue(": G<Int>" in out.bindingOf("G<int>"))
+        // A drop that does leave its symbol unbound keeps the hint that says so.
+        assertEquals(NO_BINDING_HINT, out.drops.single { it.symbol == "p::Hd<int>" }.hint)
     }
 
     // #438: a namespaced user template gets no facade, so its instantiation implements none; the
@@ -783,6 +804,7 @@ class PointerSpecializationTest {
             "${out.allDrops}"
         )
         assertEquals(DiagnosticPhase.GENERATE, rows.single().phase)
+        assertEquals(NO_FACADE_HINT, rows.single().hint)
         val stdFacadeRows = out.allDrops.filter {
             it.symbol?.startsWith("std::") == true && "facade" in it.message
         }
