@@ -853,7 +853,8 @@ private class ModelBuilder(
             if (base.getAccessSpecifier() != AccessSpecifier.AS_public) continue
             // ModelFactories.map's CXCursor_CXXBaseSpecifier branch: the base's type built
             // through the CXType factory (structural buildWrappedType here, brick 4),
-            // isPublic from the access specifier, isVirtualBase from `virtual` inheritance.
+            // isPublic always true (the skip above drops every non-public base; #463),
+            // isVirtualBase from `virtual` inheritance.
             // #458: a base pack (`: Bs...`) keeps its pattern, for the instantiation to repeat
             // per element.
             val type = buildWrappedType(base.getType())
