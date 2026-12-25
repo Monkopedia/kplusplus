@@ -25,6 +25,7 @@ import com.monkopedia.krapper.generator.codegen.Operator
 import com.monkopedia.krapper.generator.model.EnumKotlinType
 import com.monkopedia.krapper.generator.model.NullableKotlinType
 import com.monkopedia.krapper.generator.model.TemplatedKotlinType
+import com.monkopedia.krapper.generator.model.WrappedArgument
 import com.monkopedia.krapper.generator.model.WrappedClass
 import com.monkopedia.krapper.generator.model.WrappedElement
 import com.monkopedia.krapper.generator.model.WrappedField
@@ -33,6 +34,7 @@ import com.monkopedia.krapper.generator.model.WrappedMethod
 import com.monkopedia.krapper.generator.model.WrappedNamespace
 import com.monkopedia.krapper.generator.model.WrappedTemplate
 import com.monkopedia.krapper.generator.model.kotlinType
+import com.monkopedia.krapper.generator.model.parentClass
 import com.monkopedia.krapper.generator.model.type.WrappedFunctionPointer
 import com.monkopedia.krapper.generator.model.type.WrappedModifiedType
 import com.monkopedia.krapper.generator.model.type.WrappedOpaqueType
@@ -714,11 +716,35 @@ data class ResolveContext(
         // method/field/class drop sites uniformly. The (debug-gated) log line stays for
         // the live KRAPPER_DEBUG_RESOLVE trace.
         // (#403) A class is named by its type: a specialization's own name is its template's
-        // (`p::Hbp` for `p::Hbp<int>`), so its row would not name what was dropped.
-        val symbol = (element as? WrappedClass)?.type ?: element ?: type
+        // (`p::Hbp` for `p::Hbp<int>`), so its row would not name what was dropped. (#441) A
+        // member is named `$type::member` under its class, as DEDUP and GENERATE rows are: its
+        // own spelling (`fun begin(): …`) does not say which instantiation lost it. A parameter
+        // is named under its method, `$type::method(param)`. The type that failed, which the
+        // member's own spelling used to carry, moves into the reason.
+        val member = when (element) {
+            is WrappedMethod -> element.name
+
+            is WrappedField -> element.name
+
+            is WrappedArgument -> (element.parent as? WrappedMethod)?.let {
+                "${it.name}(${element.name})"
+            }
+
+            else -> null
+        }
+        val owner = element?.parentClass?.type
+        val (symbol, reason) = when {
+            element is WrappedClass -> element.type to message
+
+            member != null && owner != null ->
+                "$owner::$member" to
+                    if (type == null || "$type" in message) message else "$message: $type"
+
+            else -> (element ?: type) to message
+        }
         dropLedger.record(
             symbol = symbol?.toString() ?: "<unknown>",
-            reason = message,
+            reason = reason,
             phase = DropPhase.RESOLVE,
             location = element?.sourceLocation
         )

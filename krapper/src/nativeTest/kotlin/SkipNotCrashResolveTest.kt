@@ -16,8 +16,10 @@
 package com.monkopedia.krapper.generator
 
 import com.monkopedia.krapper.AllowListFilter
+import com.monkopedia.krapper.BindingIndex
 import com.monkopedia.krapper.ErrorPolicy
 import com.monkopedia.krapper.IndexRequest
+import com.monkopedia.krapper.InstantiationRequest
 import com.monkopedia.krapper.KrapperConfig
 import com.monkopedia.krapper.ReferencePolicy
 import com.monkopedia.krapper.Severity
@@ -27,6 +29,7 @@ import com.monkopedia.krapper.generator.model.WrappedArgument
 import com.monkopedia.krapper.generator.model.WrappedClass
 import com.monkopedia.krapper.generator.model.WrappedConstructor
 import com.monkopedia.krapper.generator.model.WrappedElement
+import com.monkopedia.krapper.generator.model.WrappedField
 import com.monkopedia.krapper.generator.model.WrappedMethod
 import com.monkopedia.krapper.generator.model.WrappedNamespace
 import com.monkopedia.krapper.generator.model.WrappedTU
@@ -43,6 +46,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.Json
 
 /**
  * Skip-not-crash at the SURVIVING boundary (issue #89).
@@ -138,7 +142,7 @@ class SkipNotCrashResolveTest {
             "bad" in widget.methodNames(),
             "the unmodelable method must be dropped: ${widget.methodNames()}"
         )
-        val drop = testRun.drops.drops.firstOrNull { "bad" in it.symbol }
+        val drop = testRun.drops.drops.firstOrNull { it.symbol == "Skip::Widget::bad" }
         assertTrue(
             drop != null && drop.phase == DropPhase.RESOLVE,
             "the dropped method must be ledgered as a RESOLVE drop: ${testRun.drops.drops}"
@@ -160,6 +164,31 @@ class SkipNotCrashResolveTest {
         assertTrue(
             testRun.drops.hasDrops(),
             "a dropped symbol must make --fail-on-drop's hasDrops() gate fire"
+        )
+    }
+
+    // #441: a member's RESOLVE row is named `$type::member` under its class, as DEDUP rows are,
+    // so a row on a specialization says which one lost it; a parameter's row is named under its
+    // method. The type that failed, once spelled in the member's own symbol, is in the reason.
+    @Test
+    fun member_resolve_rows_are_named_under_their_class_type() {
+        val missing = WrappedType("Skip::Missing")
+        resolveBoxOfInt {
+            addChild(method("size", intType()))
+            addChild(method("bad", missing))
+            addChild(voidMethod("take", missing))
+            addChild(WrappedField("held", missing))
+        }
+
+        assertEquals(
+            listOf(
+                "Skip::Box<int>::bad" to "Couldn't resolve return: Skip::Missing",
+                "Skip::Box<int>::take(v)" to "Missing type Skip::Missing",
+                "Skip::Box<int>::take" to "Method failed from argument v: Skip::Missing",
+                "Skip::Box<int>::held" to "Field type: Skip::Missing"
+            ),
+            testRun.drops.drops.filter { it.phase == DropPhase.RESOLVE }
+                .map { it.symbol to it.reason }
         )
     }
 
@@ -374,7 +403,8 @@ class SkipNotCrashResolveTest {
     }
 
     // #427: two overloads the model cannot spell (`f(T&&)`, `f(initializer_list<T>)`) both read
-    // `f(unresolveable)`. They are not duplicates: each reaches resolve and is ledgered there.
+    // `f(unresolveable)`, so they are grouped as duplicates (#428). Neither binds, so no DEDUP
+    // row claims one was kept: each is tried and ledgered by its own RESOLVE row.
     @Test
     fun instantiated_unmodelable_overloads_are_not_deduped() {
         resolveBoxOfInt {
@@ -385,7 +415,9 @@ class SkipNotCrashResolveTest {
         assertEquals(emptyList<DropRecord>(), dedupRows())
         assertEquals(
             2,
-            testRun.drops.drops.count { it.phase == DropPhase.RESOLVE && "take" in it.symbol },
+            testRun.drops.drops.count {
+                it.phase == DropPhase.RESOLVE && it.symbol == "Skip::Box<int>::take"
+            },
             "${testRun.drops.drops}"
         )
     }
@@ -433,6 +465,63 @@ class SkipNotCrashResolveTest {
             memberRows.all { it.severity == Severity.WARNING && "value_type" in it.reason },
             "$memberRows"
         )
+    }
+
+    // #442: a const half that fails in forcing pass 1, because it names the container the
+    // request is about to force, is tried again in pass 3 and kept once it binds, under the C
+    // name the non-const half held. It used to be removed as soon as the non-const half bound,
+    // so pass 3 never saw it. The shape is `iterator begin()` / `const_iterator begin() const`.
+    @Test
+    fun const_half_that_fails_before_forcing_is_kept_once_its_container_binds() = runBlocking {
+        val dir = File.createTempDir("krapper_const_half_forcing")
+        try {
+            val header = File(dir, "s.h").also {
+                it.writeText(
+                    "#pragma once\n" +
+                        "namespace s {\n" +
+                        "template<class T> struct ConstIt {\n" +
+                        "  const T *p;\n" +
+                        "  ConstIt(const T *p = nullptr) : p(p) {}\n" +
+                        "};\n" +
+                        "struct Holder {\n" +
+                        "  int v;\n" +
+                        "  int *first() { return &v; }\n" +
+                        "  ConstIt<int> first() const { return &v; }\n" +
+                        "};\n" +
+                        "}\n"
+                )
+            }
+            val out = File(dir, "out")
+            val service = KrapperServiceImpl()
+            service.setConfig(
+                KrapperConfig(
+                    pkg = "s",
+                    compiler = "clang++",
+                    moduleName = "S",
+                    errorPolicy = ErrorPolicy.LOG,
+                    referencePolicy = ReferencePolicy.IGNORE_MISSING,
+                    debug = false
+                )
+            )
+            val indexed = service.index(IndexRequest(listOf(header.path), emptyList()))
+            indexed.filterAndResolve(AllowListFilter(listOf("s::Holder")))
+            indexed.requestInstantiation(InstantiationRequest("s::ConstIt", listOf("int")))
+            // Compiles S.cc.
+            indexed.writeTo(out.path)
+            val holder = File(out, "src/s_Holder.kt").readText()
+            assertTrue("fun first(): ConstIt__Int" in holder, holder)
+            assertTrue("s.internal.s_Holder_first\n" in holder, holder)
+            val drops = Json.decodeFromString(
+                BindingIndex.serializer(),
+                File(out, BindingIndex.FILE_NAME).readText()
+            ).drops.filter { it.symbol == "s::Holder::first" }
+            assertTrue(
+                drops.any { "kept the const half" in it.message && it.location?.line == 9 },
+                "$drops"
+            )
+        } finally {
+            dir.rmR()
+        }
     }
 
     // #427 end to end: a specialization binds both halves of an argument-constness pair, as a

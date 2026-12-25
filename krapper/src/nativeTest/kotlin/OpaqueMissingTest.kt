@@ -143,13 +143,13 @@ class OpaqueMissingTest {
     @Test
     fun by_value_unlisted_class_is_dropped_and_ledgered() {
         val out = generate(listOf("p::User"), ReferencePolicy.OPAQUE_MISSING)
-        val takeVal = "fun takeVal(x: p::Derived): void"
+        val takeVal = "p::User::takeVal"
         assertEquals(
             setOf(
-                "f: p::Val",
-                "fun byval(): p::Derived",
-                "fun cbyval(): const p::Derived",
-                "x: p::Derived",
+                "p::User::f",
+                "p::User::byval",
+                "p::User::cbyval",
+                "p::User::takeVal(x)",
                 takeVal
             ),
             out.index.drops.map { it.symbol }.toSet()

@@ -23,6 +23,9 @@ import com.monkopedia.krapper.InstantiationRequest
 import com.monkopedia.krapper.KrapperConfig
 import com.monkopedia.krapper.ReferencePolicy
 import com.monkopedia.krapper.generator.codegen.File
+import com.monkopedia.krapper.generator.model.WrappedClass
+import com.monkopedia.krapper.generator.model.WrappedElement
+import com.monkopedia.krapper.generator.model.WrappedMethod
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
@@ -50,31 +53,36 @@ class RewrittenMethodLocationTest {
         }
     """.trimIndent()
 
-    /** Resolve [allow] from [header]; Hidden is unlisted, so anything naming it won't bind. */
-    private fun drops(vararg allow: String): List<DropRecord> = runBlocking {
-        val dir = File.createTempDir("krapper_rewritten_location")
-        try {
-            val headerFile = File(dir, "p.h").also { it.writeText(header) }
-            val run = KrapperRun(GenerationContext())
-            KrapperRun.using(run) {
-                val resolver = parseHeader(headerFile.path, "c++14")
-                resolver.findClasses(AllowListFilter(allow.toList()).wrapperFilter())
-                    .resolveAll(resolver, ReferencePolicy.IGNORE_MISSING)
+    /**
+     * Resolve [allow] from [header]; Hidden is unlisted, so anything naming it won't bind.
+     * Returns the drops and the elements [allow] found.
+     */
+    private fun drops(vararg allow: String): Pair<List<DropRecord>, List<WrappedElement>> =
+        runBlocking {
+            val dir = File.createTempDir("krapper_rewritten_location")
+            try {
+                val headerFile = File(dir, "p.h").also { it.writeText(header) }
+                val run = KrapperRun(GenerationContext())
+                val found = KrapperRun.using(run) {
+                    val resolver = parseHeader(headerFile.path, "c++14")
+                    resolver.findClasses(AllowListFilter(allow.toList()).wrapperFilter())
+                        .also { it.resolveAll(resolver, ReferencePolicy.IGNORE_MISSING) }
+                }
+                run.drops.drops.toList() to found
+            } finally {
+                dir.rmR()
             }
-            run.drops.drops.toList()
-        } finally {
-            dir.rmR()
         }
-    }
 
     @Test
     fun rewritten_and_unrewritten_drops_both_keep_their_line() {
-        val all = drops("p::S")
+        val (all, found) = drops("p::S")
         val drops = listOf("viewed", "plain").associateWith { name ->
-            all.single { "$name(" in it.symbol }
+            all.single { it.symbol == "p::S::$name" }
         }
-        val viewed = drops.getValue("viewed").symbol
-        assertTrue(viewed.endsWith("std::string"), "precondition: not rewritten: $viewed")
+        val viewed = found.filterIsInstance<WrappedClass>().single().children
+            .filterIsInstance<WrappedMethod>().single { it.name == "viewed" }
+        assertEquals("std::string", "${viewed.returnType}", "precondition: not rewritten: $viewed")
         val lines = drops.mapValues { it.value.location?.line }
         assertEquals(mapOf("viewed" to 6, "plain" to 7), lines, "$all")
     }

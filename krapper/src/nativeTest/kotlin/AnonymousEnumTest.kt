@@ -148,7 +148,7 @@ class AnonymousEnumTest {
         val t = out.kotlin.getValue("p_T.kt")
         assertTrue("var y: Int" in t, t)
         assertFalse("inner" in t, t)
-        assertTrue("\"symbol\": \"inner: unresolveable\"" in out.index, out.index)
+        assertTrue("\"symbol\": \"p::T::inner\"" in out.index, out.index)
     }
 
     /** `enum { A } *q;` gives no declarator of the enum itself to `decltype`: dropped. */
@@ -159,7 +159,7 @@ class AnonymousEnumTest {
         val s = out.kotlin.getValue("p_S.kt")
         assertTrue("var x: Int" in s, s)
         assertFalse("var q" in s, s)
-        assertTrue("\"symbol\": \"q: unresolveable*\"" in out.index, out.index)
+        assertTrue("\"symbol\": \"p::S::q\"" in out.index, out.index)
     }
 
     /** Must-differ: a typedef names the enum for linkage, so it stays a Kotlin enum class. */
