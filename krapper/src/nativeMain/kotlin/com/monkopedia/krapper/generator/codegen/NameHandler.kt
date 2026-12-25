@@ -15,6 +15,7 @@
  */
 package com.monkopedia.krapper.generator.codegen
 
+import com.monkopedia.krapper.generator.duplicateKey
 import com.monkopedia.krapper.generator.model.MethodType
 import com.monkopedia.krapper.generator.model.WrappedClass
 import com.monkopedia.krapper.generator.model.WrappedElement
@@ -75,7 +76,7 @@ class NameHandler {
         private val nameLookup = mutableMapOf<Any, String>()
 
         override fun WrappedMethod.uniqueCName(params: List<ResolvedArgument>): String =
-            name(this) {
+            name(duplicateKey) {
                 val base = when (methodType) {
                     MethodType.CONSTRUCTOR -> cName + "_new"
 

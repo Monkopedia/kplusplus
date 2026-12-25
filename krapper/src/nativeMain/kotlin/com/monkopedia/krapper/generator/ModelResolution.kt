@@ -265,7 +265,7 @@ private suspend fun WrappedClass.resolveClass(resolverContext: ResolveContext): 
 private suspend fun WrappedClass.resolveMembers(context: ResolveContext): List<ResolvedElement> {
     val members = children.filterNot { isAbstract && it is WrappedConstructor }
     val duplicates = members.filterIsInstance<WrappedMethod>()
-        .groupBy { m -> Triple(m.methodType, m.name, m.args.map { it.type.toString() }) }
+        .groupBy { it.duplicateKey }
         .values.filter { it.size > 1 }
         .flatMap { copies -> copies.map { it to copies } }
         .toMap()
@@ -289,6 +289,15 @@ private suspend fun WrappedClass.resolveMembers(context: ResolveContext): List<R
 // ledgered by its RESOLVE row; one never tried, because an earlier copy bound, by a DEDUP row
 // at INFO, since the binding it duplicates exists (#196). If none binds, every copy's RESOLVE
 // row says why and nothing is removed.
+//
+// #442: only the copies never tried are removed. A copy that failed stays a child: forcing
+// pass 3 re-resolves this shared class once a container is bound, and a const half that failed
+// in pass 1 must be tried again then, or the non-const half stays bound in its place.
+// Methods with equal keys are copies of one binding: at most one binds per resolve, and all of
+// them share its C name (NameHandler), so a later pass that binds another copy keeps the name.
+internal val WrappedMethod.duplicateKey: Any
+    get() = Triple(methodType, name, args.map { it.type.toString() })
+
 private suspend fun WrappedClass.resolveDuplicates(
     copies: List<WrappedMethod>,
     context: ResolveContext
@@ -296,7 +305,8 @@ private suspend fun WrappedClass.resolveDuplicates(
     val ordered = copies.sortedByDescending { it.isConst }
     for ((index, copy) in ordered.withIndex()) {
         val resolved = copy.resolve(context) ?: continue
-        for (other in ordered.drop(index + 1)) {
+        val untried = ordered.drop(index + 1)
+        for (other in untried) {
             // #408: named by type, as notifyFailed names a class: a specialization's own name
             // is its template's, and a bare name drops the namespace.
             dropLedger.record(
@@ -311,8 +321,7 @@ private suspend fun WrappedClass.resolveDuplicates(
                 severity = Severity.INFO
             )
         }
-        // Settled: a later resolve of this shared class sees only the copy kept.
-        copies.filter { it !== copy }.forEach(::removeChild)
+        untried.forEach(::removeChild)
         return copy to resolved
     }
     return null

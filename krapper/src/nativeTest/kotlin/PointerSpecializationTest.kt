@@ -1424,7 +1424,7 @@ class PointerSpecializationTest {
         val expected = "template recursion too deep: completing p::P<int> reaches the parse's " +
             "recursion depth limit of ${postParseTemplateDepth()}"
         assertTrue(expected in spec.message, spec.message)
-        assertTrue(drops.any { it.symbol == "x: p::P<int>*" }, "$drops")
+        assertTrue(drops.any { it.symbol == "p::User::x" }, "$drops")
     }
 
     // Runs [decls] alone (the fixture's deliberately broken templates left out) under

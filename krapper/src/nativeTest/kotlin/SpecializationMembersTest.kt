@@ -306,7 +306,7 @@ class SpecializationMembersTest {
             "};\n" +
             "struct User { Wq<int> *w; };\n"
     ) { _, drops ->
-        val row = drops.single { "${it.symbol}".startsWith("v_0:") }
+        val row = drops.single { it.symbol == "p::Wq<int>::mv(v_0)" }
         assertEquals(4, row.location?.line, "$drops")
     }
 

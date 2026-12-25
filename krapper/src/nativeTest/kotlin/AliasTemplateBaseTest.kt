@@ -94,7 +94,7 @@ class AliasTemplateBaseTest {
             "template<class T> using IdT = typename Id<T>::type;\n" +
             "template<class T> struct Hx { void f(IdT<T> a); void f(IdT<Box<T>> a); int s; };\n"
         val (_, drops) = generate(decls + hx, "Hx<int> *hx;")
-        val rows = drops.filter { it.startsWith("fun f(") }
+        val rows = drops.filter { it.startsWith("p::Hx<int>::f: ") }
         assertEquals(2, rows.size, "$rows")
         assertTrue(rows.any { "IdT<T>" in it } && rows.any { "IdT<Box<T>" in it }, "$rows")
     }

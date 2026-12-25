@@ -77,7 +77,7 @@ class DeclarationLocationTest {
 
     @Test
     fun dropped_argument_is_reported_at_its_parameter() {
-        assertEquals(10, dropLine { it.symbol.startsWith("h: ") }, "${parsed.drops}")
+        assertEquals(10, dropLine { it.symbol == "p::Shown::take(h)" }, "${parsed.drops}")
     }
 
     @Test
