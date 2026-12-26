@@ -17,6 +17,7 @@ package com.monkopedia.krapper.generator
 
 import com.monkopedia.krapper.AllowListFilter
 import com.monkopedia.krapper.BindingIndex
+import com.monkopedia.krapper.DiagnosticPhase
 import com.monkopedia.krapper.ErrorPolicy
 import com.monkopedia.krapper.IndexRequest
 import com.monkopedia.krapper.InstantiationRequest
@@ -471,6 +472,8 @@ class SkipNotCrashResolveTest {
     // request is about to force, is tried again in pass 3 and kept once it binds, under the C
     // name the non-const half held. It used to be removed as soon as the non-const half bound,
     // so pass 3 never saw it. The shape is `iterator begin()` / `const_iterator begin() const`.
+    // #471: the RESOLVE rows the const half got before pass 3 recovered it are retracted, while
+    // `last()`, over a `ConstIt<char>` nothing binds, keeps the one row pass 3 gave it.
     @Test
     fun const_half_that_fails_before_forcing_is_kept_once_its_container_binds() = runBlocking {
         val dir = File.createTempDir("krapper_const_half_forcing")
@@ -487,6 +490,7 @@ class SkipNotCrashResolveTest {
                         "  int v;\n" +
                         "  int *first() { return &v; }\n" +
                         "  ConstIt<int> first() const { return &v; }\n" +
+                        "  ConstIt<char> last() const { return nullptr; }\n" +
                         "};\n" +
                         "}\n"
                 )
@@ -511,14 +515,18 @@ class SkipNotCrashResolveTest {
             val holder = File(out, "src/s_Holder.kt").readText()
             assertTrue("fun first(): ConstIt__Int" in holder, holder)
             assertTrue("s.internal.s_Holder_first\n" in holder, holder)
-            val drops = Json.decodeFromString(
+            val index = Json.decodeFromString(
                 BindingIndex.serializer(),
                 File(out, BindingIndex.FILE_NAME).readText()
-            ).drops.filter { it.symbol == "s::Holder::first" }
+            )
+            val drops = index.drops.filter { it.symbol == "s::Holder::first" }
             assertTrue(
                 drops.any { "kept the const half" in it.message && it.location?.line == 9 },
                 "$drops"
             )
+            assertTrue(drops.none { it.phase == DiagnosticPhase.RESOLVE }, "$drops")
+            val last = index.drops.filter { it.symbol == "s::Holder::last" }
+            assertEquals(listOf(DiagnosticPhase.RESOLVE), last.map { it.phase }, "$last")
         } finally {
             dir.rmR()
         }

@@ -69,7 +69,9 @@ data class DropRecord(
     val location: SourceLocation? = null,
     val severity: Severity = Severity.WARNING,
     /** What the consumer sees in Kotlin; see [DropLedger.diagnostics]. */
-    val hint: String = NO_BINDING_HINT
+    val hint: String = NO_BINDING_HINT,
+    /** The class a member's RESOLVE row is under; see [DropLedger.supersedeMembers]. */
+    val owner: String? = null
 )
 
 /** The hint of a drop that leaves its symbol with no Kotlin binding: almost every one. */
@@ -116,7 +118,8 @@ class DropLedger {
         phase: DropPhase,
         location: SourceLocation? = null,
         severity: Severity = Severity.WARNING,
-        hint: String = NO_BINDING_HINT
+        hint: String = NO_BINDING_HINT,
+        owner: String? = null
     ) {
         // Clang reports a location spelled as the path reached it — relative to krapper's cwd
         // when the header was passed relatively, `/../lib64/gcc/.../../..` for a toolchain
@@ -126,7 +129,16 @@ class DropLedger {
         // two would name the file differently (#279).
         val canonical = location?.let { it.copy(file = canonicalPath(it.file)) }
         val named = if (location != null && symbol == location.toString()) "$canonical" else symbol
-        records.add(DropRecord(named, reason, phase, canonical, severity, hint))
+        records.add(DropRecord(named, reason, phase, canonical, severity, hint, owner))
+    }
+
+    /**
+     * Retract the RESOLVE rows of [owners]' members recorded before the first [round] rows
+     * (#471): each owner was resolved again since, and that later round's rows are the outcome.
+     * A member it bound has no row; one it failed again has the row it recorded.
+     */
+    fun supersedeMembers(owners: Set<String>, round: Int) {
+        records.subList(0, round).retainAll { it.phase != DropPhase.RESOLVE || it.owner !in owners }
     }
 
     /**

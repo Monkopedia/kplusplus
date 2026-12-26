@@ -422,10 +422,13 @@ suspend fun List<WrappedElement>.resolveForcing(
     // shape and seeds the shared tracker so pass 2's container force stays bounded — skipping a
     // class there could shift its first resolution into pass 2's INCLUDE_MISSING and change output.
     val containerConsumers = boundClasses.filter { it.referencesAnyContainer(containerMatchKeys) }
+    // #471: a consumer pass 3 rebuilt is emitted as rebuilt, so the rows its members got from
+    // earlier resolves (the main one, pass 1, an earlier request) are retracted for this pass's.
+    // A member it recovered keeps no row; one still dropped keeps the row pass 3 recorded.
+    val round = dropLedger.drops.size
     Diag.timed("forcing pass 3 (recover ${containerConsumers.size} consumer(s))") {
-        containerConsumers.forEach {
-            pass3.resolve(it.type)
-        }
+        val rebuilt = containerConsumers.filter { pass3.resolve(it.type) != null }
+        dropLedger.supersedeMembers(rebuilt.mapTo(mutableSetOf()) { "${it.type}" }, round)
     }
 
     baseContext.settleGrowthCuts()
@@ -746,7 +749,8 @@ data class ResolveContext(
             symbol = symbol?.toString() ?: "<unknown>",
             reason = reason,
             phase = DropPhase.RESOLVE,
-            location = element?.sourceLocation
+            location = element?.sourceLocation,
+            owner = owner?.takeIf { member != null }?.toString()
         )
         if (debugFilter?.invoke(element, type, message) == true) {
             Log.w("$element failed resolving $type: $message")
