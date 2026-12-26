@@ -62,21 +62,29 @@ class NameHandler {
 
     fun namerFor(wrappedClass: WrappedClass): Namer = namerStorage.getOrPut(wrappedClass) {
         NamerImpl(
-            cName = wrappedClass.type.toString().cleanupName()
+            cName = wrappedClass.type.toString().cleanupName(),
+            sharesCopies = true
         )
     }
 
     fun namerFor(wrappedClass: WrappedNamespace): Namer = namerStorage.getOrPut(wrappedClass) {
         NamerImpl(
-            cName = wrappedClass.fullyQualified.cleanupName()
+            cName = wrappedClass.fullyQualified.cleanupName(),
+            sharesCopies = false
         )
     }
 
-    private inner class NamerImpl(override val cName: String) : Namer {
+    /**
+     * [sharesCopies]: methods with one [duplicateKey] share a C name. Only a class's may: its
+     * dedup binds at most one copy (#442). A namespace has no dedup, so two free functions of
+     * one key that both bind must each keep their own name (#469).
+     */
+    private inner class NamerImpl(override val cName: String, private val sharesCopies: Boolean) :
+        Namer {
         private val nameLookup = mutableMapOf<Any, String>()
 
         override fun WrappedMethod.uniqueCName(params: List<ResolvedArgument>): String =
-            name(duplicateKey) {
+            name(if (sharesCopies) duplicateKey else this) {
                 val base = when (methodType) {
                     MethodType.CONSTRUCTOR -> cName + "_new"
 
