@@ -84,6 +84,7 @@ import com.monkopedia.krapper.generator.resolvedmodel.ResolvedElement
 import com.monkopedia.krapper.generator.resolvedmodel.ResolvedField
 import com.monkopedia.krapper.generator.resolvedmodel.ResolvedMethod
 import com.monkopedia.krapper.generator.resolvedmodel.ResolvedNamespace
+import com.monkopedia.krapper.generator.resolvedmodel.freeFunctionQualifiedName
 import com.monkopedia.krapper.generator.resolvedmodel.type.ResolvedType
 import com.monkopedia.krapper.parser.CppParser
 import kotlin.math.min
@@ -393,14 +394,11 @@ fun FilterDefinition.resolveFilter(): (ResolvedElement) -> Boolean {
             return { element ->
                 (element is ResolvedClass && element.type.type in allow) ||
                     // T1.0c (resolved side, mirror of wrapperFilter): match a free
-                    // function (STATIC method, no parent class) by `<qualified>::<name>`.
-                    // `qualified` carries only the enclosing namespace, so append `name`.
+                    // function (STATIC method, no parent class) by its qualified name.
                     (
                         element is ResolvedMethod && element.methodType == STATIC &&
                             element.parentClass == null &&
-                            element.qualified.let {
-                                if (it.isEmpty()) element.name else "$it::${element.name}"
-                            } in allow
+                            element.freeFunctionQualifiedName in allow
                         )
             }
         }
