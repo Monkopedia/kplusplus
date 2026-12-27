@@ -758,7 +758,12 @@ suspend fun WrappedArgument.resolveArgument(resolverContext: ResolveContext): Re
     }
     val mapped =
         resolverContext.mapAndResolve(unreferencedType)
-            ?: return resolverContext.notifyFailed(this, unreferencedType, "Missing type $type")
+            ?: return resolverContext.notifyFailed(
+                this,
+                unreferencedType,
+                "Missing type $type",
+                messageNamesType = true
+            )
     if (!type.isReference && mapped.first.isOpaqueValue) {
         return resolverContext.notifyFailed(this, type, OPAQUE_BY_VALUE)
     }

@@ -711,7 +711,11 @@ data class ResolveContext(
     suspend fun <T> notifyFailed(
         element: WrappedElement?,
         type: WrappedType?,
-        message: String
+        message: String,
+        // (#470) True when [message] already spells [type], so a member's reason does not
+        // name it twice. Said per call site: a substring test is fooled by a short type
+        // (`int` inside "pointed").
+        messageNamesType: Boolean = false
     ): T? {
         // Ledger every resolve-phase drop so the end-of-run report can diff it against
         // the requested allowlist. This is the central choke point: every model element
@@ -741,7 +745,7 @@ data class ResolveContext(
 
             member != null && owner != null ->
                 "$owner::$member" to
-                    if (type == null || "$type" in message) message else "$message: $type"
+                    if (type == null || messageNamesType) message else "$message: $type"
 
             else -> (element ?: type) to message
         }
