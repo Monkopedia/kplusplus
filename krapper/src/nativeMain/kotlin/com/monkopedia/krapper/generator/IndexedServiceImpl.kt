@@ -49,6 +49,7 @@ import com.monkopedia.krapper.generator.model.type.WrappedType
 import com.monkopedia.krapper.generator.resolvedmodel.ResolvedClass
 import com.monkopedia.krapper.generator.resolvedmodel.ResolvedElement
 import com.monkopedia.krapper.generator.resolvedmodel.ResolvedMethod
+import com.monkopedia.krapper.generator.resolvedmodel.freeFunctionQualifiedName
 import com.monkopedia.krapper.generator.resolvedmodel.recursiveSequence
 import com.monkopedia.krapper.generator.resolvedmodel.type.ResolvedCType
 import com.monkopedia.krapper.generator.resolvedmodel.type.ResolvedKotlinType
@@ -355,13 +356,13 @@ class IndexedServiceImpl(private val config: KrapperConfig, private val request:
                 request.headerDirectories
             )
         )
-        val bound = bindings.emitted.filterIsInstance<ResolvedClass>().map { it.type.toString() }
+        val bound = boundSymbols(bindings.emitted)
         // #363: a growth cut another resolve of the run went on to bind is not a drop.
         run.growthCutRows.values.filter { it.symbol !in bound }.forEach {
             run.drops.record(it.symbol, it.reason, it.phase, it.location)
         }
         writeBindingIndex(outputBase, bindings.emitted)
-        reportDrops(bindings.emitted)
+        reportDrops(bound)
         Log.i("Code generation complete")
     }
 
@@ -463,13 +464,24 @@ class IndexedServiceImpl(private val config: KrapperConfig, private val request:
     }
 
     /**
+     * What [emitted] binds, spelled as an allowlist entry names it: each class, and each free
+     * function (a top-level method; #475).
+     */
+    private fun boundSymbols(emitted: List<ResolvedElement>): List<String> = emitted.mapNotNull {
+        when (it) {
+            is ResolvedClass -> it.type.toString()
+            is ResolvedMethod -> it.freeFunctionQualifiedName
+            else -> null
+        }
+    }
+
+    /**
      * Emit the drop-ledger report (requested / bound / dropped + the dropped list and any
      * requested-but-uncovered entries) and, when [KrapperConfig.failOnDrop] is set, fail
      * the run if anything was dropped. Default (failOnDrop=false) only logs, so existing
      * green runs are unchanged: drops are surfaced but never fatal unless opted in.
      */
-    private suspend fun reportDrops(emitted: List<ResolvedElement>) {
-        val bound = emitted.filterIsInstance<ResolvedClass>().map { it.type.toString() }
+    private suspend fun reportDrops(bound: List<String>) {
         Log.i(run.drops.report(requested, bound))
         // #185: the same ledger, structured — so a remote driver gets each drop as
         // {severity, symbol, file:line:col, reason} instead of having to scrape the report.

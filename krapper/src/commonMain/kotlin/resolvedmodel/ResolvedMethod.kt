@@ -258,6 +258,12 @@ enum class ArgumentCastMode {
     STD_MOVE
 }
 
+// A free function's fully-qualified spelling (`<namespace>::<name>`, or `<name>` at file scope):
+// `qualified` carries only the enclosing namespace. Mirror of WrappedMethod's, so an allowlist
+// entry matches, and the drop ledger counts as bound, the same spelling.
+val ResolvedMethod.freeFunctionQualifiedName: String
+    get() = qualified.let { if (it.isEmpty()) name else "$it::$name" }
+
 @Serializable
 data class ResolvedArgument(
     val name: String,
