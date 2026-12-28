@@ -18,6 +18,7 @@ package com.monkopedia.krapper.generator
 import com.monkopedia.krapper.AllowListFilter
 import com.monkopedia.krapper.ErrorPolicy
 import com.monkopedia.krapper.IndexRequest
+import com.monkopedia.krapper.InstantiationRequest
 import com.monkopedia.krapper.KrapperConfig
 import com.monkopedia.krapper.ReferencePolicy
 import com.monkopedia.krapper.generator.codegen.File
@@ -27,13 +28,14 @@ import kotlin.test.assertTrue
 import kotlinx.coroutines.runBlocking
 
 /**
- * One binding per C++ free function (#474), calling a wrapper of its own (#469): redeclarations
- * bind once, and different functions of one `duplicateKey` each keep their own C name.
+ * One binding per C++ free function and namespace (#474), calling a wrapper of its own (#469):
+ * redeclarations bind once, and different functions of one `duplicateKey` each keep their own
+ * C name.
  */
 class FreeFunctionCNameTest {
 
     private class Output(val wrapper: String, val kotlin: String, val index: String) {
-        val defined = Regex("""^\w+ (\w+)\(.*\) \{$""", RegexOption.MULTILINE)
+        val defined = Regex("""^\w+ (\w*_f(?:__\w+)?)\(.*\) \{$""", RegexOption.MULTILINE)
             .findAll(wrapper).map { it.groupValues[1] }.toList()
         val called = Regex("""return (\w+)\(""")
             .findAll(kotlin).map { it.groupValues[1] }.toList()
@@ -41,8 +43,11 @@ class FreeFunctionCNameTest {
             .findAll(kotlin).map { it.groupValues[1] }.toList()
     }
 
-    /** Binds `p::f` and `p::q::f` of [header], and checks each binding calls its own wrapper. */
-    private fun generate(header: String): Output = runBlocking {
+    /**
+     * Binds `p::f` and `p::q::f` of [header], then instantiates the class template [forced] for
+     * `int`, and checks each binding calls its own wrapper.
+     */
+    private fun generate(header: String, forced: String? = null): Output = runBlocking {
         val dir = File.createTempDir("krapper_free_cname")
         try {
             val headerFile = File(dir, "p.h").also { it.writeText("#pragma once\n$header\n") }
@@ -60,6 +65,7 @@ class FreeFunctionCNameTest {
             )
             val indexed = service.index(IndexRequest(listOf(headerFile.path), emptyList()))
             indexed.filterAndResolve(AllowListFilter(listOf("p::f", "p::q::f")))
+            forced?.let { indexed.requestInstantiation(InstantiationRequest(it, listOf("int"))) }
             indexed.writeTo(out.path)
             assertTrue(File(out, "libP.a").exists(), "the wrapper did not compile")
             Output(
@@ -131,6 +137,31 @@ class FreeFunctionCNameTest {
             generate("namespace p { typedef int (*Cb)(int); $it }").signatures.single()
         }
         assertEquals(listOf(true, true), signatures.map { it.startsWith("f(x: Int, cb: ") })
+    }
+
+    // Clang makes one function of an `extern "C"` one's declarations in every namespace, but
+    // `p::f` and `p::q::f` are two names a caller uses. Each keeps its own declarations.
+    @Test
+    fun a_c_function_binds_in_each_namespace_that_declares_it() {
+        val declared =
+            "namespace p { namespace q { } }\nextern \"C\" { namespace p { int f(int x); " +
+                "namespace q { int f(int); } } }"
+        assertBinds(
+            declared to listOf("f(x: Int)", "f(_arg_0: Int)"),
+            "$declared\ninline int p::f(int y) { return y; }" to
+                listOf("f(y: Int)", "f(_arg_0: Int)")
+        )
+    }
+
+    // An instantiation re-resolves the functions already bound, and its copy is the one written.
+    @Test
+    fun an_instantiation_keeps_the_declaration_that_won() {
+        val out = generate(
+            "namespace p { template <typename T> struct Box { T v; };\n" +
+                "int f(int x, int y); int f(int x, int y = 7); }",
+            forced = "p::Box"
+        )
+        assertEquals(listOf("f(x: Int, y: Int = 7)"), out.signatures)
     }
 
     // A direct child of a linkage block does not bind, nor does a definition outside the

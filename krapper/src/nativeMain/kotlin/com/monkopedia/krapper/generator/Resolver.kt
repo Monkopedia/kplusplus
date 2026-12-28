@@ -172,7 +172,8 @@ suspend fun List<WrappedElement>.resolveAll(
 }
 
 /**
- * Resolves the namespace-scoped free functions of [this], each C++ function once (#474).
+ * Resolves the namespace-scoped free functions of [this], each C++ function once per
+ * namespace that declares it (#474, [WrappedMethod.usr]).
  *
  * Of a function's redeclarations the LAST that binds every parameter wins: C++ gives it the
  * default arguments of all those before it, and the parser the names it leaves out. Failing one,

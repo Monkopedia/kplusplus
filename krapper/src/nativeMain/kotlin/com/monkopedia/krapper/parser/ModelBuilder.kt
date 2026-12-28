@@ -218,7 +218,7 @@ private class ModelBuilder(
     private val classes = mutableMapOf<String, WrappedClass>()
     private val templates = mutableMapOf<String, WrappedTemplate>()
 
-    // #474: the last declaration walked of each free function, by identity. Every declaration
+    // #474: the last declaration walked of each free function, by its usr. Every declaration
     // stays an element: they can spell one type differently (a function pointer binds only
     // through its typedef), so the resolver picks the one that binds (resolveFunctions).
     private val functions = mutableMapOf<String, WrappedMethod>()
@@ -645,7 +645,7 @@ private class ModelBuilder(
                 // STATIC when the semantic parent is not a class).
                 val redeclaration = buildFunction(function).locatedAt(decl)
                 // `int p::f(int) { ... }` outside p redeclares p's function, not one of [parent].
-                val previous = functions.put(decl.cppUsr(), redeclaration)
+                val previous = functions.put(redeclaration.usr!!, redeclaration)
                 val home = previous?.parent?.takeIf { decl.isOutOfLine() } ?: parent
                 home.addChild(redeclaration)
             }
@@ -1190,7 +1190,9 @@ private class ModelBuilder(
         val name = function.asNamedDecl().getNameAsString() ?: error("function without a name")
         val returnType = buildWrappedType(function.getReturnType())
         WrappedMethod(name, returnType, MethodType.STATIC).also {
-            it.usr = function.asDecl().cppUsr()
+            // Clang chains an `extern "C"` function's declarations across namespaces, so its
+            // canonical declaration alone would merge `p::f` and `r::f`.
+            it.usr = "${function.asDecl().cppUsr()} ${qualifiedName(function.asNamedDecl())}"
             it.addArgs(function)
         }
     }
@@ -1204,7 +1206,7 @@ private class ModelBuilder(
         val written = params.map { it.asNamedDecl().getNameAsString().orEmpty() }
         // #474: only a free function has one, whose names stand in for those left out here. Its
         // defaults need no such help: clang gives a redeclaration those of the ones before it.
-        val previous = functions[function.asDecl().cppUsr()]
+        val previous = usr?.let(functions::get)
         for ((i, param) in params.withIndex()) {
             // Unnamed parameter (e.g. `void freeFunction(int)`) falls back to the same
             // positional name the libclang front-end synthesizes.
