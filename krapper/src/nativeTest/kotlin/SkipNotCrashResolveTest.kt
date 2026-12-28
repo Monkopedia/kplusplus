@@ -532,6 +532,61 @@ class SkipNotCrashResolveTest {
         }
     }
 
+    // #476: rebuilding a consumer in pass 3 retracts its members' earlier rows, not those of a
+    // class nested in it. The main resolve ledgers the requested `Inner` as an "Empty class".
+    // Forcing no longer has `Inner` in scope, as it is not bound, so the rebuild of `Outer`
+    // records only a vaguer row, and nothing would say why if the first one went.
+    // `first()`, recovered with no row left, is the control: `Outer` was rebuilt and superseded.
+    @Test
+    fun nested_class_row_survives_its_enclosing_class_being_rebuilt() = runBlocking {
+        val dir = File.createTempDir("krapper_nested_row_forcing")
+        try {
+            val header = File(dir, "s.h").also {
+                it.writeText(
+                    "#pragma once\n" +
+                        "namespace s {\n" +
+                        "template<class T> struct It { T *p; };\n" +
+                        "struct Outer {\n" +
+                        "  struct Inner {};\n" +
+                        "  It<int> *first() { return nullptr; }\n" +
+                        "};\n" +
+                        "}\n"
+                )
+            }
+            val out = File(dir, "out")
+            val service = KrapperServiceImpl()
+            service.setConfig(
+                KrapperConfig(
+                    pkg = "s",
+                    compiler = "clang++",
+                    moduleName = "S",
+                    errorPolicy = ErrorPolicy.LOG,
+                    referencePolicy = ReferencePolicy.IGNORE_MISSING,
+                    debug = false
+                )
+            )
+            val indexed = service.index(IndexRequest(listOf(header.path), emptyList()))
+            indexed.filterAndResolve(AllowListFilter(listOf("s::Outer", "s::Outer::Inner")))
+            indexed.requestInstantiation(InstantiationRequest("s::It", listOf("int")))
+            indexed.writeTo(out.path)
+            val index = Json.decodeFromString(
+                BindingIndex.serializer(),
+                File(out, BindingIndex.FILE_NAME).readText()
+            )
+            assertTrue("fun first(): It__Int" in File(out, "src/s_Outer.kt").readText())
+            val first = index.drops.filter { it.symbol == "s::Outer::first" }
+            assertEquals(emptyList(), first, "Outer must be rebuilt and first() superseded")
+            assertTrue(index.bindings.none { it.spec == "s::Outer::Inner" }, "${index.bindings}")
+            val inner = index.drops.filter { it.symbol == "s::Outer::Inner" }
+            assertTrue(
+                inner.any { it.phase == DiagnosticPhase.RESOLVE && it.message == "Empty class" },
+                "$inner"
+            )
+        } finally {
+            dir.rmR()
+        }
+    }
+
     // #427 end to end: a specialization binds both halves of an argument-constness pair, as a
     // plain class does, and the generated wrapper (compiled by the run) and Kotlin both compile.
     @Test
