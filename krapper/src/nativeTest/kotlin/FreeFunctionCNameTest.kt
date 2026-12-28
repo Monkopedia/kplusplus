@@ -27,20 +27,25 @@ import kotlin.test.assertTrue
 import kotlinx.coroutines.runBlocking
 
 /**
- * #469: methods of one `duplicateKey` share a C name only in a class, whose dedup binds one of
- * them. Free functions have no dedup: a redeclared `p::f(int)` is two free functions of one key
- * that both bind. Sharing `p_f` left the C writer to rename the second wrapper `_p_f`, which
- * nothing called, while both Kotlin facades called `p_f`.
+ * One binding per C++ free function (#474), calling a wrapper of its own (#469): redeclarations
+ * bind once, and different functions of one `duplicateKey` each keep their own C name.
  */
 class FreeFunctionCNameTest {
 
-    private class Output(val wrapper: String, val kotlin: String, val index: String)
+    private class Output(val wrapper: String, val kotlin: String, val index: String) {
+        val defined = Regex("""^\w+ (\w+)\(.*\) \{$""", RegexOption.MULTILINE)
+            .findAll(wrapper).map { it.groupValues[1] }.toList()
+        val called = Regex("""return (\w+)\(""")
+            .findAll(kotlin).map { it.groupValues[1] }.toList()
+        val signatures = Regex("""fun (\w+\(.*\)): \w+ \{""")
+            .findAll(kotlin).map { it.groupValues[1] }.toList()
+    }
 
-    private fun generate(body: String): Output = runBlocking {
+    /** Binds `p::f` and `p::q::f` of [header], and checks each binding calls its own wrapper. */
+    private fun generate(header: String): Output = runBlocking {
         val dir = File.createTempDir("krapper_free_cname")
         try {
-            val headerFile = File(dir, "p.h")
-                .also { it.writeText("#pragma once\nnamespace p {\n$body\n}\n") }
+            val headerFile = File(dir, "p.h").also { it.writeText("#pragma once\n$header\n") }
             val out = File(dir, "out")
             val service = KrapperServiceImpl()
             service.setConfig(
@@ -54,28 +59,97 @@ class FreeFunctionCNameTest {
                 )
             )
             val indexed = service.index(IndexRequest(listOf(headerFile.path), emptyList()))
-            indexed.filterAndResolve(AllowListFilter(listOf("p::f")))
+            indexed.filterAndResolve(AllowListFilter(listOf("p::f", "p::q::f")))
             indexed.writeTo(out.path)
             assertTrue(File(out, "libP.a").exists(), "the wrapper did not compile")
             Output(
                 File(out, "P.cc").readText(),
-                File(out, "src/p_Functions.kt").readText(),
+                File(out, "src").listFiles().filter { it.name.endsWith("_Functions.kt") }
+                    .joinToString("\n") { it.readText() },
                 File(out, "binding-index.json").readText()
             )
         } finally {
             dir.rmR()
         }
+    }.also { assertEquals(it.defined.sorted(), it.called.sorted(), "${it.wrapper}\n${it.kotlin}") }
+
+    /** Asserts that each header of [cases] binds the given signatures, and drops nothing. */
+    private fun assertBinds(vararg cases: Pair<String, List<String>>) {
+        val outs = cases.map { (header, _) -> generate(header) }
+        assertEquals(cases.map { it.second.sorted() }, outs.map { it.signatures.sorted() })
+        for (out in outs) assertTrue("\"drops\": []" in out.index, out.index)
     }
 
     @Test
-    fun redeclared_free_functions_each_call_their_own_wrapper() {
-        val out = generate("int f(int x);\nint f(int x);")
-        val defined = Regex("""^int (\w+)\(int x\) \{$""", RegexOption.MULTILINE)
-            .findAll(out.wrapper).map { it.groupValues[1] }.toList()
-        val called = Regex("""return (\w+)\(x\)""")
-            .findAll(out.kotlin).map { it.groupValues[1] }.toList()
-        assertEquals(2, defined.distinct().size, out.wrapper)
-        assertEquals(defined.sorted(), called.sorted(), "${out.wrapper}\n${out.kotlin}")
-        assertTrue("\"drops\": []" in out.index, out.index)
+    fun a_redeclared_function_binds_once() {
+        val once = listOf("f(x: Int)")
+        assertBinds(
+            "namespace p { int f(int x); int f(int x); }" to once,
+            "namespace p { int f(int x); }\nnamespace p { inline int f(int x) { return x; } }" to
+                once,
+            "namespace p { static int f(int x); static int f(int x) { return x; } }" to once
+        )
+    }
+
+    @Test
+    fun each_overload_binds_once() {
+        assertBinds(
+            "namespace p { int f(int x); int f(double x); int f(int x, int y); }\n" +
+                "namespace p { int f(double x); int f(int x); }" to
+                listOf("f(x: Int)", "_f(x: Double)", "__f(x: Int, y: Int)")
+        )
+    }
+
+    // #469: `f(int)` and `f<int>(int)` have one duplicateKey but are two functions.
+    @Test
+    fun different_functions_of_one_key_each_call_their_own_wrapper() {
+        assertBinds(
+            "namespace p { template <typename T> int f(T x) { return 1; }\n" +
+                "template <> inline int f<int>(int x) { return 2; }\nint f(int x); }" to
+                listOf("f(x: Int)", "_f(x: Int)")
+        )
+    }
+
+    @Test
+    fun the_binding_has_the_defaults_and_names_of_every_declaration() {
+        assertBinds(
+            "namespace p { int f(int x, int y); int f(int, int y = 7); int f(int x = 3, int); }" to
+                listOf("f(x: Int = 3, y: Int = 7)"),
+            "namespace p { int f(int x = 3); int f(int); }" to listOf("f(x: Int = 3)"),
+            // Position 0 may not take the name `x` that the last declaration gives position 1.
+            "namespace p { int f(int x, int); int f(int, int x); }" to
+                listOf("f(_arg_0: Int, x: Int)")
+        )
+    }
+
+    // A function pointer binds only through its typedef, whichever declaration has it.
+    @Test
+    fun a_declaration_that_binds_wins_over_a_later_one_that_does_not() {
+        val typed = "int f(int x, Cb cb);"
+        val bare = "int f(int x, int (*cb)(int));"
+        val signatures = listOf(typed + bare, bare + typed).map {
+            generate("namespace p { typedef int (*Cb)(int); $it }").signatures.single()
+        }
+        assertEquals(listOf(true, true), signatures.map { it.startsWith("f(x: Int, cb: ") })
+    }
+
+    // A direct child of a linkage block does not bind, nor does a definition outside the
+    // namespace. Neither may cost the function the declaration that does.
+    @Test
+    fun a_declaration_that_does_not_bind_hides_none_that_does() {
+        val linkage = "extern \"C\" { int f(int x); }"
+        assertBinds(
+            "namespace p { $linkage int f(int x); }" to listOf("f(x: Int)"),
+            "namespace p { $linkage }\ninline int p::f(int x) { return x; }\n" +
+                "namespace p { int f(int x); }" to listOf("f(x: Int)")
+        )
+    }
+
+    @Test
+    fun an_out_of_line_definition_binds_in_the_function_s_own_namespace() {
+        assertBinds(
+            "namespace p { namespace q { int f(int x); }\n" +
+                "inline int q::f(int y) { return y; } }" to listOf("f(y: Int)")
+        )
     }
 }

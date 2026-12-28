@@ -146,6 +146,26 @@ class FreeFunctionDedupTest {
         )
     }
 
+    // #474: a declaration whose defaulted parameter does not resolve binds without it, but only
+    // when no other declaration of the function binds it.
+    @Test
+    fun a_redeclaration_that_binds_every_parameter_wins_over_one_that_omits_a_default() {
+        fun declare(ns: WrappedNamespace, second: WrappedType) {
+            freeFn(ns, "pick", listOf(WrappedType("int"))).let {
+                it.usr = "cpp:1"
+                it.addChild(WrappedArgument("b", second, hasDefault = true, defaultValue = "{}"))
+            }
+        }
+        val full = WrappedType("double")
+        val missing = WrappedType("Ns::Missing")
+        fun bound(vararg seconds: WrappedType) =
+            resolveFreeFns { ns -> seconds.forEach { declare(ns, it) } }
+                .filterIsInstance<ResolvedMethod>().map { it.args.size }
+        assertEquals(listOf(1), bound(missing))
+        assertEquals(listOf(2), bound(full, missing))
+        assertEquals(listOf(2), bound(missing, full))
+    }
+
     // Dedup is order-independent: shuffling the forcing copies yields the same surviving
     // identities (the bootstrap reproducibility property #60/#62 depend on).
     @Test

@@ -131,6 +131,11 @@ open class WrappedMethod(
     // returnViaMemberCall.
     var rangeElementType: String? = null
 
+    // The identity of the C++ function a free function declares, null for a member. Each of its
+    // redeclarations is its own element, and those sharing a usr bind once (#474). Threaded
+    // through copy()/clone(), like isVirtual.
+    var usr: String? = null
+
     /** Final, so [sourceLocation] is carried whatever a subclass's [copyImpl] rebuilds (#255). */
     fun copy(
         name: String = this.name,
@@ -153,6 +158,7 @@ open class WrappedMethod(
         it.returnsPairSecond = returnsPairSecond
         it.returnViaMemberCall = returnViaMemberCall
         it.rangeElementType = rangeElementType
+        it.usr = usr
     }
 
     override fun cloneImpl(): WrappedMethod = WrappedMethod(name, returnType, methodType).also {
@@ -164,6 +170,7 @@ open class WrappedMethod(
         it.returnsPairSecond = returnsPairSecond
         it.returnViaMemberCall = returnViaMemberCall
         it.rangeElementType = rangeElementType
+        it.usr = usr
     }
 
     override fun toString(): String = "fun $name(${args.joinToString(", ")}): $returnType"

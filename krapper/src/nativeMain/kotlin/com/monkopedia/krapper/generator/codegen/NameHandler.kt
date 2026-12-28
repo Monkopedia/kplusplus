@@ -76,8 +76,8 @@ class NameHandler {
 
     /**
      * [sharesCopies]: methods with one [duplicateKey] share a C name. Only a class's may: its
-     * dedup binds at most one copy (#442). A namespace has no dedup, so two free functions of
-     * one key that both bind must each keep their own name (#469).
+     * dedup binds at most one copy (#442). Two free functions of one key are different functions
+     * (`f(int)` and the specialization `f<int>(int)`), so each keeps its own name (#469).
      */
     private inner class NamerImpl(override val cName: String, private val sharesCopies: Boolean) :
         Namer {
