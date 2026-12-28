@@ -86,6 +86,14 @@ class ProvenanceCopyTest {
         }
     }
 
+    // #474: a rewritten redeclaration is still one of its function's.
+    @Test
+    fun copy_and_clone_keep_a_free_function_s_usr() {
+        val function = WrappedMethod("lookup", int).also { it.usr = "cpp:1" }
+        assertEquals("cpp:1", function.copy(name = "find").usr)
+        assertEquals("cpp:1", (function.clone() as WrappedMethod).usr)
+    }
+
     @Test
     fun cloneRecursive_keeps_sourceLocation_down_the_tree() {
         val cls = located(WrappedClass("Thing"), 1)

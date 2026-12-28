@@ -167,13 +167,33 @@ suspend fun List<WrappedElement>.resolveAll(
     }
     resolveContext.settleGrowthCuts()
     baseBindProfiler.report()
-    val methods = filterIsInstance<WrappedMethod>().mapNotNull { method ->
-        (method.parent as? WrappedNamespace)?.let { nm ->
-            method.resolve(resolveContext + nm)
-        }
-    }
+    val methods = resolveFunctions(resolveContext)
     return resolveContext.tracker.resolvedClasses.values.toList() + methods
 }
+
+/**
+ * Resolves the namespace-scoped free functions of [this], each C++ function once per
+ * namespace that declares it (#474, [WrappedMethod.usr]).
+ *
+ * Of a function's redeclarations the LAST that binds every parameter wins: C++ gives it the
+ * default arguments of all those before it, and the parser the names it leaves out. Failing one,
+ * a declaration that binds without its unresolvable defaulted parameters is still a binding.
+ */
+private suspend fun List<WrappedElement>.resolveFunctions(
+    context: ResolveContext
+): List<ResolvedMethod> = filterIsInstance<WrappedMethod>()
+    .filter { it.parent is WrappedNamespace }
+    .groupBy { it.usr ?: it }
+    .values
+    .mapNotNull { redeclarations ->
+        var partial: ResolvedMethod? = null
+        for (function in redeclarations.asReversed()) {
+            val bound = function.resolve(context + function.parent as WrappedNamespace) ?: continue
+            if (bound.args.size == function.args.size) return@mapNotNull bound
+            partial = partial ?: bound
+        }
+        partial
+    }
 
 /**
  * Scoped resolution for a forced template instantiation (`--instantiate "Base<Args>"`).
@@ -435,11 +455,7 @@ suspend fun List<WrappedElement>.resolveForcing(
 
     // Re-resolve any namespace-scoped static methods in the scoped set (parity with
     // resolveAll, which resolves these after the classes). Use the fresh-cache pass.
-    val methods = filterIsInstance<WrappedMethod>().mapNotNull { method ->
-        (method.parent as? WrappedNamespace)?.let { nm ->
-            method.resolve(pass3 + nm)
-        }
-    }
+    val methods = resolveFunctions(pass3)
 
     // The tracker accumulated every resolved class across all three passes. Drop the
     // transient forcing struct (it's scaffolding, never emitted) and return the rest.

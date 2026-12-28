@@ -131,6 +131,12 @@ open class WrappedMethod(
     // returnViaMemberCall.
     var rangeElementType: String? = null
 
+    // The identity of the C++ function a free function declares, in the namespace it names it in;
+    // null for a member. An `extern "C"` function declared in two namespaces is one function to
+    // C++ but two names to a caller, so it has two. Each redeclaration is its own element, and
+    // those sharing a usr bind once (#474). Threaded through copy()/clone(), like isVirtual.
+    var usr: String? = null
+
     /** Final, so [sourceLocation] is carried whatever a subclass's [copyImpl] rebuilds (#255). */
     fun copy(
         name: String = this.name,
@@ -153,6 +159,7 @@ open class WrappedMethod(
         it.returnsPairSecond = returnsPairSecond
         it.returnViaMemberCall = returnViaMemberCall
         it.rangeElementType = rangeElementType
+        it.usr = usr
     }
 
     override fun cloneImpl(): WrappedMethod = WrappedMethod(name, returnType, methodType).also {
@@ -164,6 +171,7 @@ open class WrappedMethod(
         it.returnsPairSecond = returnsPairSecond
         it.returnViaMemberCall = returnViaMemberCall
         it.rangeElementType = rangeElementType
+        it.usr = usr
     }
 
     override fun toString(): String = "fun $name(${args.joinToString(", ")}): $returnType"

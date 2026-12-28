@@ -144,6 +144,7 @@ data class MethodDto(
     val returnsPairSecond: Boolean = false,
     val returnViaMemberCall: String? = null,
     val rangeElementType: String? = null,
+    val usr: String? = null,
     override val children: List<NodeDto> = emptyList()
 ) : NodeDto()
 
@@ -433,6 +434,7 @@ private class ModelEncoder(
                 element.returnsPairSecond,
                 element.returnViaMemberCall,
                 element.rangeElementType,
+                element.usr,
                 kids()
             )
 
@@ -550,6 +552,7 @@ private class ModelDecoder {
                 it.returnsPairSecond = dto.returnsPairSecond
                 it.returnViaMemberCall = dto.returnViaMemberCall
                 it.rangeElementType = dto.rangeElementType
+                it.usr = dto.usr
             }
 
             is ArgumentDto ->

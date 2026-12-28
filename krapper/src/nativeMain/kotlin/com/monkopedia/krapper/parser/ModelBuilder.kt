@@ -218,6 +218,11 @@ private class ModelBuilder(
     private val classes = mutableMapOf<String, WrappedClass>()
     private val templates = mutableMapOf<String, WrappedTemplate>()
 
+    // #474: the last declaration walked of each free function, by its usr. Every declaration
+    // stays an element: they can spell one type differently (a function pointer binds only
+    // through its typedef), so the resolver picks the one that binds (resolveFunctions).
+    private val functions = mutableMapOf<String, WrappedMethod>()
+
     // #332: the specializations the walk's types decoded to, by spelling, waiting for their
     // patterns to attach to the primary template (once the walk has built every template —
     // a use can precede the template's definition). [patterns] holds each specialization
@@ -638,7 +643,11 @@ private class ModelBuilder(
                 if (function.asNamedDecl().getNameAsString() in NEW_DELETE_OPERATORS) continue
                 // A free function is a STATIC WrappedMethod (ModelFactories.WrappedMethod:
                 // STATIC when the semantic parent is not a class).
-                parent.addChild(buildFunction(function).locatedAt(decl))
+                val redeclaration = buildFunction(function).locatedAt(decl)
+                // `int p::f(int) { ... }` outside p redeclares p's function, not one of [parent].
+                val previous = functions.put(redeclaration.usr!!, redeclaration)
+                val home = previous?.parent?.takeIf { decl.isOutOfLine() } ?: parent
+                home.addChild(redeclaration)
             }
             // An EnumDecl deliberately produces NO element: ModelFactories.map has no
             // CXCursor_EnumDecl branch (`else -> return null`); the enum's payload —
@@ -1181,19 +1190,28 @@ private class ModelBuilder(
         val name = function.asNamedDecl().getNameAsString() ?: error("function without a name")
         val returnType = buildWrappedType(function.getReturnType())
         WrappedMethod(name, returnType, MethodType.STATIC).also {
+            // Clang chains an `extern "C"` function's declarations across namespaces, so its
+            // canonical declaration alone would merge `p::f` and `r::f`.
+            it.usr = "${function.asDecl().cppUsr()} ${qualifiedName(function.asNamedDecl())}"
             it.addArgs(function)
         }
     }
 
     private fun WrappedMethod.addArgs(function: FunctionDecl) = with(memScope) {
-        for (i in 0u until function.getNumParams()) {
-            // getParamDecl returns the Api interface (the generated related-object-getter
-            // convention); re-wrap to the concrete ParmVarDecl so the upcast chain resolves.
-            val param = function.getParamDecl(i)?.let { ParmVarDecl(it.ptr) }
-                ?: continue
+        // getParamDecl returns the Api interface (the generated related-object-getter
+        // convention); re-wrap to the concrete ParmVarDecl so the upcast chain resolves.
+        val params = (0u until function.getNumParams()).mapNotNull { i ->
+            function.getParamDecl(i)?.let { ParmVarDecl(it.ptr) }
+        }
+        val written = params.map { it.asNamedDecl().getNameAsString().orEmpty() }
+        // #474: only a free function has one, whose names stand in for those left out here. Its
+        // defaults need no such help: clang gives a redeclaration those of the ones before it.
+        val previous = usr?.let(functions::get)
+        for ((i, param) in params.withIndex()) {
             // Unnamed parameter (e.g. `void freeFunction(int)`) falls back to the same
             // positional name the libclang front-end synthesizes.
-            val name = param.asNamedDecl().getNameAsString()?.takeIf { it.isNotBlank() }
+            val name = written[i].takeIf { it.isNotBlank() }
+                ?: previous?.args?.getOrNull(i)?.name?.takeIf { it !in written }
                 ?: "_arg_$i"
             // Brick 6: hasDefault on the libclang path is the cursor-children HEURISTIC
             // (ModelFactories.defaultExpr: the param's last child cursor that isn't a
