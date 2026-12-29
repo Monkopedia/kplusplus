@@ -653,9 +653,12 @@ private class ModelBuilder(
                 val redeclaration = buildFunction(function).locatedAt(decl)
                 functions[redeclaration.usr!!] = redeclaration
                 // `int p::f(int) { ... }` outside p declares p's function, not one of [parent].
-                if (decl.isOutOfLine()) {
+                // Clang also calls a specialization out of line when its primary template's
+                // definition is, so a global one has no namespace here.
+                val namespace = enclosingNamespace(decl)
+                if (decl.isOutOfLine() && namespace != null) {
                     outOfLine += qualifiedName(function.asNamedDecl()).orEmpty() to redeclaration
-                    enclosingNamespace(decl)?.addChild(redeclaration)
+                    namespaces[namespace.cppUsr()]?.addChild(redeclaration)
                 } else {
                     parent.addChild(redeclaration)
                 }
@@ -669,12 +672,11 @@ private class ModelBuilder(
         }
     }
 
-    // The element of the namespace [decl] is a member of, wherever it is written; null when
-    // that namespace has none (an anonymous one, or one inside it).
-    private fun enclosingNamespace(decl: Decl): WrappedNamespace? = with(memScope) {
-        val context = decl.getDeclContext()?.getEnclosingNamespaceContext() ?: return null
-        val namespace = with(Decl.Companion) { castFromDeclContext(context) } ?: return null
-        namespaces[Decl(namespace.ptr).cppUsr()]
+    // The namespace [decl] is a member of, wherever it is written; null for a global one.
+    private fun enclosingNamespace(decl: Decl): Decl? = with(memScope) {
+        val context = decl.getDeclContext()?.getEnclosingNamespaceContext()
+            ?.takeIf { it.isNamespace() } ?: return null
+        with(Decl.Companion) { castFromDeclContext(context) }?.let { Decl(it.ptr) }
     }
 
     // #483: a function written where the walk binds, but belonging to a namespace that is not in

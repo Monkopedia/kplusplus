@@ -254,6 +254,23 @@ class FreeFunctionCNameTest {
         }
     }
 
+    // Clang calls a specialization out of line when its primary template's definition is, though
+    // it is written in its own scope. A global one has no namespace to be missing.
+    @Test
+    fun a_specialization_of_a_template_defined_out_of_line_is_not_ledgered() {
+        val friend = "struct M { int v; template <typename T> friend T g(T x) { return x; } };"
+        val qualified = "template <typename T> T g(T x);\n" +
+            "extern \"C++\" { template <typename T> T (::g)(T x) { return x; } }"
+        val specialization = "template <> inline int g<int>(int x) { return 2 * x; }"
+        val bound = "namespace p { inline int f(int x) { return x; } }"
+        assertBinds(
+            "$friend\n$specialization\n$bound" to listOf("f(x: Int)"),
+            "$qualified\n$specialization\n$bound" to listOf("f(x: Int)"),
+            "namespace p { template <typename T> T f(T x);\n${friend.replace(" g(", " f(")}\n" +
+                "${specialization.replace("g<", "f<")} }" to listOf("f(x: Int)")
+        )
+    }
+
     // The namespace may be attached only by a block after the definition.
     @Test
     fun a_definition_binds_in_a_namespace_that_a_later_block_attaches() {
