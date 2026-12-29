@@ -70,7 +70,7 @@ data class DropRecord(
     val severity: Severity = Severity.WARNING,
     /** What the consumer sees in Kotlin; see [DropLedger.diagnostics]. */
     val hint: String = NO_BINDING_HINT,
-    /** The class a member's RESOLVE row is under; see [DropLedger.supersedeMembers]. */
+    /** The class a member's RESOLVE row is under; see [DropLedger.supersede]. */
     val owner: String? = null
 )
 
@@ -133,12 +133,15 @@ class DropLedger {
     }
 
     /**
-     * Retract the RESOLVE rows of [owners]' members recorded before the first [round] rows
-     * (#471): each owner was resolved again since, and that later round's rows are the outcome.
-     * A member it bound has no row; one it failed again has the row it recorded.
+     * Retract the RESOLVE rows of [classes] (#481) and their members (#471) among the first
+     * [round] rows: each class was rebuilt since, and that later round's rows are the outcome.
+     * What it bound has no row; what it failed again has the row it recorded. A class's own row
+     * has no owner and names the class exactly, so one nested in it keeps its rows.
      */
-    fun supersedeMembers(owners: Set<String>, round: Int) {
-        records.subList(0, round).retainAll { it.phase != DropPhase.RESOLVE || it.owner !in owners }
+    fun supersede(classes: Set<String>, round: Int) {
+        records.subList(0, round).retainAll {
+            it.phase != DropPhase.RESOLVE || (it.owner ?: it.symbol) !in classes
+        }
     }
 
     /**
