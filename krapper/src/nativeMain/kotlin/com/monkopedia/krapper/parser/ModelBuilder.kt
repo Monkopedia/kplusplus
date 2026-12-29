@@ -154,6 +154,9 @@ private val NEW_DELETE_OPERATORS = listOf(
     "operator delete[]"
 )
 
+private const val UNBOUND_NAMESPACE = "its namespace is not bound: an anonymous namespace, and " +
+    "one declared only inside a linkage block, get no bindings, nor does anything inside them"
+
 /**
  * A declaration clang ERROR-RECOVERED (#252): it failed to parse, so clang kept it marked
  * `isInvalidDecl()` with whatever it could not read replaced (an unknown type becomes `int`).
@@ -223,6 +226,9 @@ private class ModelBuilder(
     // through its typedef), so the resolver picks the one that binds (resolveFunctions).
     private val functions = mutableMapOf<String, WrappedMethod>()
 
+    // #483: the free functions declared outside their namespace, with their qualified names.
+    private val outOfLine = mutableListOf<Pair<String, WrappedMethod>>()
+
     // #332: the specializations the walk's types decoded to, by spelling, waiting for their
     // patterns to attach to the primary template (once the walk has built every template —
     // a use can precede the template's definition). [patterns] holds each specialization
@@ -262,6 +268,7 @@ private class ModelBuilder(
         }
         try {
             addContextDecls(context, tu)
+            ledgerUnboundNamespaces(tu)
             while (pendingSpecializations.isNotEmpty()) {
                 val pending = pendingSpecializations.removeFirst()
                 val key = pending.type.toString()
@@ -644,10 +651,17 @@ private class ModelBuilder(
                 // A free function is a STATIC WrappedMethod (ModelFactories.WrappedMethod:
                 // STATIC when the semantic parent is not a class).
                 val redeclaration = buildFunction(function).locatedAt(decl)
-                // `int p::f(int) { ... }` outside p redeclares p's function, not one of [parent].
-                val previous = functions.put(redeclaration.usr!!, redeclaration)
-                val home = previous?.parent?.takeIf { decl.isOutOfLine() } ?: parent
-                home.addChild(redeclaration)
+                functions[redeclaration.usr!!] = redeclaration
+                // `int p::f(int) { ... }` outside p declares p's function, not one of [parent].
+                // Clang also calls a specialization out of line when its primary template's
+                // definition is, so a global one has no namespace here.
+                val namespace = enclosingNamespace(decl)
+                if (decl.isOutOfLine() && namespace != null) {
+                    outOfLine += qualifiedName(function.asNamedDecl()).orEmpty() to redeclaration
+                    namespaces[namespace.cppUsr()]?.addChild(redeclaration)
+                } else {
+                    parent.addChild(redeclaration)
+                }
             }
             // An EnumDecl deliberately produces NO element: ModelFactories.map has no
             // CXCursor_EnumDecl branch (`else -> return null`); the enum's payload —
@@ -655,6 +669,22 @@ private class ModelBuilder(
             // references it (TypeBuilder.buildEnumType).
             // brick-6+: global variables and forward-declaration redecl-collapse for
             // classes (elementLookup's other use).
+        }
+    }
+
+    // The namespace [decl] is a member of, wherever it is written; null for a global one.
+    private fun enclosingNamespace(decl: Decl): Decl? = with(memScope) {
+        val context = decl.getDeclContext()?.getEnclosingNamespaceContext()
+            ?.takeIf { it.isNamespace() } ?: return null
+        with(Decl.Companion) { castFromDeclContext(context) }?.let { Decl(it.ptr) }
+    }
+
+    // #483: a function written where the walk binds, but belonging to a namespace that is not in
+    // [tu], is ledgered. Only after the walk: a later block can still attach the namespace.
+    private fun ledgerUnboundNamespaces(tu: WrappedTU) {
+        for ((symbol, function) in outOfLine.distinctBy { it.second.usr }) {
+            if (generateSequence(function.parent) { it.parent }.lastOrNull() === tu) continue
+            onInvalid(InvalidDecl(symbol, function.sourceLocation, UNBOUND_NAMESPACE))
         }
     }
 
