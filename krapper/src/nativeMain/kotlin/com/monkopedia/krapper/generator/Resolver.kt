@@ -253,6 +253,7 @@ suspend fun List<WrappedElement>.resolveForcing(
     // only read when `diag.timing` is on (see the total emitted before the return). Feeds the
     // upcoming cross-request memoization experiment — the per-pass lines below split it up.
     val requestMark = if (Diag.timingEnabled) TimeSource.Monotonic.markNow() else null
+    val requestStart = dropLedger.drops.size
     val classes = filterIsInstance<WrappedClass>()
     // The `KrapperForce_*` struct's `value` member type IS the forced container
     // specialization (e.g. `std::vector<clang::Decl*>`); resolving it is what
@@ -315,9 +316,11 @@ suspend fun List<WrappedElement>.resolveForcing(
     //     here instead would silently drop those cross-instantiation methods.
     // The shared-tracker invariant still prevents the explosion: see pass 2.
     val pass1 = baseContext.withPolicyKeepingNamer(policy)
+    val unresolved = mutableListOf<WrappedClass>()
     Diag.timed("forcing pass 1 (bind ${boundClasses.size} bound class(es))") {
         boundClasses.forEach {
             if (pass1.resolve(it.type) == null) {
+                unresolved += it
                 dropLedger.record(
                     it.type.toString(),
                     "Filtered class did not resolve",
@@ -419,6 +422,9 @@ suspend fun List<WrappedElement>.resolveForcing(
     // there's nothing to recover and seeding would needlessly perturb the featuregen-stable path.
     if (policy == ReferencePolicy.IGNORE_MISSING) {
         baseContext.tracker.otherResolved.addAll(forcedContainerKeys)
+        // #481: pass 3 does not rebuild a seeded class, so the copy an earlier request bound is
+        // the one emitted. That request's rows stand; this one's, of the copy evicted, go.
+        dropLedger.supersede(forcedContainerKeys, requestStart until dropLedger.drops.size)
     }
     val pass3 = baseContext
         .withPolicyKeepingNamer(policy)
@@ -442,13 +448,18 @@ suspend fun List<WrappedElement>.resolveForcing(
     // shape and seeds the shared tracker so pass 2's container force stays bounded — skipping a
     // class there could shift its first resolution into pass 2's INCLUDE_MISSING and change output.
     val containerConsumers = boundClasses.filter { it.referencesAnyContainer(containerMatchKeys) }
-    // #471: a consumer pass 3 rebuilt is emitted as rebuilt, so the rows its members got from
-    // earlier resolves (the main one, pass 1, an earlier request) are retracted for this pass's.
-    // A member it recovered keeps no row; one still dropped keeps the row pass 3 recorded.
+    // #471: a consumer pass 3 rebuilt is emitted as rebuilt, so the rows it and its members got
+    // from earlier resolves (the main one, pass 1, an earlier request) are retracted for this
+    // pass's. What it recovered keeps no row; what is still dropped keeps the row pass 3 recorded.
+    // #481: likewise a class that did not resolve in pass 1 and was rebuilt because a consumer
+    // reached it. Every bound class was evicted above, so one resolved now is pass 3's; one left
+    // empty did not resolve, and keeps its rows.
     val round = dropLedger.drops.size
     Diag.timed("forcing pass 3 (recover ${containerConsumers.size} consumer(s))") {
-        val rebuilt = containerConsumers.filter { pass3.resolve(it.type) != null }
-        dropLedger.supersedeMembers(rebuilt.mapTo(mutableSetOf()) { "${it.type}" }, round)
+        containerConsumers.forEach { pass3.resolve(it.type) }
+        val rebuilt = (containerConsumers + unresolved).map { it.type.toString() }
+            .filter { baseContext.tracker.resolvedClasses[it]?.isNotEmpty() == true }
+        dropLedger.supersede(rebuilt.toSet(), 0 until round)
     }
 
     baseContext.settleGrowthCuts()
