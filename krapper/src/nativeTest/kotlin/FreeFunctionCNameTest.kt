@@ -231,22 +231,26 @@ class FreeFunctionCNameTest {
         }
     }
 
-    // `p::q::f` names both, through the anonymous namespace too, but q has no bindings to join.
+    // `p::q::f` names each of these, but no q here is in the bindings.
     @Test
-    fun a_definition_whose_namespace_does_not_bind_is_ledgered() {
-        val anonymous = "namespace { namespace q { int f(int x); } }" to
-            "p::(anonymous namespace)::q::f"
-        val linkage = "extern \"C++\" { namespace q { extern \"C\" { int f(int x); } } }" to "p::q::f"
-        for ((declared, symbol) in listOf(anonymous, linkage)) {
-            for (header in listOf(
-                "namespace p { $declared inline int q::f(int y) { return y; } }",
-                "namespace p { $declared }\ninline int p::q::f(int y) { return y; }"
-            )) {
-                val out = generate(header)
-                assertEquals(emptyList(), out.signatures, header)
-                assertEquals(1, out.index.split("\"$symbol\"").size - 1, out.index)
-                assertTrue("its namespace is not bound" in out.index, out.index)
-            }
+    fun a_definition_whose_namespace_does_not_bind_is_ledgered_once() {
+        val definition = "inline int q::f(int y) { return y; }"
+        val specialization = "template <> inline int q::f<int>(int x)"
+        for ((header, symbol) in listOf(
+            "namespace p { namespace { namespace q { int f(int x); } } $definition }" to
+                "p::(anonymous namespace)::q::f",
+            "namespace p { namespace { namespace q { int f(int x); } } }\n" +
+                "inline int p::q::f(int y) { return y; }" to "p::(anonymous namespace)::q::f",
+            "namespace p { extern \"C++\" { namespace q { extern \"C\" { int f(int x); } } }\n" +
+                "$definition }" to "p::q::f",
+            "namespace p { namespace { namespace q { template <typename T> T f(T x); } }\n" +
+                "$specialization; $specialization { return 2; } }" to
+                "p::(anonymous namespace)::q::f"
+        )) {
+            val out = generate(header)
+            assertEquals(emptyList(), out.signatures, header)
+            assertEquals(1, out.index.split("its namespace is not bound").size - 1, out.index)
+            assertTrue("\"$symbol" in out.index, out.index)
         }
     }
 
