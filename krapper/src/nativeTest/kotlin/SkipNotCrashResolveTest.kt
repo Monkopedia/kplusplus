@@ -596,24 +596,79 @@ class SkipNotCrashResolveTest {
     // is rebuilt because `User` reaches it. `Failed` names one, and fails again: it is listed as
     // bound, with no members, and only its rows say that it did not resolve.
     @Test
-    fun class_rows_are_retracted_only_for_a_class_forcing_recovered() = runBlocking {
-        val dir = File.createTempDir("krapper_class_row_forcing")
+    fun class_rows_are_retracted_only_for_a_class_forcing_recovered() {
+        val listed = listOf("s::Based", "s::Failed", "s::Leaf", "s::Via", "s::User")
+        val source = "struct Hidden { int v; };\n" +
+            "struct Based : Hidden { It<int> *first() { return nullptr; } };\n" +
+            "struct Failed { It<int> *first(Hidden *) { return nullptr; } };\n" +
+            "struct Leaf { It<int> *first() { return nullptr; } };\n" +
+            "struct Via { Leaf *leaf() { return nullptr; } };\n" +
+            "struct User {\n" +
+            "  It<int> *first() { return nullptr; }\n" +
+            "  Via *via() { return nullptr; }\n" +
+            "};\n"
+        afterForcing(source, listed, listOf("int")) { out, index ->
+            assertEquals(emptyList(), listed - index.bindings.map { it.spec }.toSet())
+            assertTrue("fun leaf(): Leaf" in File(out, "src/s_Via.kt").readText())
+            val rows = index.drops.filter { it.symbol in listed }.groupBy { it.symbol }
+            assertEquals(setOf("s::Based", "s::Failed"), rows.keys, "$rows")
+            val based = rows.getValue("s::Based").map { it.message }
+            assertTrue("Base class s::Hidden did not resolve" in based.single(), "$based")
+            val failed = rows.getValue("s::Failed").map { it.message }
+            assertTrue("Filtered class did not resolve" in failed, "$failed")
+        }
+    }
+
+    // #481: request 1 binds `Leafy`, which is not listed, by forcing `It<Leafy>`. Request 2 fails
+    // `first()` in pass 1, then keeps request 1's copy, so that row goes. `get()` returns a class
+    // that cannot be copied: request 1 dropped it from the copy kept, and its row stays.
+    @Test
+    fun rows_of_a_class_an_earlier_request_bound_are_that_requests() {
+        val source = "struct NoCopy { NoCopy(); NoCopy(const NoCopy &) = delete; int v; };\n" +
+            "struct Leafy {\n" +
+            "  It<int> *first() { return nullptr; }\n" +
+            "  NoCopy get();\n" +
+            "};\n" +
+            "struct User { It<Leafy> *a() { return nullptr; } int b() { return 1; } };\n"
+        afterForcing(source, listOf("s::User"), listOf("s::Leafy", "int")) { out, index ->
+            val leafy = File(out, "src/s_Leafy.kt").readText()
+            assertTrue("fun first(): It__Int" in leafy && "fun get(" !in leafy, leafy)
+            val rows = index.drops.filter {
+                it.symbol.orEmpty().startsWith("s::Leafy") && it.phase == DiagnosticPhase.RESOLVE
+            }
+            assertEquals(listOf("s::Leafy::get"), rows.map { it.symbol }, "$rows")
+        }
+    }
+
+    // #481: as above for the class's own row. `Only` has nothing else to bind in pass 1.
+    @Test
+    fun class_an_earlier_request_bound_is_not_reported_dropped_by_a_later_one() {
+        val source = "struct Only { It<int> *first() { return nullptr; } };\n" +
+            "struct User { It<Only> *a() { return nullptr; } int b() { return 1; } };\n"
+        afterForcing(source, listOf("s::User"), listOf("s::Only", "int")) { out, index ->
+            assertTrue("fun first(): It__Int" in File(out, "src/s_Only.kt").readText())
+            assertTrue(index.bindings.any { it.spec == "s::Only" }, "${index.bindings}")
+            val rows = index.drops.filter { it.symbol.orEmpty().startsWith("s::Only") }
+            assertEquals(emptyList(), rows)
+        }
+    }
+
+    /**
+     * Binds [listed] from [source], in namespace `s` after a template `It`, then forces `It` over
+     * each of [args], one request each, and hands [check] the output directory and its index.
+     */
+    private fun afterForcing(
+        source: String,
+        listed: List<String>,
+        args: List<String>,
+        check: (File, BindingIndex) -> Unit
+    ) = runBlocking {
+        val dir = File.createTempDir("krapper_row_forcing")
         try {
             val header = File(dir, "s.h").also {
                 it.writeText(
-                    "#pragma once\n" +
-                        "namespace s {\n" +
-                        "template<class T> struct It { T *p; };\n" +
-                        "struct Hidden { int v; };\n" +
-                        "struct Based : Hidden { It<int> *first() { return nullptr; } };\n" +
-                        "struct Failed { It<int> *first(Hidden *) { return nullptr; } };\n" +
-                        "struct Leaf { It<int> *first() { return nullptr; } };\n" +
-                        "struct Via { Leaf *leaf() { return nullptr; } };\n" +
-                        "struct User {\n" +
-                        "  It<int> *first() { return nullptr; }\n" +
-                        "  Via *via() { return nullptr; }\n" +
-                        "};\n" +
-                        "}\n"
+                    "#pragma once\nnamespace s {\n" +
+                        "template<class T> struct It { T *p; };\n$source}\n"
                 )
             }
             val out = File(dir, "out")
@@ -628,23 +683,12 @@ class SkipNotCrashResolveTest {
                     debug = false
                 )
             )
-            val listed = listOf("s::Based", "s::Failed", "s::Leaf", "s::Via", "s::User")
             val indexed = service.index(IndexRequest(listOf(header.path), emptyList()))
             indexed.filterAndResolve(AllowListFilter(listed))
-            indexed.requestInstantiation(InstantiationRequest("s::It", listOf("int")))
+            args.forEach { indexed.requestInstantiation(InstantiationRequest("s::It", listOf(it))) }
             indexed.writeTo(out.path)
-            val index = Json.decodeFromString(
-                BindingIndex.serializer(),
-                File(out, BindingIndex.FILE_NAME).readText()
-            )
-            assertEquals(emptyList(), listed - index.bindings.map { it.spec }.toSet())
-            assertTrue("fun leaf(): Leaf" in File(out, "src/s_Via.kt").readText())
-            val rows = index.drops.filter { it.symbol in listed }.groupBy { it.symbol }
-            assertEquals(setOf("s::Based", "s::Failed"), rows.keys, "$rows")
-            val based = rows.getValue("s::Based").map { it.message }
-            assertTrue("Base class s::Hidden did not resolve" in based.single(), "$based")
-            val failed = rows.getValue("s::Failed").map { it.message }
-            assertTrue("Filtered class did not resolve" in failed, "$failed")
+            val index = File(out, BindingIndex.FILE_NAME).readText()
+            check(out, Json.decodeFromString(BindingIndex.serializer(), index))
         } finally {
             dir.rmR()
         }
@@ -657,7 +701,7 @@ class SkipNotCrashResolveTest {
         val ledger = DropLedger()
         ledger.record("s::A::stat", "Return type", DropPhase.RESOLVE, owner = "s::A")
         ledger.record("s::A::stat", "Filtered class did not resolve", DropPhase.RESOLVE)
-        ledger.supersede(setOf("s::A::stat"), ledger.drops.size)
+        ledger.supersede(setOf("s::A::stat"), ledger.drops.indices)
         assertEquals(listOf("Return type"), ledger.drops.map { it.reason })
     }
 

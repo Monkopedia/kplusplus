@@ -133,13 +133,13 @@ class DropLedger {
     }
 
     /**
-     * Retract the RESOLVE rows of [classes] (#481) and their members (#471) among the first
-     * [round] rows: each class was rebuilt since, and that later round's rows are the outcome.
-     * What it bound has no row; what it failed again has the row it recorded. A class's own row
-     * has no owner and names the class exactly, so one nested in it keeps its rows.
+     * Retract the RESOLVE rows of [classes] (#481) and their members (#471) among [rows], which
+     * describe a copy of each class that is not emitted. The rows outside it, from the resolve
+     * that made the emitted copy, are the outcome: what it bound has none. A class's own row has
+     * no owner and names the class exactly, so one nested in it keeps its rows.
      */
-    fun supersede(classes: Set<String>, round: Int) {
-        records.subList(0, round).retainAll {
+    fun supersede(classes: Set<String>, rows: IntRange) {
+        records.subList(rows.first, rows.last + 1).retainAll {
             it.phase != DropPhase.RESOLVE || (it.owner ?: it.symbol) !in classes
         }
     }
