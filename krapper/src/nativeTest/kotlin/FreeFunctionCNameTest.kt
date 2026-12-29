@@ -44,7 +44,7 @@ class FreeFunctionCNameTest {
     }
 
     /**
-     * Binds `p::f` and `p::q::f` of [header], then instantiates the class template [forced] for
+     * Binds `p::f`, `p::q::f` and `p::v1::f` of [header], then instantiates the class template [forced] for
      * `int`, and checks each binding calls its own wrapper.
      */
     private fun generate(header: String, forced: String? = null): Output = runBlocking {
@@ -64,7 +64,7 @@ class FreeFunctionCNameTest {
                 )
             )
             val indexed = service.index(IndexRequest(listOf(headerFile.path), emptyList()))
-            indexed.filterAndResolve(AllowListFilter(listOf("p::f", "p::q::f")))
+            indexed.filterAndResolve(AllowListFilter(listOf("p::f", "p::q::f", "p::v1::f")))
             forced?.let { indexed.requestInstantiation(InstantiationRequest(it, listOf("int"))) }
             indexed.writeTo(out.path)
             assertTrue(File(out, "libP.a").exists(), "the wrapper did not compile")
@@ -164,8 +164,8 @@ class FreeFunctionCNameTest {
         assertEquals(listOf("f(x: Int, y: Int = 7)"), out.signatures)
     }
 
-    // A direct child of a linkage block does not bind, nor does a definition outside the
-    // namespace. Neither may cost the function the declaration that does.
+    // A direct child of a linkage block does not bind. It may not cost the function a
+    // declaration that does.
     @Test
     fun a_declaration_that_does_not_bind_hides_none_that_does() {
         val linkage = "extern \"C\" { int f(int x); }"
@@ -181,6 +181,81 @@ class FreeFunctionCNameTest {
         assertBinds(
             "namespace p { namespace q { int f(int x); }\n" +
                 "inline int q::f(int y) { return y; } }" to listOf("f(y: Int)")
+        )
+    }
+
+    // #483: a function first declared directly in a linkage block, or as a template, has no
+    // element for its definition to join.
+    @Test
+    fun a_definition_whose_first_declaration_does_not_bind_binds_in_its_own_namespace() {
+        val linkage = "namespace q { extern \"C\" { int f(int x); } }"
+        val template = "namespace q { template <typename T> T f(T x) { return x; } }"
+        for ((header, signature) in listOf(
+            "namespace p { $linkage inline int q::f(int y) { return y; } }" to "f(y: Int)",
+            "namespace p { $linkage }\ninline int p::q::f(int y) { return y; }" to "f(y: Int)",
+            "namespace p { $template template <> inline int q::f<int>(int x) { return 2; } }" to
+                "f(x: Int)",
+            "namespace p { $template }\ntemplate <> inline int p::q::f<int>(int x) { return 2; }" to
+                "f(x: Int)"
+        )) {
+            val out = generate(header)
+            assertEquals(listOf(signature), out.signatures, header)
+            assertTrue("p::q::f(" in out.wrapper, out.wrapper)
+            assertTrue("\"drops\": []" in out.index, out.index)
+        }
+    }
+
+    @Test
+    fun a_definition_joins_only_the_c_function_of_its_own_namespace() {
+        val declared = "extern \"C\" { namespace p { int f(int x); } }\n" +
+            "namespace p { namespace q { extern \"C\" { int f(int x); } } }\n"
+        assertBinds(
+            "namespace p { }\n${declared}namespace p { inline int q::f(int y) { return y; } }" to
+                listOf("f(x: Int)", "f(y: Int)"),
+            "namespace p { }\n${declared}inline int p::q::f(int y) { return y; }" to
+                listOf("f(x: Int)", "f(y: Int)")
+        )
+    }
+
+    // An ordinary function of an inline namespace binds there, not in the enclosing one.
+    @Test
+    fun a_definition_binds_in_its_inline_namespace() {
+        for (first in listOf("int f(int x);", "extern \"C\" { int f(int x); }")) {
+            for (name in listOf("v1::f", "f")) {
+                val header = "namespace p { inline namespace v1 { $first } }\n" +
+                    "inline int p::$name(int y) { return y; }"
+                val out = generate(header)
+                assertEquals(listOf("f(y: Int)"), out.signatures, header)
+                assertTrue("p::v1::f(" in out.wrapper, out.wrapper)
+            }
+        }
+    }
+
+    // `p::q::f` names both, through the anonymous namespace too, but q has no bindings to join.
+    @Test
+    fun a_definition_whose_namespace_does_not_bind_is_ledgered() {
+        val anonymous = "namespace { namespace q { int f(int x); } }" to
+            "p::(anonymous namespace)::q::f"
+        val linkage = "extern \"C++\" { namespace q { extern \"C\" { int f(int x); } } }" to "p::q::f"
+        for ((declared, symbol) in listOf(anonymous, linkage)) {
+            for (header in listOf(
+                "namespace p { $declared inline int q::f(int y) { return y; } }",
+                "namespace p { $declared }\ninline int p::q::f(int y) { return y; }"
+            )) {
+                val out = generate(header)
+                assertEquals(emptyList(), out.signatures, header)
+                assertEquals(1, out.index.split("\"$symbol\"").size - 1, out.index)
+                assertTrue("its namespace is not bound" in out.index, out.index)
+            }
+        }
+    }
+
+    // The namespace may be attached only by a block after the definition.
+    @Test
+    fun a_definition_binds_in_a_namespace_that_a_later_block_attaches() {
+        assertBinds(
+            "extern \"C++\" { namespace p { extern \"C\" { int f(int x); } } }\n" +
+                "inline int p::f(int y) { return y; }\nnamespace p { }" to listOf("f(y: Int)")
         )
     }
 }
