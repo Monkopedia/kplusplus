@@ -22,6 +22,7 @@ import com.monkopedia.krapper.generator.codegen.BasicAssignmentOperator
 import com.monkopedia.krapper.generator.codegen.NameHandler
 import com.monkopedia.krapper.generator.codegen.Namer
 import com.monkopedia.krapper.generator.codegen.Operator
+import com.monkopedia.krapper.generator.codegen.canonicalPath
 import com.monkopedia.krapper.generator.model.EnumKotlinType
 import com.monkopedia.krapper.generator.model.NullableKotlinType
 import com.monkopedia.krapper.generator.model.TemplatedKotlinType
@@ -35,6 +36,7 @@ import com.monkopedia.krapper.generator.model.WrappedNamespace
 import com.monkopedia.krapper.generator.model.WrappedTemplate
 import com.monkopedia.krapper.generator.model.kotlinType
 import com.monkopedia.krapper.generator.model.parentClass
+import com.monkopedia.krapper.generator.model.qualified
 import com.monkopedia.krapper.generator.model.type.WrappedFunctionPointer
 import com.monkopedia.krapper.generator.model.type.WrappedModifiedType
 import com.monkopedia.krapper.generator.model.type.WrappedOpaqueType
@@ -167,7 +169,8 @@ suspend fun List<WrappedElement>.resolveAll(
     }
     resolveContext.settleGrowthCuts()
     baseBindProfiler.report()
-    val methods = resolveFunctions(resolveContext)
+    KrapperRun.current.boundFunctions.clear()
+    val methods = resolveFunctions(resolveContext, forcing = false)
     return resolveContext.tracker.resolvedClasses.values.toList() + methods
 }
 
@@ -178,22 +181,50 @@ suspend fun List<WrappedElement>.resolveAll(
  * Of a function's redeclarations the LAST that binds every parameter wins: C++ gives it the
  * default arguments of all those before it, and the parser the names it leaves out. Failing one,
  * a declaration that binds without its unresolvable defaulted parameters is still a binding.
+ *
+ * #484: the declaration that wins is the outcome, so the drop rows of the others are retracted.
+ * A [forcing] resolve's copy is emitted only when it is the binding the main resolve made. So for
+ * a function that one bound its rows are the outcome, and all of this one's are retracted.
  */
 private suspend fun List<WrappedElement>.resolveFunctions(
-    context: ResolveContext
+    context: ResolveContext,
+    forcing: Boolean
 ): List<ResolvedMethod> = filterIsInstance<WrappedMethod>()
     .filter { it.parent is WrappedNamespace }
     .groupBy { it.usr ?: it }
     .values
     .mapNotNull { redeclarations ->
-        var partial: ResolvedMethod? = null
+        val start = dropLedger.drops.size
+        var winner: ResolvedMethod? = null
+        var outcome = start until start
         for (function in redeclarations.asReversed()) {
+            val from = dropLedger.drops.size
             val bound = function.resolve(context + function.parent as WrappedNamespace) ?: continue
-            if (bound.args.size == function.args.size) return@mapNotNull bound
-            partial = partial ?: bound
+            val whole = bound.args.size == function.args.size
+            if (whole || winner == null) {
+                winner = bound
+                outcome = from until dropLedger.drops.size
+            }
+            if (whole) break
         }
-        partial
+        val mainBound = KrapperRun.current.boundFunctions
+        val declarations = redeclarations.map { it.declarationKey }
+        val superseded = forcing && declarations.any { it in mainBound }
+        if (superseded) outcome = start until start
+        if (!forcing && winner != null) mainBound += declarations
+        if (superseded || winner != null) {
+            val owner = setOfNotNull(redeclarations.first().usr)
+            // The later rows first: retracting the earlier ones moves them.
+            dropLedger.supersede(owner, outcome.last + 1 until dropLedger.drops.size)
+            dropLedger.supersede(owner, start until outcome.first)
+        }
+        winner
     }
+
+// Names one declaration of a free function alike in every parse of a run. [WrappedMethod.usr]
+// does not: it holds a clang ID, which shifts with what a parse has before the declaration.
+private val WrappedMethod.declarationKey: String
+    get() = "$qualified $this ${sourceLocation?.let { it.copy(file = canonicalPath(it.file)) }}"
 
 /**
  * Scoped resolution for a forced template instantiation (`--instantiate "Base<Args>"`).
@@ -466,7 +497,7 @@ suspend fun List<WrappedElement>.resolveForcing(
 
     // Re-resolve any namespace-scoped static methods in the scoped set (parity with
     // resolveAll, which resolves these after the classes). Use the fresh-cache pass.
-    val methods = resolveFunctions(pass3)
+    val methods = resolveFunctions(pass3, forcing = true)
 
     // The tracker accumulated every resolved class across all three passes. Drop the
     // transient forcing struct (it's scaffolding, never emitted) and return the rest.
@@ -767,6 +798,7 @@ data class ResolveContext(
             else -> null
         }
         val owner = element?.parentClass?.type
+        val function = element as? WrappedMethod ?: element?.parent as? WrappedMethod
         val (symbol, reason) = when {
             element is WrappedClass -> element.type to message
 
@@ -781,7 +813,7 @@ data class ResolveContext(
             reason = reason,
             phase = DropPhase.RESOLVE,
             location = element?.sourceLocation,
-            owner = owner?.takeIf { member != null }?.toString()
+            owner = owner?.takeIf { member != null }?.toString() ?: function?.usr
         )
         if (debugFilter?.invoke(element, type, message) == true) {
             Log.w("$element failed resolving $type: $message")
