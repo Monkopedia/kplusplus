@@ -65,7 +65,8 @@ class FreeFunctionCNameTest {
         forced: String? = null,
         call: String? = null,
         std: String = "c++14",
-        policy: ReferencePolicy = ReferencePolicy.IGNORE_MISSING
+        policy: ReferencePolicy = ReferencePolicy.IGNORE_MISSING,
+        functions: List<String> = listOf("p::f", "p::q::f", "p::v1::f", "p::operator<")
     ): Output = runBlocking {
         val dir = File.createTempDir("krapper_free_cname")
         try {
@@ -84,9 +85,7 @@ class FreeFunctionCNameTest {
                 )
             )
             val indexed = service.index(IndexRequest(listOf(headerFile.path), emptyList()))
-            indexed.filterAndResolve(
-                AllowListFilter(listOf("p::S", "p::f", "p::q::f", "p::v1::f", "p::operator<"))
-            )
+            indexed.filterAndResolve(AllowListFilter(functions + "p::S"))
             forced?.let {
                 indexed.requestInstantiation(InstantiationRequest(it, listOf("int")))
             }
@@ -337,6 +336,136 @@ class FreeFunctionCNameTest {
         assertEquals(listOf(2), moved.results)
     }
 
+    // Once a template is cut at the depth limit, clang does not reach the limit again for another
+    // use of it: each `q::f` is dropped. `p::f` has no other candidate the cut could hide.
+    @Test
+    fun a_cut_template_leaves_only_the_calls_it_may_decide_unknown() {
+        val out = generate(
+            "namespace p { template <int N> struct R { typedef typename R<N - 1>::type type; };\n" +
+                "template <> struct R<0> { typedef int type; };\n" +
+                "namespace q { template <typename T> int f(T x) { return 1; }\n" +
+                "template <> inline int f<int *>(int *x) { return 2; }\n" +
+                "template <> inline int f<long *>(long *x) { return 2; }\n" +
+                "template <typename T> typename R<240 + 0 * sizeof(T)>::type f(T *x) " +
+                "{ return 3; } }\ntemplate <typename T> int f(T x) { return 1; }\n" +
+                "template <> inline int f<int>(int x) { return 2; } }",
+            call = "7"
+        )
+        assertEquals(listOf("f(x: Int)"), out.signatures)
+        assertEquals(listOf(2), out.results)
+        assertEquals(2, out.index.split("whether a call can pick it is not known").size - 1)
+    }
+
+    // The wrapper's variables lose qualifiers of the parameters, and it leaves out an argument no
+    // binding takes, so its call can fit a function that the parameters themselves do not.
+    @Test
+    fun a_specialization_is_called_with_the_arguments_its_wrapper_passes() {
+        for ((specialized, plain) in listOf(
+            "f(volatile T *x)" to "f(int *x)",
+            "f(volatile T &x)" to "f(int &x)",
+            "f(const volatile T *x)" to "f(const int *x)",
+            "f(T *const *x)" to "f(const int **x)",
+            "f(T *x, int &&y = 5)" to "f(const int *x)"
+        )) {
+            val type = if ("**" in plain) "const int" else "int"
+            val out = generate(
+                "namespace p { template <typename T> int $specialized { return 1; }\n" +
+                    "template <> inline int " +
+                    specialized.replace("f(", "f<$type>(").replace(Regex("""\bT\b"""), type)
+                        .replace(" = 5", "") +
+                    " { return 2; }\ninline int $plain { return 3; } }",
+                call = "{}"
+            )
+            assertEquals(listOf(2, 3), out.results, out.wrapper)
+        }
+    }
+
+    // Each type is the parameter of a specialization beside a template taking each other type of its
+    // list. The wrapper either calls the specialization or is dropped, and only where C++ would not
+    // pick it for the variable the wrapper passes.
+    @Test
+    fun a_specialization_s_wrapper_is_checked_with_the_variable_it_passes() {
+        val groups = listOf(
+            listOf("int *", "const int *", "volatile int *", "const volatile int *"),
+            listOf("int &", "const int &", "volatile int &", "const volatile int &"),
+            listOf(
+                "int **",
+                "int *const *",
+                "const int **",
+                "const int *const *",
+                "int *volatile *"
+            ),
+            listOf("int *&", "int *const &", "int *volatile &"),
+            listOf("int ***", "const int ***", "const int *const *const *", "int *const *const *"),
+            listOf("S &", "const S &", "volatile S &"),
+            listOf("S **", "const S **", "const S *const *"),
+            listOf("E &", "const E &", "volatile E &"),
+            listOf("Cb &", "const Cb &", "volatile Cb &"),
+            listOf("Cb *", "const Cb *"),
+            listOf("Box<int> &", "Box<const int> &", "Box<volatile int> &"),
+            listOf("Box<const int *> &", "Box<int *const> &", "Box<const int *const *> &"),
+            listOf("Box<Cb> &", "Box<const Cb> &", "Of<volatile int> &", "Two<int> &"),
+            listOf("Row *", "const Row *")
+        )
+        val pairs = groups.flatMap { types ->
+            types.flatMap { type -> (types - type).map { type to it } }
+        }
+        val out = generate(
+            "typedef void (*Cb)(int);\ntypedef int Row[3];\n" +
+                "namespace p { struct S { int m; }; enum E { A };\n" +
+                "template <typename T> struct Box { T *v; };\n" +
+                "template <typename T> using Of = Box<int>;\n" +
+                "template <typename T, typename = volatile int> struct Two { T *v; };\n" +
+                pairs.withIndex().joinToString("\n") { (i, pair) ->
+                    "namespace n$i { template <typename T = int> int f(${pair.first}) " +
+                        "{ return 1; }\ntemplate <> inline int f<int>(${pair.first}) " +
+                        "{ return 2; }\ntemplate <typename T = int, int = 0> " +
+                        "int f(${pair.second}) { return 3; } }"
+                } + " }",
+            call = "{}",
+            policy = ReferencePolicy.INCLUDE_MISSING,
+            functions = pairs.indices.map { "p::n$it::f" }
+        )
+        val dropped = pairs.filterIndexed { i, _ -> "p::n$i::f" !in out.wrapper }
+        assertEquals(
+            listOf(
+                "volatile int *" to "int *",
+                "volatile int *" to "const int *",
+                "const volatile int *" to "const int *",
+                "volatile int &" to "int &",
+                "volatile int &" to "const int &",
+                "const volatile int &" to "const int &",
+                "const int *const *" to "const int **",
+                "int *volatile *" to "int **",
+                "int *volatile *" to "int *const *",
+                "int *volatile *" to "const int *const *",
+                "int *const &" to "int *&",
+                "int *const &" to "int *volatile &",
+                "int *volatile &" to "int *&",
+                "int *volatile &" to "int *const &",
+                "const int *const *const *" to "const int ***",
+                "volatile S &" to "S &",
+                "volatile S &" to "const S &",
+                "const S *const *" to "const S **",
+                "volatile E &" to "E &",
+                "volatile E &" to "const E &",
+                "volatile Cb &" to "Cb &",
+                "volatile Cb &" to "const Cb &",
+                // The wrapper has no way to spell these.
+                "Box<volatile int> &" to "Box<int> &",
+                "Box<volatile int> &" to "Box<const int> &",
+                "Box<int *const> &" to "Box<const int *> &",
+                "Box<int *const> &" to "Box<const int *const *> &",
+                "Box<const int *const *> &" to "Box<const int *> &",
+                "Box<const int *const *> &" to "Box<int *const> &",
+                "Row *" to "const Row *",
+                "const Row *" to "Row *"
+            ),
+            dropped
+        )
+        assertEquals(List(pairs.size - dropped.size) { 2 }, out.results)
+    }
+
     @Test
     fun a_specialization_of_an_operator_is_called() {
         val out = generate(
@@ -392,6 +521,13 @@ class FreeFunctionCNameTest {
                 "template <> inline int f<int>(int x) { return 2; }\n" +
                 "template <typename T, int = Deep<240, T>::v> int f(T x, ...) { return 3; }" to
                 "whether a call can pick it is not known",
+            // Its name alone picks it only while the better template's return type is cut.
+            "template <int N> struct R { typedef typename R<N - 1>::type type; };\n" +
+                "template <> struct R<0> { typedef int type; };\n" +
+                "template <typename T> int f(T x) { return 1; }\n" +
+                "template <> inline int f<int *>(int *x) { return 2; }\n" +
+                "template <typename T> typename R<sizeof(T) * 60>::type f(T *x) { return 3; }" to
+                "whether a call can pick it is not known",
             // Beside this, `p::Hidden` does not name the one in the anonymous namespace.
             "namespace { struct Hidden { }; } $primary\n" +
                 "template <> inline int f<Hidden>(int x) { return 2; }\n" +
@@ -400,6 +536,13 @@ class FreeFunctionCNameTest {
             "template <typename T> int f(const T &x) { return 1; }\n" +
                 "template <> inline int f<int *>(int *const &x) { return 2; }\n" +
                 "template <typename T> int f(T &x) { return 3; }" to picked,
+            // Nor is a variable volatile.
+            "template <typename T> int f(int *x) { return 1; }\n" +
+                "template <typename T> int f(volatile int *x) { return 1; }\n" +
+                "template <> inline int f<char>(volatile int *x) { return 2; }" to picked,
+            "template <typename T> int f(volatile T x) { return 1; }\n" +
+                "template <> inline int f<int>(volatile int x) { return 2; }\n" +
+                "template <typename T> int f(const T &x) { return 3; }" to picked,
             // Nor is the view it makes of a string.
             "} namespace llvm { struct StringRef { StringRef(const char *); }; } namespace p {\n" +
                 "template <typename T> int f(const T &x) { return 1; }\ntemplate <> inline int " +
