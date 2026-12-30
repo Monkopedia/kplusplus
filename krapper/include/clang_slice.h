@@ -1660,15 +1660,13 @@ inline std::string specializationArgs(clang::ASTUnit *unit, clang::FunctionDecl 
                                                             : llvm::ArrayRef(arg)) {
             clang::TemplateArgumentLoc loc = sema.getTrivialTemplateArgumentLoc(
                 one, clang::QualType(), function->getLocation());
-            // As the wrapper writes it: with no cast before C++17, when none is allowed, and after
-            // with one, which to `decltype(auto)` is a reference but the bare name is not.
-            if (one.getKind() == clang::TemplateArgument::Declaration) {
-                clang::Expr *value = loc.getSourceExpression();
-                if (!sema.getLangOpts().CPlusPlus17)
-                    value = value->IgnoreParenCasts();
-                else if (one.getParamTypeForDecl()->isReferenceType())
-                    value = new (sema.getASTContext())
-                        clang::ParenExpr(value->getBeginLoc(), value->getEndLoc(), value);
+            // To `decltype(auto)` (C++17) a name is a value, but the cast the wrapper writes is not.
+            if (sema.getLangOpts().CPlusPlus17 &&
+                one.getKind() == clang::TemplateArgument::Declaration &&
+                one.getParamTypeForDecl()->isReferenceType()) {
+                clang::Expr *name = loc.getSourceExpression();
+                auto *value = new (sema.getASTContext())
+                    clang::ParenExpr(name->getBeginLoc(), name->getEndLoc(), name);
                 loc = clang::TemplateArgumentLoc(clang::TemplateArgument(value, false), value);
             }
             written.addArgument(loc);
