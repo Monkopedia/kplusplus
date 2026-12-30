@@ -333,8 +333,11 @@ class CppWriter(
                     generateArgumentCast(a)
                 }.toMutableList()
                 val returnCast = if (method.returnStyle == ARG_CAST) argCasts.removeLast() else null
+                // `operator<<int>` would be a shift.
+                val templateArguments = method.templateArguments
+                    .let { if (method.name.endsWith("<") && it.isNotEmpty()) " $it" else it }
                 val call = Raw(method.qualified) coloncolon Call(
-                    method.name,
+                    method.name + templateArguments,
                     *(argCasts.map { it.reference }.toTypedArray())
                 )
                 generateReturn(

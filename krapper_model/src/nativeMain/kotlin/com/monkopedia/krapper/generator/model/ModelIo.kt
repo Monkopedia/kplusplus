@@ -145,6 +145,8 @@ data class MethodDto(
     val returnViaMemberCall: String? = null,
     val rangeElementType: String? = null,
     val usr: String? = null,
+    val templateArguments: String = "",
+    val fewestArguments: Int = 0,
     override val children: List<NodeDto> = emptyList()
 ) : NodeDto()
 
@@ -435,6 +437,8 @@ private class ModelEncoder(
                 element.returnViaMemberCall,
                 element.rangeElementType,
                 element.usr,
+                element.templateArguments,
+                element.fewestArguments,
                 kids()
             )
 
@@ -553,6 +557,8 @@ private class ModelDecoder {
                 it.returnViaMemberCall = dto.returnViaMemberCall
                 it.rangeElementType = dto.rangeElementType
                 it.usr = dto.usr
+                it.templateArguments = dto.templateArguments
+                it.fewestArguments = dto.fewestArguments
             }
 
             is ArgumentDto ->

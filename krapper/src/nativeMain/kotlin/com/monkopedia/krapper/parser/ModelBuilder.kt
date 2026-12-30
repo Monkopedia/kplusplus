@@ -75,6 +75,7 @@ import kppbridge.partialPattern
 import kppbridge.postParseTemplateDepth
 import kppbridge.qualifiedName
 import kppbridge.reachesRecoveredDecl
+import kppbridge.specializationArgs
 import kppbridge.truncatedInstantiation
 
 // The C++-AST front-end's model construction (#44 bricks 2-5): walk a parsed Clang AST on
@@ -226,6 +227,9 @@ private class ModelBuilder(
     // through its typedef), so the resolver picks the one that binds (resolveFunctions).
     private val functions = mutableMapOf<String, WrappedMethod>()
 
+    // #487: the elements of the free functions, with their declarations.
+    private val declared = mutableListOf<Pair<FunctionDecl, WrappedMethod>>()
+
     // #483: the free functions declared outside their namespace, with their qualified names.
     private val outOfLine = mutableListOf<Pair<String, WrappedMethod>>()
 
@@ -280,6 +284,13 @@ private class ModelBuilder(
                         .also { attached[key] = it }
                 }
                 pattern?.let { expand(pending, it) }
+            }
+            // Last: asking which function a call picks can instantiate what the walk read.
+            for ((function, element) in declared) {
+                val call = specializationArgs(unit, function).orEmpty()
+                val fewest = call.takeWhile { it.isDigit() }
+                element.fewestArguments = fewest.toIntOrNull() ?: 0
+                element.templateArguments = call.removePrefix(fewest)
             }
         } finally {
             onSpecialization = null
@@ -652,6 +663,7 @@ private class ModelBuilder(
                 // STATIC when the semantic parent is not a class).
                 val redeclaration = buildFunction(function).locatedAt(decl)
                 functions[redeclaration.usr!!] = redeclaration
+                declared += function to redeclaration
                 // `int p::f(int) { ... }` outside p declares p's function, not one of [parent].
                 // Clang also calls a specialization out of line when its primary template's
                 // definition is, so a global one has no namespace here.

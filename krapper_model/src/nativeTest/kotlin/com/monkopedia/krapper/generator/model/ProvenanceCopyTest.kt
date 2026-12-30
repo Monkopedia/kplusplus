@@ -86,12 +86,20 @@ class ProvenanceCopyTest {
         }
     }
 
-    // #474: a rewritten redeclaration is still one of its function's.
+    // #474: a rewritten redeclaration is still one of its function's, and (#487) still names the
+    // same specialization.
     @Test
-    fun copy_and_clone_keep_a_free_function_s_usr() {
-        val function = WrappedMethod("lookup", int).also { it.usr = "cpp:1" }
-        assertEquals("cpp:1", function.copy(name = "find").usr)
-        assertEquals("cpp:1", (function.clone() as WrappedMethod).usr)
+    fun copy_and_clone_keep_a_free_function_s_identity() {
+        val function = WrappedMethod("lookup", int).also {
+            it.usr = "cpp:1"
+            it.templateArguments = "<int>"
+            it.fewestArguments = 2
+        }
+        for (copy in listOf(function.copy(name = "find"), function.clone() as WrappedMethod)) {
+            assertEquals("cpp:1", copy.usr)
+            assertEquals("<int>", copy.templateArguments)
+            assertEquals(2, copy.fewestArguments)
+        }
     }
 
     @Test

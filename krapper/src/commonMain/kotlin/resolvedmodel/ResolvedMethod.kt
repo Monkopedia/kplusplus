@@ -207,6 +207,11 @@ open class ResolvedMethod(
     // serialized for the model round-trip.
     var rangeElementType: String? = null
 
+    // Mirror of WrappedMethod.templateArguments: what CppWriter writes after a free function
+    // specialization's name (`<int>`). A `var` so resolve()/copy() propagate it; serialized for
+    // the model round-trip.
+    var templateArguments: String = ""
+
     open fun copy(
         name: String = this.name,
         returnType: ResolvedCppType = this.returnType,
@@ -234,6 +239,7 @@ open class ResolvedMethod(
         it.returnsPairSecond = returnsPairSecond
         it.returnViaMemberCall = returnViaMemberCall
         it.rangeElementType = rangeElementType
+        it.templateArguments = templateArguments
     }
 
     override fun cloneWithoutChildren(): ResolvedMethod = copy()

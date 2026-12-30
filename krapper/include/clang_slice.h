@@ -18,6 +18,8 @@
 #include <clang/Basic/DiagnosticSema.h>
 #include <clang/Basic/SourceManager.h>
 #include <clang/Frontend/FrontendAction.h>
+#include <clang/Sema/Lookup.h>
+#include <clang/Sema/Overload.h>
 #include <clang/Sema/Scope.h>
 #include <clang/Sema/Sema.h>
 #include <clang/Sema/SemaConsumer.h>
@@ -918,6 +920,16 @@ class PostParseSema {
         return cutAtDepthLimit(context.getTranslationUnitDecl());
     }
 
+    // Whether an instantiation within the guard reached the depth limit: clang starts one while
+    // at most the limit are under way, so one beyond it used the whole allowance. That one need
+    // not have tried to go deeper (a chain exactly one past the limit fits), so a record left
+    // invalid for another reason in the same guard is marked too; only the reason it is dropped
+    // with depends on it.
+    bool reachedDepthLimit() const { return probe->deepest > langOpts.InstantiationDepth; }
+
+    // Whether what the guard's sema answers may rest on a template cut at the limit, now or before.
+    bool mayBeCut() const { return reachedDepthLimit() || anyCut(sema.getASTContext()); }
+
   private:
     static constexpr const char *depthLimitMark = "kpp.template-depth-limit";
 
@@ -925,13 +937,6 @@ class PostParseSema {
         decl->addAttr(clang::AnnotateAttr::CreateImplicit(sema.getASTContext(), depthLimitMark,
                                                           nullptr, 0));
     }
-
-    // Whether an instantiation within the guard reached the depth limit: clang starts one while
-    // at most the limit are under way, so one beyond it used the whole allowance. That one need
-    // not have tried to go deeper (a chain exactly one past the limit fits), so a record left
-    // invalid for another reason in the same guard is marked too; only the reason it is dropped
-    // with depends on it.
-    bool reachedDepthLimit() const { return probe->deepest > langOpts.InstantiationDepth; }
 
     struct DepthProbe : clang::TemplateInstantiationCallback {
         // The callbacks are handed it const; droppedAssertNeedsCut substitutes with it.
@@ -1422,6 +1427,322 @@ inline std::string qualifiedName(const clang::NamedDecl *decl) {
     llvm::raw_string_ostream os(out);
     decl->printQualifiedName(os, policy);
     return out;
+}
+
+namespace detail {
+// How the generated wrapper writes a template argument (#487): whole, from the global scope, and so
+// that it reads back as the same argument, which clang's own printer does not promise (it writes
+// the null `int *` as `nullptr`, INT_MIN as a `long`). Names start with `::`, which no parameter of
+// the wrapper hides, and a tag has its keyword, so no function hides it (`struct ::stat`).
+class ArgumentSpeller {
+  public:
+    explicit ArgumentSpeller(clang::Sema &sema) : sema(sema), context(sema.getASTContext()) {}
+
+    // Whether everything written so far can be: not when it names a local or unnamed type, a
+    // private or protected member, or a declaration another one hides, nor for the kinds of type
+    // and value not handled below.
+    bool writable = true;
+
+    std::string arguments(llvm::ArrayRef<clang::TemplateArgument> args) {
+        std::string out;
+        for (const clang::TemplateArgument &arg : args) {
+            std::string one = arg.getKind() == clang::TemplateArgument::Pack
+                                  ? arguments(arg.pack_elements())
+                                  : argument(arg);
+            out += (out.empty() || one.empty() ? "" : ", ") + one;
+        }
+        return out;
+    }
+
+  private:
+    clang::Sema &sema;
+    clang::ASTContext &context;
+
+    std::string fail() {
+        writable = false;
+        return std::string();
+    }
+
+    // A value is cast to its type, which an `auto` parameter takes from it.
+    std::string argument(const clang::TemplateArgument &arg) {
+        switch (arg.getKind()) {
+        case clang::TemplateArgument::Type:
+            return type(arg.getAsType());
+        case clang::TemplateArgument::Integral: {
+            // No literal is wider.
+            if (arg.getAsIntegral().getBitWidth() > 64) return fail();
+            llvm::SmallString<24> value;
+            arg.getAsIntegral().toString(value);
+            return "(" + type(arg.getIntegralType()) + ")" + value.str().str();
+        }
+        case clang::TemplateArgument::NullPtr:
+            return "(" + type(arg.getNullPtrType()) + ")nullptr";
+        case clang::TemplateArgument::Declaration:
+            return address(arg.getAsDecl(), arg.getParamTypeForDecl());
+        case clang::TemplateArgument::Template:
+            return name(arg.getAsTemplate().getAsTemplateDecl());
+        default:
+            return fail();
+        }
+    }
+
+    // [decl] as an argument for a parameter of type [param], a pointer or reference to it.
+    std::string address(const clang::ValueDecl *decl, clang::QualType param) {
+        // `T *P = array` takes the array's first element, not its address.
+        const clang::ArrayType *array = context.getAsArrayType(decl->getType());
+        bool decays = array && param->isPointerType() &&
+                      context.hasSameUnqualifiedType(array->getElementType(),
+                                                     param->getPointeeType());
+        std::string out = (param->isReferenceType() || decays ? "" : "&") + name(decl);
+        // Before C++17 no cast is allowed here, but no parameter is `auto` either.
+        return context.getLangOpts().CPlusPlus17 ? "(" + type(param) + ")" + out : out;
+    }
+
+    // [of], declaring [inner]: what is written around a name, but with none.
+    std::string type(clang::QualType of, const std::string &inner = std::string()) {
+        // Suffixes bind before `*` and `&`.
+        std::string suffixed =
+            !inner.empty() && (inner[0] == '*' || inner[0] == '&') ? "(" + inner + ")" : inner;
+        // Not the canonical type's own, which has an element's qualifiers on the array.
+        if (const clang::ArrayType *array = context.getAsArrayType(of)) {
+            const auto *sized = llvm::dyn_cast<clang::ConstantArrayType>(array);
+            if (!sized && !llvm::isa<clang::IncompleteArrayType>(array)) return fail();
+            return type(array->getElementType(),
+                        suffixed + "[" + (sized ? std::to_string(sized->getZExtSize()) : "") + "]");
+        }
+        of = of.getCanonicalType();
+        if (of.getQualifiers().hasNonFastQualifiers()) return fail();
+        std::string qualifiers = of.getQualifiers().getAsString();
+        if (!qualifiers.empty()) qualifiers += " ";
+        if (const auto *pointer = of->getAs<clang::PointerType>())
+            return type(pointer->getPointeeType(), "*" + qualifiers + inner);
+        if (const auto *reference = of->getAs<clang::ReferenceType>())
+            return type(reference->getPointeeType(),
+                        (of->isLValueReferenceType() ? "&" : "&&") + inner);
+        if (const auto *member = of->getAs<clang::MemberPointerType>())
+            return type(member->getPointeeType(),
+                        "(" + name(member->getMostRecentCXXRecordDecl()) + "::*" + qualifiers +
+                            inner + ")");
+        if (const auto *function = of->getAs<clang::FunctionProtoType>())
+            return this->function(function, suffixed);
+        std::string out = qualifiers;
+        if (const auto *tag = of->getAsTagDecl())
+            out += (tag->getDeclName() ? tag->getKindName().str() + " " : "") + name(tag);
+        else if (of->isBuiltinType())
+            out += of.getUnqualifiedType().getAsString(clang::PrintingPolicy(context.getLangOpts()));
+        else
+            return fail();
+        return inner.empty() ? out : out + " " + inner;
+    }
+
+    std::string function(const clang::FunctionProtoType *of, const std::string &inner) {
+        // A calling convention or another attribute.
+        if (of->getExtInfo() != clang::FunctionType::ExtInfo() || of->hasExtParameterInfos())
+            return fail();
+        std::string params;
+        for (clang::QualType param : of->param_types())
+            params += (params.empty() ? "" : ", ") + type(param);
+        if (of->isVariadic()) params += params.empty() ? "..." : ", ...";
+        std::string qualifiers = of->getMethodQuals().getAsString();
+        if (!qualifiers.empty()) qualifiers = " " + qualifiers;
+        if (of->getRefQualifier() != clang::RQ_None)
+            qualifiers += of->getRefQualifier() == clang::RQ_LValue ? " &" : " &&";
+        if (of->isNothrow() && context.getLangOpts().CPlusPlus17) qualifiers += " noexcept";
+        return type(of->getReturnType(), inner + "(" + params + ")" + qualifiers);
+    }
+
+    // The qualified name of [decl], as part of another's when [scope].
+    std::string name(const clang::NamedDecl *decl, bool scope = false) {
+        if (!decl || decl->getAccess() == clang::AS_private ||
+            decl->getAccess() == clang::AS_protected ||
+            // Their arguments, or for the last a value, would have to be written too.
+            (decl->getAsFunction() && decl->getAsFunction()->getPrimaryTemplate()) ||
+            llvm::isa<clang::VarTemplateSpecializationDecl, clang::TemplateParamObjectDecl>(decl))
+            return fail();
+        // What the name has to find: a specialization is found through its template, and an
+        // unnamed type through its typedef.
+        const clang::NamedDecl *named = decl;
+        const auto *spec = llvm::dyn_cast<clang::ClassTemplateSpecializationDecl>(decl);
+        const auto *tag = llvm::dyn_cast<clang::TagDecl>(decl);
+        if (spec) named = spec->getSpecializedTemplate();
+        else if (tag && !tag->getDeclName()) named = tag->getTypedefNameForAnonDecl();
+        if (!named || !named->getDeclName()) return fail();
+        // An anonymous namespace is not written; its members are found from the one around it.
+        const clang::DeclContext *in = decl->getDeclContext()->getRedeclContext();
+        while (in->isNamespace() && llvm::cast<clang::NamespaceDecl>(in)->isAnonymousNamespace())
+            in = in->getParent()->getRedeclContext();
+        std::string out;
+        if (!in->isTranslationUnit()) {
+            const auto *around = llvm::dyn_cast<clang::NamedDecl>(in);
+            if (!around || in->isFunctionOrMethod()) return fail();
+            out = name(around, true);
+        }
+        clang::LookupResult found(sema, named->getDeclName(), named->getLocation(),
+                                  scope ? clang::Sema::LookupNestedNameSpecifierName
+                                  : named == tag ? clang::Sema::LookupTagName
+                                                 : clang::Sema::LookupOrdinaryName);
+        found.suppressDiagnostics();
+        sema.LookupQualifiedName(found, const_cast<clang::DeclContext *>(in));
+        if (found.isAmbiguous() || llvm::none_of(found, [&](const clang::NamedDecl *one) {
+                return one->getUnderlyingDecl()->getCanonicalDecl() == named->getCanonicalDecl();
+            }))
+            return fail();
+        out += "::" + named->getNameAsString();
+        // `operator>` is not the end of the arguments, nor `operator-` with one after it `->`.
+        if (named->getDeclName().getNameKind() == clang::DeclarationName::CXXOperatorName)
+            out += " ";
+        if (spec) out += "<" + arguments(spec->getTemplateArgs().asArray()) + ">";
+        return out;
+    }
+};
+
+// The type of the variable the wrapper passes for a parameter of [type], with any reference
+// removed. It is spelled from what TypeBuilder decodes, which has no `volatile`, and no `const` on a
+// pointer to something const at any depth (`const int *const *` is `const int **`). Null when no
+// spelling names the type: arrays below a pointer, and template arguments that lose a qualifier.
+inline clang::QualType passedType(const clang::ASTContext &context, clang::QualType type) {
+    bool isConst = type.isConstQualified();
+    if (type->isObjectPointerType()) {
+        clang::QualType pointee = passedType(context, type->getPointeeType());
+        if (pointee.isNull() || pointee->isArrayType()) return clang::QualType();
+        type = context.getPointerType(pointee);
+        for (;; pointee = pointee->getPointeeType()) {
+            isConst &= !pointee.isConstQualified();
+            if (!pointee->isObjectPointerType()) break;
+        }
+    }
+    const auto *alias = type->getAs<clang::TemplateSpecializationType>();
+    for (; alias && alias->isTypeAlias(); alias = type->getAs<clang::TemplateSpecializationType>())
+        type = alias->getAliasedType();
+    llvm::SmallVector<clang::TemplateArgument, 4> args;
+    templateArgs(type, args);
+    for (const clang::TemplateArgument &arg : args) {
+        if (arg.getKind() != clang::TemplateArgument::Type) continue;
+        clang::QualType written = arg.getAsType().getNonReferenceType();
+        clang::QualType passed = passedType(context, written);
+        // A const pointer is spelled as a pointer to const.
+        if (passed.isNull() || !context.hasSameType(passed, written) ||
+            (written->isObjectPointerType() && arg.getAsType().isConstQualified()))
+            return clang::QualType();
+    }
+    type = type.getUnqualifiedType();
+    return isConst ? type.withConst() : type;
+}
+
+// The arguments the wrapper of [function] calls it with, or false when it has no way to pass one.
+inline bool wrapperArguments(clang::ASTContext &context, const clang::FunctionDecl *function,
+                             llvm::SmallVectorImpl<clang::Expr *> &out) {
+    for (const clang::ParmVarDecl *param : function->parameters()) {
+        clang::QualType type = passedType(context, param->getType().getNonReferenceType());
+        if (type.isNull()) return false;
+        // The variable for a pointer is not const itself, nor is the view the wrapper makes of a
+        // string. A `unique_ptr` passed by value is moved from.
+        const clang::CXXRecordDecl *record = type->getAsCXXRecordDecl();
+        std::string name = record ? record->getQualifiedNameAsString() : std::string();
+        if (type->isObjectPointerType() || name == "llvm::StringRef")
+            type = type.getUnqualifiedType();
+        bool moved = param->getType()->isRValueReferenceType() ||
+                     (!param->getType()->isReferenceType() && name == "std::unique_ptr");
+        out.push_back(new (context) clang::OpaqueValueExpr(
+            function->getLocation(), type, moved ? clang::VK_XValue : clang::VK_LValue));
+    }
+    return true;
+}
+
+// Whether a call naming [function] with [values], and with the template arguments [written] when
+// not null, is known to pick it rather than another function or none.
+inline bool callPicks(PostParseSema &guard, clang::FunctionDecl *function,
+                      llvm::ArrayRef<clang::Expr *> values,
+                      clang::TemplateArgumentListInfo *written) {
+    clang::Sema &sema = guard.sema;
+    clang::SourceLocation at = function->getLocation();
+    clang::LookupResult found(sema, function->getNameInfo(), clang::Sema::LookupOrdinaryName);
+    found.suppressDiagnostics();
+    sema.LookupQualifiedName(found, function->getDeclContext()->getEnclosingNamespaceContext());
+    clang::OverloadCandidateSet candidates(at, clang::OverloadCandidateSet::CSK_Normal);
+    for (auto it = found.begin(); it != found.end(); ++it) {
+        clang::NamedDecl *decl = (*it)->getUnderlyingDecl();
+        if (auto *primary = llvm::dyn_cast<clang::FunctionTemplateDecl>(decl))
+            sema.AddTemplateOverloadCandidate(primary, it.getPair(), written, values, candidates);
+        else if (auto *plain = llvm::dyn_cast<clang::FunctionDecl>(decl); plain && !written)
+            sema.AddOverloadCandidate(plain, it.getPair(), values, candidates);
+    }
+    clang::OverloadCandidateSet::iterator best;
+    bool picked = candidates.BestViableFunction(sema, at, best) == clang::OR_Success &&
+                  best->Function->getCanonicalDecl() == function->getCanonicalDecl();
+    // The wrapper's compiler goes deeper, where another candidate may fit differently.
+    return picked && (candidates.size() == 1 || !guard.mayBeCut());
+}
+
+// The fewest of [values] that a call of [function] can pass, leaving the others to their defaults,
+// and still pick it (callPicks), as every longer call does; one more than all when none does.
+inline size_t fewestArguments(PostParseSema &guard, clang::FunctionDecl *function,
+                              llvm::ArrayRef<clang::Expr *> values,
+                              clang::TemplateArgumentListInfo *written) {
+    size_t count = values.size() + 1;
+    while (count > function->getMinRequiredArguments() &&
+           callPicks(guard, function, values.take_front(count - 1), written))
+        --count;
+    return count;
+}
+} // namespace detail
+
+// #487 BRIDGE: how the generated wrapper calls the function template specialization [function]: the
+// fewest arguments it may pass, then the template arguments it writes after the name
+// (`1<int, struct ::p::S>`), if any. The name alone may also call another function that fits
+// better, or none if an argument cannot be deduced; but where it does call it with as few,
+// writing the arguments could only break that, as clang then instantiates every template of the
+// name with them. When the wrapper cannot call it with them either, why (no such reason starts
+// with a digit). Empty when [function] is no specialization. Sema is asked which function a call
+// picks, so ask only after the walk.
+inline std::string specializationArgs(clang::ASTUnit *unit, clang::FunctionDecl *function) {
+    const clang::TemplateArgumentList *args = function->getTemplateSpecializationArgs();
+    if (!args || !unit || !unit->hasSema()) return std::string();
+    PostParseSema guard(unit);
+    clang::Sema &sema = guard.sema;
+    llvm::SmallVector<clang::Expr *, 4> values;
+    if (!detail::wrapperArguments(sema.getASTContext(), function, values))
+        return "the wrapper has no way to pass one of its arguments (such as an array of arrays, or "
+               "a template specialization with a `volatile` argument)";
+    size_t bare = detail::fewestArguments(guard, function, values, nullptr);
+    if (bare == function->getMinRequiredArguments()) return std::to_string(bare);
+    // An explicit pack takes every argument after it; those can only be deduced.
+    llvm::ArrayRef<clang::TemplateArgument> writing = args->asArray().take_until(
+        [](const auto &arg) { return arg.getKind() == clang::TemplateArgument::Pack; });
+    writing = args->asArray().take_front(writing.size() + 1);
+    detail::ArgumentSpeller speller(sema);
+    std::string out = "<" + speller.arguments(writing) + ">";
+    if (!speller.writable)
+        return bare <= values.size()
+                   ? std::to_string(bare)
+                   : "its name alone does not call it, and the wrapper has no way to write one of "
+                     "its template arguments (such as a local, unnamed or private type)";
+    clang::TemplateArgumentListInfo written(function->getLocation(), function->getLocation());
+    for (const clang::TemplateArgument &arg : writing)
+        for (const clang::TemplateArgument &one :
+             arg.getKind() == clang::TemplateArgument::Pack ? arg.pack_elements()
+                                                            : llvm::ArrayRef(arg)) {
+            clang::TemplateArgumentLoc loc = sema.getTrivialTemplateArgumentLoc(
+                one, clang::QualType(), function->getLocation());
+            // To `decltype(auto)` (C++17) a name is a value, but the cast the wrapper writes is not.
+            if (sema.getLangOpts().CPlusPlus17 &&
+                one.getKind() == clang::TemplateArgument::Declaration &&
+                one.getParamTypeForDecl()->isReferenceType()) {
+                clang::Expr *name = loc.getSourceExpression();
+                auto *value = new (sema.getASTContext())
+                    clang::ParenExpr(name->getBeginLoc(), name->getEndLoc(), name);
+                loc = clang::TemplateArgumentLoc(clang::TemplateArgument(value, false), value);
+            }
+            written.addArgument(loc);
+        }
+    size_t fewest = detail::fewestArguments(guard, function, values, &written);
+    if (std::min(bare, fewest) <= values.size())
+        return bare <= fewest ? std::to_string(bare) : std::to_string(fewest) + out;
+    if (guard.mayBeCut())
+        return "whether a call can pick it is not known: a template needed to tell may recurse "
+               "deeper than " + std::to_string(postParseTemplateDepth());
+    return "no call can pick it: with its template arguments, " + out + ", one fits another "
+           "template of its name as well or better, or cannot deduce the rest";
 }
 
 // The specialization's TEMPLATE name, qualified — the decl-side equivalent of

@@ -64,6 +64,8 @@ class ModelIoTest {
         method.returnViaMemberCall = ".str()"
         method.rangeElementType = "clang::Decl"
         method.usr = "cpp:1"
+        method.templateArguments = "<int>"
+        method.fewestArguments = 2
         method.addChild(
             WrappedArgument(
                 "key",
@@ -170,6 +172,8 @@ class ModelIoTest {
         assertEquals(".str()", method.returnViaMemberCall)
         assertEquals("clang::Decl", method.rangeElementType)
         assertEquals("cpp:1", method.usr)
+        assertEquals("<int>", method.templateArguments)
+        assertEquals(2, method.fewestArguments)
         val args = method.args
         assertEquals(listOf("key", "cb", "items", "color"), args.map { it.name })
         assertSame(method, args[0].parent)
@@ -203,6 +207,17 @@ class ModelIoTest {
 
         val typedef = assertIs<WrappedTypedef>(ns.children[2])
         assertEquals("unresolved_typedef(c:@id)", typedef.targetType.toString())
+    }
+
+    // #487: a model file written before the field existed.
+    @Test
+    fun a_method_without_fewestArguments_loads() {
+        val current = ModelIo.encodeToString(buildModel())
+        val old = current.replace(Regex(""""fewestArguments": *\d+,"""), "")
+        assertTrue("fewestArguments" in current && "fewestArguments" !in old, current)
+        val method = ModelIo.decodeFromString(old).filterRecursive { it is WrappedMethod }.first()
+        assertEquals(0, (method as WrappedMethod).fewestArguments)
+        assertEquals("<int>", method.templateArguments)
     }
 
     /**
