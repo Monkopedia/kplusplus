@@ -366,7 +366,8 @@ class FreeFunctionCNameTest {
             "f(const volatile T *x)" to "f(const int *x)",
             "f(T *const *x)" to "f(const int **x)",
             "f(T *x, int &&y = 5)" to "f(const int *x)",
-            "f(T x, int S::*y = nullptr)" to "f(int x)"
+            "f(T x, int S::*y = nullptr)" to "f(int x)",
+            "f(T x, int S::*y = nullptr)" to "f(double x)"
         )) {
             val type = if ("**" in plain) "const int" else "int"
             val out = generate(
@@ -380,6 +381,36 @@ class FreeFunctionCNameTest {
             )
             assertEquals(listOf(2, 3), out.results, out.wrapper)
         }
+    }
+
+    // `f(x)` would pick the other template, whatever is written after its name. The wrapper only
+    // calls that when it leaves out `y`, and `y` binds.
+    @Test
+    fun a_specialization_keeps_a_default_its_wrapper_passes() {
+        for (rest in listOf("", ", int S::*z = nullptr")) {
+            val out = generate(
+                "namespace p { struct S { int m; };\n" +
+                    "template <typename T> int f(T x, int y = 5$rest) { return 1; }\n" +
+                    "template <> inline int f<int>(int x, int y${rest.substringBefore(" =")}) " +
+                    "{ return y; }\ntemplate <typename T> int f(T x) { return 3; } }",
+                call = "7, 9"
+            )
+            assertEquals(listOf("f(x: Int, y: Int = 5)"), out.signatures)
+            assertTrue("p::f(x, y)" in out.wrapper, out.wrapper)
+            assertEquals(listOf(9), out.results)
+        }
+    }
+
+    @Test
+    fun an_unwritable_specialization_keeps_a_default_its_wrapper_passes() {
+        val out = generate(
+            "namespace p { struct { int m; } object;\n" +
+                "template <typename T = decltype(object)> int f(int x, int y = 5) { return 1; }\n" +
+                "template <> inline int f<decltype(object)>(int x, int y) { return y; }\n" +
+                "template <typename = int, int = 0> int f(int x) { return 3; } }",
+            call = "7, 9"
+        )
+        assertEquals(listOf(9), out.results)
     }
 
     // Each type is the parameter of a specialization beside a template taking each other type of its
@@ -534,7 +565,8 @@ class FreeFunctionCNameTest {
             "template <typename T> int f(T x, int C::*y = nullptr) { return 1; }\n" +
                 "template <> inline int f<int>(int x, int C::*y) { return 2; }\n" +
                 "template <typename T> int f(T x) { return 3; }" to
-                "a call may leave out its defaulted arguments",
+                "the wrapper leaves out its arguments from `y` on, which do not bind, and that " +
+                "call is not known to pick it",
             // Beside this, `p::Hidden` does not name the one in the anonymous namespace.
             "namespace { struct Hidden { }; } $primary\n" +
                 "template <> inline int f<Hidden>(int x) { return 2; }\n" +

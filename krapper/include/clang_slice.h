@@ -927,6 +927,9 @@ class PostParseSema {
     // with depends on it.
     bool reachedDepthLimit() const { return probe->deepest > langOpts.InstantiationDepth; }
 
+    // Whether what the guard's sema answers may rest on a template cut at the limit, now or before.
+    bool mayBeCut() const { return reachedDepthLimit() || anyCut(sema.getASTContext()); }
+
   private:
     static constexpr const char *depthLimitMark = "kpp.template-depth-limit";
 
@@ -1646,13 +1649,11 @@ inline bool wrapperArguments(clang::ASTContext &context, const clang::FunctionDe
     return true;
 }
 
-enum class Picks { Function, Another, AnotherByDefault, Unknown };
-
 // Whether a call naming [function] with [values], and with the template arguments [written] when
-// not null, picks it rather than another function or none.
-inline Picks callPicks(PostParseSema &guard, clang::FunctionDecl *function,
-                       llvm::ArrayRef<clang::Expr *> values,
-                       clang::TemplateArgumentListInfo *written) {
+// not null, is known to pick it rather than another function or none.
+inline bool callPicks(PostParseSema &guard, clang::FunctionDecl *function,
+                      llvm::ArrayRef<clang::Expr *> values,
+                      clang::TemplateArgumentListInfo *written) {
     clang::Sema &sema = guard.sema;
     clang::SourceLocation at = function->getLocation();
     clang::LookupResult found(sema, function->getNameInfo(), clang::Sema::LookupOrdinaryName);
@@ -1670,34 +1671,30 @@ inline Picks callPicks(PostParseSema &guard, clang::FunctionDecl *function,
     bool picked = candidates.BestViableFunction(sema, at, best) == clang::OR_Success &&
                   best->Function->getCanonicalDecl() == function->getCanonicalDecl();
     // The wrapper's compiler goes deeper, where another candidate may fit differently.
-    if ((guard.reachedDepthLimit() || PostParseSema::anyCut(sema.getASTContext())) &&
-        !(picked && candidates.size() == 1))
-        return Picks::Unknown;
-    return picked ? Picks::Function : Picks::Another;
+    return picked && (candidates.size() == 1 || !guard.mayBeCut());
 }
 
-// callPicks for every call the wrapper may make: it leaves out a defaulted argument, and any after
-// it, when the type does not bind, which is not known here.
-inline Picks wrapperPicks(PostParseSema &guard, clang::FunctionDecl *function,
-                          llvm::ArrayRef<clang::Expr *> values,
-                          clang::TemplateArgumentListInfo *written) {
-    Picks picks = callPicks(guard, function, values, written);
-    while (picks == Picks::Function && values.size() > function->getMinRequiredArguments()) {
-        values = values.drop_back();
-        picks = callPicks(guard, function, values, written);
-        if (picks == Picks::Another) return Picks::AnotherByDefault;
-    }
-    return picks;
+// The fewest of [values] that a call of [function] can pass, leaving the others to their defaults,
+// and still pick it (callPicks), as every longer call does; one more than all when none does.
+inline size_t fewestArguments(PostParseSema &guard, clang::FunctionDecl *function,
+                              llvm::ArrayRef<clang::Expr *> values,
+                              clang::TemplateArgumentListInfo *written) {
+    size_t count = values.size() + 1;
+    while (count > function->getMinRequiredArguments() &&
+           callPicks(guard, function, values.take_front(count - 1), written))
+        --count;
+    return count;
 }
 } // namespace detail
 
-// #487 BRIDGE: the template arguments the generated wrapper writes after the name of [function]
-// (`<int, struct ::p::S>`) to call it, or empty when it needs none: [function] is no
-// specialization, or its name alone calls it. The name alone may also call another function that
-// fits better, or none if an argument cannot be deduced; but where it does call it, writing the
-// arguments could only break that, as clang then instantiates every template of the name with
-// them. When the wrapper cannot call it with them either, why (no such reason starts with a `<`).
-// Sema is asked which function a call picks, so ask only after the walk.
+// #487 BRIDGE: how the generated wrapper calls the function template specialization [function]: the
+// fewest arguments it may pass, then the template arguments it writes after the name
+// (`1<int, struct ::p::S>`), if any. The name alone may also call another function that fits
+// better, or none if an argument cannot be deduced; but where it does call it with as few,
+// writing the arguments could only break that, as clang then instantiates every template of the
+// name with them. When the wrapper cannot call it with them either, why (no such reason starts
+// with a digit). Empty when [function] is no specialization. Sema is asked which function a call
+// picks, so ask only after the walk.
 inline std::string specializationArgs(clang::ASTUnit *unit, clang::FunctionDecl *function) {
     const clang::TemplateArgumentList *args = function->getTemplateSpecializationArgs();
     if (!args || !unit || !unit->hasSema()) return std::string();
@@ -1707,8 +1704,8 @@ inline std::string specializationArgs(clang::ASTUnit *unit, clang::FunctionDecl 
     if (!detail::wrapperArguments(sema.getASTContext(), function, values))
         return "the wrapper has no way to pass one of its arguments (such as an array of arrays, or "
                "a template specialization with a `volatile` argument)";
-    if (detail::wrapperPicks(guard, function, values, nullptr) == detail::Picks::Function)
-        return std::string();
+    size_t bare = detail::fewestArguments(guard, function, values, nullptr);
+    if (bare == function->getMinRequiredArguments()) return std::to_string(bare);
     // An explicit pack takes every argument after it; those can only be deduced.
     llvm::ArrayRef<clang::TemplateArgument> writing = args->asArray().take_until(
         [](const auto &arg) { return arg.getKind() == clang::TemplateArgument::Pack; });
@@ -1716,8 +1713,10 @@ inline std::string specializationArgs(clang::ASTUnit *unit, clang::FunctionDecl 
     detail::ArgumentSpeller speller(sema);
     std::string out = "<" + speller.arguments(writing) + ">";
     if (!speller.writable)
-        return "its name alone does not call it, and the wrapper has no way to write one of its "
-               "template arguments (such as a local, unnamed or private type)";
+        return bare <= values.size()
+                   ? std::to_string(bare)
+                   : "its name alone does not call it, and the wrapper has no way to write one of "
+                     "its template arguments (such as a local, unnamed or private type)";
     clang::TemplateArgumentListInfo written(function->getLocation(), function->getLocation());
     for (const clang::TemplateArgument &arg : writing)
         for (const clang::TemplateArgument &one :
@@ -1736,14 +1735,12 @@ inline std::string specializationArgs(clang::ASTUnit *unit, clang::FunctionDecl 
             }
             written.addArgument(loc);
         }
-    detail::Picks picks = detail::wrapperPicks(guard, function, values, &written);
-    if (picks == detail::Picks::Function) return out;
-    if (picks == detail::Picks::Unknown)
+    size_t fewest = detail::fewestArguments(guard, function, values, &written);
+    if (std::min(bare, fewest) <= values.size())
+        return bare <= fewest ? std::to_string(bare) : std::to_string(fewest) + out;
+    if (guard.mayBeCut())
         return "whether a call can pick it is not known: a template needed to tell may recurse "
                "deeper than " + std::to_string(postParseTemplateDepth());
-    if (picks == detail::Picks::AnotherByDefault)
-        return "a call may leave out its defaulted arguments, and then does not pick it, even with "
-               "its template arguments, " + out;
     return "no call can pick it: with its template arguments, " + out + ", one fits another "
            "template of its name as well or better, or cannot deduce the rest";
 }

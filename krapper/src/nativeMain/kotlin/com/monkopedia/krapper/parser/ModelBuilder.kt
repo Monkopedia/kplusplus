@@ -287,7 +287,10 @@ private class ModelBuilder(
             }
             // Last: asking which function a call picks can instantiate what the walk read.
             for ((function, element) in declared) {
-                element.templateArguments = specializationArgs(unit, function).orEmpty()
+                val call = specializationArgs(unit, function).orEmpty()
+                val fewest = call.takeWhile { it.isDigit() }
+                element.fewestArguments = fewest.toIntOrNull() ?: 0
+                element.templateArguments = call.removePrefix(fewest)
             }
         } finally {
             onSpecialization = null

@@ -143,6 +143,11 @@ open class WrappedMethod(
     // Threaded through copy()/clone()/resolve, like isVirtual.
     var templateArguments: String = ""
 
+    // The fewest arguments a call written that way can pass and still pick the specialization, as
+    // the wrapper leaves out a default that does not bind; 0 for any other function. Threaded
+    // through copy()/clone(), like isVirtual.
+    var fewestArguments: Int = 0
+
     /** Final, so [sourceLocation] is carried whatever a subclass's [copyImpl] rebuilds (#255). */
     fun copy(
         name: String = this.name,
@@ -167,6 +172,7 @@ open class WrappedMethod(
         it.rangeElementType = rangeElementType
         it.usr = usr
         it.templateArguments = templateArguments
+        it.fewestArguments = fewestArguments
     }
 
     override fun cloneImpl(): WrappedMethod = WrappedMethod(name, returnType, methodType).also {
@@ -180,6 +186,7 @@ open class WrappedMethod(
         it.rangeElementType = rangeElementType
         it.usr = usr
         it.templateArguments = templateArguments
+        it.fewestArguments = fewestArguments
     }
 
     override fun toString(): String = "fun $name(${args.joinToString(", ")}): $returnType"

@@ -677,6 +677,14 @@ private suspend fun WrappedMethod.resolvePlainMethod(
     // #434: the C name is claimed only once the arguments bind.
     val thiz = thizArg(resolverContext) ?: return null
     val params = resolveArguments(resolverContext) ?: return null
+    if (params.size < fewestArguments) {
+        return resolverContext.notifyFailed(
+            this@resolvePlainMethod,
+            null,
+            "the wrapper leaves out its arguments from `${args[params.size].name}` on, which do " +
+                "not bind, and that call is not known to pick it"
+        )
+    }
     return ResolvedMethod(
         name,
         resolvedReturnType,

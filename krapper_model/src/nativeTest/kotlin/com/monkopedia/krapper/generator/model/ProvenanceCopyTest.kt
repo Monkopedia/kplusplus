@@ -93,10 +93,12 @@ class ProvenanceCopyTest {
         val function = WrappedMethod("lookup", int).also {
             it.usr = "cpp:1"
             it.templateArguments = "<int>"
+            it.fewestArguments = 2
         }
         for (copy in listOf(function.copy(name = "find"), function.clone() as WrappedMethod)) {
             assertEquals("cpp:1", copy.usr)
             assertEquals("<int>", copy.templateArguments)
+            assertEquals(2, copy.fewestArguments)
         }
     }
 
