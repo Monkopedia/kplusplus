@@ -107,6 +107,12 @@ class KrapperRun(
     internal val kotlinNameOwners =
         annotationClasses.associateWithTo(mutableMapOf()) { "@$it" }
 
+    /**
+     * Every declaration of each free function the main resolve bound (#484), by
+     * `declarationKey`: a forcing resolve of one does not decide what is emitted.
+     */
+    internal val boundFunctions = mutableSetOf<String>()
+
     /** Every file this run's parses opened, by canonical path (#297). */
     val includedFiles = mutableSetOf<String>()
 

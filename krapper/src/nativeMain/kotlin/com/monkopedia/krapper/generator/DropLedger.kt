@@ -20,6 +20,7 @@ import com.monkopedia.krapper.DiagnosticPhase
 import com.monkopedia.krapper.Severity
 import com.monkopedia.krapper.SourceLocation
 import com.monkopedia.krapper.generator.codegen.canonicalPath
+import com.monkopedia.krapper.generator.model.WrappedMethod
 
 /**
  * The phase of the generation pipeline a drop happened in. PARSE drops are the
@@ -70,7 +71,10 @@ data class DropRecord(
     val severity: Severity = Severity.WARNING,
     /** What the consumer sees in Kotlin; see [DropLedger.diagnostics]. */
     val hint: String = NO_BINDING_HINT,
-    /** The class a member's RESOLVE row is under; see [DropLedger.supersede]. */
+    /**
+     * What a RESOLVE row is under: a member's class, or for a free function and its parameters
+     * the function's identity ([WrappedMethod.usr]). See [DropLedger.supersede].
+     */
     val owner: String? = null
 )
 
@@ -133,14 +137,17 @@ class DropLedger {
     }
 
     /**
-     * Retract the RESOLVE rows of [classes] (#481) and their members (#471) among [rows], which
-     * describe a copy of each class that is not emitted. The rows outside it, from the resolve
-     * that made the emitted copy, are the outcome: what it bound has none. A class's own row has
-     * no owner and names the class exactly, so one nested in it keeps its rows.
+     * Retract the RESOLVE rows of the classes in [owners] (#481) and their members (#471) among
+     * [rows], which describe a copy of each class that is not emitted. The rows outside it, from
+     * the resolve that made the emitted copy, are the outcome: what it bound has none. A class's
+     * own row has no owner and names the class exactly, so one nested in it keeps its rows.
+     *
+     * Likewise the rows of a free function (#484), by its identity, for the declarations or
+     * resolves of it that are not emitted.
      */
-    fun supersede(classes: Set<String>, rows: IntRange) {
+    fun supersede(owners: Set<String>, rows: IntRange) {
         records.subList(rows.first, rows.last + 1).retainAll {
-            it.phase != DropPhase.RESOLVE || (it.owner ?: it.symbol) !in classes
+            it.phase != DropPhase.RESOLVE || (it.owner ?: it.symbol) !in owners
         }
     }
 
