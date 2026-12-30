@@ -1630,8 +1630,6 @@ inline clang::QualType passedType(const clang::ASTContext &context, clang::QualT
 inline bool wrapperArguments(clang::ASTContext &context, const clang::FunctionDecl *function,
                              llvm::SmallVectorImpl<clang::Expr *> &out) {
     for (const clang::ParmVarDecl *param : function->parameters()) {
-        // No binding takes an rvalue reference, so the wrapper leaves it to its default.
-        if (param->getType()->isRValueReferenceType() && param->hasDefaultArg()) break;
         clang::QualType type = passedType(context, param->getType().getNonReferenceType());
         if (type.isNull()) return false;
         // The variable for a pointer is not const itself, nor is the view the wrapper makes of a
@@ -1640,14 +1638,15 @@ inline bool wrapperArguments(clang::ASTContext &context, const clang::FunctionDe
         std::string name = record ? record->getQualifiedNameAsString() : std::string();
         if (type->isObjectPointerType() || name == "llvm::StringRef")
             type = type.getUnqualifiedType();
-        bool moved = !param->getType()->isReferenceType() && name == "std::unique_ptr";
+        bool moved = param->getType()->isRValueReferenceType() ||
+                     (!param->getType()->isReferenceType() && name == "std::unique_ptr");
         out.push_back(new (context) clang::OpaqueValueExpr(
             function->getLocation(), type, moved ? clang::VK_XValue : clang::VK_LValue));
     }
     return true;
 }
 
-enum class Picks { Function, Another, Unknown };
+enum class Picks { Function, Another, AnotherByDefault, Unknown };
 
 // Whether a call naming [function] with [values], and with the template arguments [written] when
 // not null, picks it rather than another function or none.
@@ -1676,6 +1675,20 @@ inline Picks callPicks(PostParseSema &guard, clang::FunctionDecl *function,
         return Picks::Unknown;
     return picked ? Picks::Function : Picks::Another;
 }
+
+// callPicks for every call the wrapper may make: it leaves out a defaulted argument, and any after
+// it, when the type does not bind, which is not known here.
+inline Picks wrapperPicks(PostParseSema &guard, clang::FunctionDecl *function,
+                          llvm::ArrayRef<clang::Expr *> values,
+                          clang::TemplateArgumentListInfo *written) {
+    Picks picks = callPicks(guard, function, values, written);
+    while (picks == Picks::Function && values.size() > function->getMinRequiredArguments()) {
+        values = values.drop_back();
+        picks = callPicks(guard, function, values, written);
+        if (picks == Picks::Another) return Picks::AnotherByDefault;
+    }
+    return picks;
+}
 } // namespace detail
 
 // #487 BRIDGE: the template arguments the generated wrapper writes after the name of [function]
@@ -1694,7 +1707,7 @@ inline std::string specializationArgs(clang::ASTUnit *unit, clang::FunctionDecl 
     if (!detail::wrapperArguments(sema.getASTContext(), function, values))
         return "the wrapper has no way to pass one of its arguments (such as an array of arrays, or "
                "a template specialization with a `volatile` argument)";
-    if (detail::callPicks(guard, function, values, nullptr) == detail::Picks::Function)
+    if (detail::wrapperPicks(guard, function, values, nullptr) == detail::Picks::Function)
         return std::string();
     // An explicit pack takes every argument after it; those can only be deduced.
     llvm::ArrayRef<clang::TemplateArgument> writing = args->asArray().take_until(
@@ -1723,11 +1736,14 @@ inline std::string specializationArgs(clang::ASTUnit *unit, clang::FunctionDecl 
             }
             written.addArgument(loc);
         }
-    detail::Picks picks = detail::callPicks(guard, function, values, &written);
+    detail::Picks picks = detail::wrapperPicks(guard, function, values, &written);
     if (picks == detail::Picks::Function) return out;
     if (picks == detail::Picks::Unknown)
         return "whether a call can pick it is not known: a template needed to tell may recurse "
                "deeper than " + std::to_string(postParseTemplateDepth());
+    if (picks == detail::Picks::AnotherByDefault)
+        return "a call may leave out its defaulted arguments, and then does not pick it, even with "
+               "its template arguments, " + out;
     return "no call can pick it: with its template arguments, " + out + ", one fits another "
            "template of its name as well or better, or cannot deduce the rest";
 }

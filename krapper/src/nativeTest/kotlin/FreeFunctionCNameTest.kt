@@ -365,14 +365,16 @@ class FreeFunctionCNameTest {
             "f(volatile T &x)" to "f(int &x)",
             "f(const volatile T *x)" to "f(const int *x)",
             "f(T *const *x)" to "f(const int **x)",
-            "f(T *x, int &&y = 5)" to "f(const int *x)"
+            "f(T *x, int &&y = 5)" to "f(const int *x)",
+            "f(T x, int S::*y = nullptr)" to "f(int x)"
         )) {
             val type = if ("**" in plain) "const int" else "int"
             val out = generate(
-                "namespace p { template <typename T> int $specialized { return 1; }\n" +
+                "namespace p { struct S { int m; };\n" +
+                    "template <typename T> int $specialized { return 1; }\n" +
                     "template <> inline int " +
                     specialized.replace("f(", "f<$type>(").replace(Regex("""\bT\b"""), type)
-                        .replace(" = 5", "") +
+                        .replace(Regex(" = \\w+"), "") +
                     " { return 2; }\ninline int $plain { return 3; } }",
                 call = "{}"
             )
@@ -528,6 +530,11 @@ class FreeFunctionCNameTest {
                 "template <> inline int f<int *>(int *x) { return 2; }\n" +
                 "template <typename T> typename R<sizeof(T) * 60>::type f(T *x) { return 3; }" to
                 "whether a call can pick it is not known",
+            // The wrapper leaves out `y`, which does not bind.
+            "template <typename T> int f(T x, int C::*y = nullptr) { return 1; }\n" +
+                "template <> inline int f<int>(int x, int C::*y) { return 2; }\n" +
+                "template <typename T> int f(T x) { return 3; }" to
+                "a call may leave out its defaulted arguments",
             // Beside this, `p::Hidden` does not name the one in the anonymous namespace.
             "namespace { struct Hidden { }; } $primary\n" +
                 "template <> inline int f<Hidden>(int x) { return 2; }\n" +
@@ -549,7 +556,8 @@ class FreeFunctionCNameTest {
                 "f<llvm::StringRef>(const llvm::StringRef &x) { return 2; }\n" +
                 "template <typename T> int f(T &x) { return 3; }" to picked
         )) {
-            val out = generate("namespace p { $header\ninline int f(int x) { return 9; } }")
+            val out =
+                generate("class C;\nnamespace p { $header\ninline int f(int x) { return 9; } }")
             assertEquals(listOf("f(x: Int)"), out.signatures, header)
             assertEquals(1, out.index.split(reason).size - 1, out.index)
         }
