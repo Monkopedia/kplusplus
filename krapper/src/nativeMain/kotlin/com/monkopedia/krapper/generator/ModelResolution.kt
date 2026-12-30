@@ -571,6 +571,9 @@ private suspend fun WrappedMethod.thizArg(
 private suspend fun WrappedMethod.resolvePlainMethod(
     resolverContext: ResolveContext
 ): ResolvedMethod? = with(resolverContext.currentNamer) {
+    if (templateArguments.isNotEmpty() && !templateArguments.startsWith("<")) {
+        return resolverContext.notifyFailed(this@resolvePlainMethod, null, templateArguments)
+    }
     val mapped = resolverContext.mapAndResolve(returnType)
         ?: return resolverContext.notifyFailed(
             this@resolvePlainMethod,
@@ -690,6 +693,7 @@ private suspend fun WrappedMethod.resolvePlainMethod(
         it.returnsPairSecond = returnsPairSecond
         it.returnViaMemberCall = returnViaMemberCall
         it.rangeElementType = rangeElementType
+        it.templateArguments = templateArguments
         it.addAllChildren(children.mapNotNull { it.resolve(resolverContext) })
     }
 }

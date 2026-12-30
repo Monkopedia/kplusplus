@@ -137,6 +137,12 @@ open class WrappedMethod(
     // those sharing a usr bind once (#474). Threaded through copy()/clone(), like isVirtual.
     var usr: String? = null
 
+    // The template arguments a free function was specialized for, as the wrapper writes them after
+    // its name (`<int>`), which alone may call another function (#487); empty when it is no
+    // specialization. When no call with them can be written, why, not starting with a `<`: the
+    // function does not resolve. Threaded through copy()/clone()/resolve, like isVirtual.
+    var templateArguments: String = ""
+
     /** Final, so [sourceLocation] is carried whatever a subclass's [copyImpl] rebuilds (#255). */
     fun copy(
         name: String = this.name,
@@ -160,6 +166,7 @@ open class WrappedMethod(
         it.returnViaMemberCall = returnViaMemberCall
         it.rangeElementType = rangeElementType
         it.usr = usr
+        it.templateArguments = templateArguments
     }
 
     override fun cloneImpl(): WrappedMethod = WrappedMethod(name, returnType, methodType).also {
@@ -172,6 +179,7 @@ open class WrappedMethod(
         it.returnViaMemberCall = returnViaMemberCall
         it.rangeElementType = rangeElementType
         it.usr = usr
+        it.templateArguments = templateArguments
     }
 
     override fun toString(): String = "fun $name(${args.joinToString(", ")}): $returnType"

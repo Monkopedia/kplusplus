@@ -18,6 +18,8 @@
 #include <clang/Basic/DiagnosticSema.h>
 #include <clang/Basic/SourceManager.h>
 #include <clang/Frontend/FrontendAction.h>
+#include <clang/Sema/Lookup.h>
+#include <clang/Sema/Overload.h>
 #include <clang/Sema/Scope.h>
 #include <clang/Sema/Sema.h>
 #include <clang/Sema/SemaConsumer.h>
@@ -1422,6 +1424,168 @@ inline std::string qualifiedName(const clang::NamedDecl *decl) {
     llvm::raw_string_ostream os(out);
     decl->printQualifiedName(os, policy);
     return out;
+}
+
+namespace detail {
+// How the generated wrapper writes a name: whole, from the global scope. Unlike a type's own
+// spelling this writes no `(anonymous namespace)::`, and gives a tag its keyword, so a function
+// of the same name (`struct stat`) or a parameter of the wrapper does not hide it.
+inline clang::PrintingPolicy wrapperPolicy(const clang::ASTContext &context) {
+    clang::PrintingPolicy policy(context.getLangOpts());
+    policy.SuppressInlineNamespace =
+        llvm::to_underlying(clang::PrintingPolicy::SuppressInlineNamespaceMode::None);
+    policy.SuppressUnwrittenScope = true;
+    policy.SuppressTagKeyword = false;
+    return policy;
+}
+
+// Whether the wrapper can write a declaration, type or template argument (#487): not a local or
+// unnamed type, a private or protected member, or anything that names one.
+class Nameable : public clang::RecursiveASTVisitor<Nameable> {
+  public:
+    static bool decl(const clang::Decl *decl) {
+        for (const clang::Decl *at = decl; at && !llvm::isa<clang::TranslationUnitDecl>(at);
+             at = clang::Decl::castFromDeclContext(at->getDeclContext())) {
+            if (at != decl && llvm::isa<clang::FunctionDecl>(at)) return false;
+            if (at->getAccess() == clang::AS_private || at->getAccess() == clang::AS_protected)
+                return false;
+            const auto *tag = llvm::dyn_cast<clang::TagDecl>(at);
+            if (tag && !tag->getDeclName() && !tag->getTypedefNameForAnonDecl()) return false;
+            const auto *spec = llvm::dyn_cast<clang::ClassTemplateSpecializationDecl>(at);
+            if (spec && !llvm::all_of(spec->getTemplateArgs().asArray(), nested)) return false;
+        }
+        return decl;
+    }
+
+    static bool type(clang::QualType type) { return Nameable().TraverseType(type); }
+
+    static bool argument(const clang::TemplateArgument &arg) {
+        switch (arg.getKind()) {
+        case clang::TemplateArgument::Type:
+            return type(arg.getAsType());
+        case clang::TemplateArgument::Integral:
+            // No literal is wider.
+            return type(arg.getIntegralType()) && arg.getAsIntegral().getBitWidth() <= 64;
+        case clang::TemplateArgument::NullPtr:
+            return type(arg.getNullPtrType());
+        case clang::TemplateArgument::Declaration: {
+            // Clang prints a template's specialization without its arguments.
+            const clang::ValueDecl *value = arg.getAsDecl();
+            return !(value->getAsFunction() && value->getAsFunction()->getPrimaryTemplate()) &&
+                   !llvm::isa<clang::VarTemplateSpecializationDecl,
+                              clang::TemplateParamObjectDecl>(value) &&
+                   decl(value);
+        }
+        case clang::TemplateArgument::Template:
+            return decl(arg.getAsTemplate().getAsTemplateDecl());
+        case clang::TemplateArgument::Pack:
+            return llvm::all_of(arg.pack_elements(), argument);
+        default:
+            return false;
+        }
+    }
+
+    bool VisitTagType(clang::TagType *type) { return decl(type->getDecl()); }
+
+  private:
+    // An argument of a class template's specialization, which clang prints, not spellArgument: it
+    // writes the anonymous namespaces around a declaration, and does not say which overload.
+    static bool nested(const clang::TemplateArgument &arg) {
+        if (arg.getKind() == clang::TemplateArgument::Pack)
+            return llvm::all_of(arg.pack_elements(), nested);
+        return argument(arg) && !(arg.getKind() == clang::TemplateArgument::Declaration &&
+                                  (arg.getAsDecl()->isInAnonymousNamespace() ||
+                                   arg.getAsDecl()->getAsFunction()));
+    }
+};
+
+// [arg], which is Nameable and no pack, as the wrapper writes it. A value is cast to its type,
+// which an `auto` parameter takes from it and an enum needs.
+inline std::string spellArgument(const clang::TemplateArgument &arg,
+                                 const clang::ASTContext &context) {
+    clang::PrintingPolicy policy = wrapperPolicy(context);
+    std::string out;
+    llvm::raw_string_ostream os(out);
+    switch (arg.getKind()) {
+    case clang::TemplateArgument::Integral:
+        os << '(' << arg.getIntegralType().getCanonicalType().getAsString(policy) << ')'
+           << arg.getAsIntegral();
+        break;
+    case clang::TemplateArgument::NullPtr:
+        os << '(' << arg.getNullPtrType().getCanonicalType().getAsString(policy) << ")nullptr";
+        break;
+    case clang::TemplateArgument::Declaration: {
+        clang::QualType param = arg.getParamTypeForDecl();
+        // `T *P = array` takes the array's first element, not its address.
+        bool decays = arg.getAsDecl()->getType()->isArrayType() && param->isPointerType() &&
+                      !param->getPointeeType()->isArrayType();
+        // Of an overloaded function's, an `auto` parameter (C++17) needs to be told which.
+        if (arg.getAsDecl()->getAsFunction() && context.getLangOpts().CPlusPlus17)
+            os << '(' << param.getCanonicalType().getAsString(policy) << ')';
+        os << (param->isReferenceType() || decays ? "::" : "&::");
+        arg.getAsDecl()->printQualifiedName(os, policy);
+        break;
+    }
+    case clang::TemplateArgument::Template:
+        os << "::";
+        arg.getAsTemplate().getAsTemplateDecl()->printQualifiedName(os, policy);
+        break;
+    default:
+        arg.getAsType().getCanonicalType().print(os, policy);
+    }
+    return out;
+}
+} // namespace detail
+
+// #487 BRIDGE: the template arguments [function] was specialized for, as the generated wrapper
+// writes them after its name (`<int, struct p::S>`), or empty when it is no specialization. The
+// name alone calls another function of that name if one fits better, or none if an argument
+// cannot be deduced. When the wrapper cannot call it with them either, why (no such reason
+// starts with a `<`). Sema is asked which function the call picks, so ask only after the walk.
+inline std::string specializationArgs(clang::ASTUnit *unit, clang::FunctionDecl *function) {
+    const clang::TemplateArgumentList *args = function->getTemplateSpecializationArgs();
+    if (!args || !unit || !unit->hasSema()) return std::string();
+    clang::ASTContext &context = function->getASTContext();
+    PostParseSema guard(unit);
+    clang::Sema &sema = guard.sema;
+    clang::SourceLocation at = function->getLocation();
+    std::string out;
+    clang::TemplateArgumentListInfo written(at, at);
+    for (const clang::TemplateArgument &arg : args->asArray()) {
+        if (!detail::Nameable::argument(arg))
+            return "the wrapper has no way to write one of its template arguments (such as a "
+                   "local, unnamed or private type)";
+        bool pack = arg.getKind() == clang::TemplateArgument::Pack;
+        for (const clang::TemplateArgument &one : pack ? arg.pack_elements() : llvm::ArrayRef(arg)) {
+            out += (out.empty() ? "" : ", ") + detail::spellArgument(one, context);
+            written.addArgument(sema.getTrivialTemplateArgumentLoc(one, clang::QualType(), at));
+        }
+        // An explicit pack takes every argument after it; the rest can only be deduced.
+        if (pack) break;
+    }
+    llvm::SmallVector<clang::Expr *, 4> values;
+    for (const clang::ParmVarDecl *param : function->parameters()) {
+        // The wrapper passes its own variables, which are as const as the parameter but for a
+        // pointer's.
+        clang::QualType type = param->getType().getNonReferenceType();
+        if (type->isPointerType()) type = type.getUnqualifiedType();
+        values.push_back(new (context) clang::OpaqueValueExpr(
+            at, type,
+            param->getType()->isRValueReferenceType() ? clang::VK_XValue : clang::VK_LValue));
+    }
+    clang::LookupResult found(sema, function->getNameInfo(), clang::Sema::LookupOrdinaryName);
+    found.suppressDiagnostics();
+    sema.LookupQualifiedName(found, function->getDeclContext()->getEnclosingNamespaceContext());
+    clang::OverloadCandidateSet candidates(at, clang::OverloadCandidateSet::CSK_Normal);
+    for (auto it = found.begin(); it != found.end(); ++it)
+        if (auto *primary = llvm::dyn_cast<clang::FunctionTemplateDecl>((*it)->getUnderlyingDecl()))
+            sema.AddTemplateOverloadCandidate(primary, it.getPair(), &written, values, candidates);
+    clang::OverloadCandidateSet::iterator best;
+    if (candidates.BestViableFunction(sema, at, best) != clang::OR_Success ||
+        best->Function->getCanonicalDecl() != function->getCanonicalDecl())
+        return "no call can pick it: with its template arguments, <" + out + ">, one fits "
+               "another template of its name as well or better, or cannot deduce the rest";
+    return "<" + out + ">";
 }
 
 // The specialization's TEMPLATE name, qualified — the decl-side equivalent of

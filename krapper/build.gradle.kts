@@ -311,6 +311,9 @@ kplusplus {
         "kppbridge::templateBaseName",
         // #423: a pack expansion argument's pattern (PackExpansionType is unbindable).
         "kppbridge::packExpansionPattern",
+        // #487: a function template specialization's arguments, spelled for the wrapper's call
+        // (TemplateArgument's value kinds and Sema's overload resolution are unbound).
+        "kppbridge::specializationArgs",
         // #332: the partial specialization clang instantiated a specialization from, and its
         // own parameters (ClassTemplatePartialSpecializationDecl is unbound).
         "kppbridge::partialPattern",

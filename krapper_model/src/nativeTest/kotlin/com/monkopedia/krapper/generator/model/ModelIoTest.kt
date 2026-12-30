@@ -64,6 +64,7 @@ class ModelIoTest {
         method.returnViaMemberCall = ".str()"
         method.rangeElementType = "clang::Decl"
         method.usr = "cpp:1"
+        method.templateArguments = "<int>"
         method.addChild(
             WrappedArgument(
                 "key",
@@ -170,6 +171,7 @@ class ModelIoTest {
         assertEquals(".str()", method.returnViaMemberCall)
         assertEquals("clang::Decl", method.rangeElementType)
         assertEquals("cpp:1", method.usr)
+        assertEquals("<int>", method.templateArguments)
         val args = method.args
         assertEquals(listOf("key", "cb", "items", "color"), args.map { it.name })
         assertSame(method, args[0].parent)

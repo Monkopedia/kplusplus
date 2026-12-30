@@ -22,10 +22,15 @@ import com.monkopedia.krapper.InstantiationRequest
 import com.monkopedia.krapper.KrapperConfig
 import com.monkopedia.krapper.ReferencePolicy
 import com.monkopedia.krapper.generator.codegen.File
+import com.monkopedia.krapper.generator.resolvedmodel.MethodType
+import com.monkopedia.krapper.generator.resolvedmodel.ResolvedMethod
+import com.monkopedia.krapper.generator.resolvedmodel.ReturnStyle
+import com.monkopedia.krapper.generator.resolvedmodel.type.ResolvedType
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 import kotlinx.coroutines.runBlocking
+import platform.posix.system
 
 /**
  * One binding per C++ free function and namespace (#474), calling a wrapper of its own (#469):
@@ -34,9 +39,16 @@ import kotlinx.coroutines.runBlocking
  */
 class FreeFunctionCNameTest {
 
-    private class Output(val wrapper: String, val kotlin: String, val index: String) {
-        val defined = Regex("""^\w+ (\w*_f(?:__\w+)?)\(.*\) \{$""", RegexOption.MULTILINE)
-            .findAll(wrapper).map { it.groupValues[1] }.toList()
+    private class Output(
+        val wrapper: String,
+        val kotlin: String,
+        val index: String,
+        /** What each wrapper returns, sorted. */
+        val results: List<Int>
+    ) {
+        val defined =
+            Regex("""^\w+ (\w*_(?:f|operator_lt)(?:__\w+)?)\(.*\) \{$""", RegexOption.MULTILINE)
+                .findAll(wrapper).map { it.groupValues[1] }.toList()
         val called = Regex("""return (\w+)\(""")
             .findAll(kotlin).map { it.groupValues[1] }.toList()
         val signatures = Regex("""fun (\w+\(.*\)): \w+ \{""")
@@ -45,39 +57,67 @@ class FreeFunctionCNameTest {
 
     /**
      * Binds `p::f`, `p::q::f` and `p::v1::f` of [header], then instantiates the class template [forced] for
-     * `int`, and checks each binding calls its own wrapper.
+     * `int`, and checks each binding calls its own wrapper. With [call], also runs each wrapper with
+     * those arguments.
      */
-    private fun generate(header: String, forced: String? = null): Output = runBlocking {
-        val dir = File.createTempDir("krapper_free_cname")
-        try {
-            val headerFile = File(dir, "p.h").also { it.writeText("#pragma once\n$header\n") }
-            val out = File(dir, "out")
-            val service = KrapperServiceImpl()
-            service.setConfig(
-                KrapperConfig(
-                    pkg = "p",
-                    compiler = "clang++",
-                    moduleName = "P",
-                    errorPolicy = ErrorPolicy.LOG,
-                    referencePolicy = ReferencePolicy.IGNORE_MISSING,
-                    debug = false
+    private fun generate(header: String, forced: String? = null, call: String? = null): Output =
+        runBlocking {
+            val dir = File.createTempDir("krapper_free_cname")
+            try {
+                val headerFile = File(dir, "p.h").also { it.writeText("#pragma once\n$header\n") }
+                val out = File(dir, "out")
+                val service = KrapperServiceImpl()
+                service.setConfig(
+                    KrapperConfig(
+                        pkg = "p",
+                        compiler = "clang++",
+                        moduleName = "P",
+                        errorPolicy = ErrorPolicy.LOG,
+                        referencePolicy = ReferencePolicy.IGNORE_MISSING,
+                        debug = false
+                    )
                 )
-            )
-            val indexed = service.index(IndexRequest(listOf(headerFile.path), emptyList()))
-            indexed.filterAndResolve(AllowListFilter(listOf("p::f", "p::q::f", "p::v1::f")))
-            forced?.let { indexed.requestInstantiation(InstantiationRequest(it, listOf("int"))) }
-            indexed.writeTo(out.path)
-            assertTrue(File(out, "libP.a").exists(), "the wrapper did not compile")
-            Output(
-                File(out, "P.cc").readText(),
-                File(out, "src").listFiles().filter { it.name.endsWith("_Functions.kt") }
-                    .joinToString("\n") { it.readText() },
-                File(out, "binding-index.json").readText()
-            )
-        } finally {
-            dir.rmR()
+                val indexed = service.index(IndexRequest(listOf(headerFile.path), emptyList()))
+                indexed.filterAndResolve(
+                    AllowListFilter(listOf("p::S", "p::f", "p::q::f", "p::v1::f", "p::operator<"))
+                )
+                forced?.let {
+                    indexed.requestInstantiation(InstantiationRequest(it, listOf("int")))
+                }
+                indexed.writeTo(out.path)
+                assertTrue(File(out, "libP.a").exists(), "the wrapper did not compile")
+                Output(
+                    File(out, "P.cc").readText(),
+                    File(out, "src").listFiles().filter { it.name.endsWith("_Functions.kt") }
+                        .joinToString("\n") { it.readText() },
+                    File(out, "binding-index.json").readText(),
+                    call?.let { runWrappers(out, it) }.orEmpty()
+                )
+            } finally {
+                dir.rmR()
+            }
+        }.also {
+            assertEquals(it.defined.sorted(), it.called.sorted(), "${it.wrapper}\n${it.kotlin}")
         }
-    }.also { assertEquals(it.defined.sorted(), it.called.sorted(), "${it.wrapper}\n${it.kotlin}") }
+
+    /** Calls every wrapper `P.h` in [out] declares with the arguments [call]. */
+    private fun runWrappers(out: File, call: String): List<Int> {
+        val names = Regex("""(\w+)\(.*\);$""", RegexOption.MULTILINE)
+            .findAll(File(out, "P.h").readText()).map { it.groupValues[1] }
+            .filter { "_f" in it || "_operator_lt" in it }.toList()
+        val main = File(out, "main.cc")
+        main.writeText(
+            "#include <cstdio>\n#include \"P.h\"\nint main() {\n" +
+                names.joinToString("") { "std::printf(\"%d\\n\", (int)$it($call));\n" } + "}\n"
+        )
+        val log = File(out, "main.log")
+        val status = system(
+            "cd '${out.path}' && clang++ -std=c++14 main.cc libP.a -o main > main.log 2>&1 && " +
+                "./main > main.log 2>&1"
+        )
+        assertEquals(0, status, log.readText())
+        return log.readText().lines().filter { it.isNotBlank() }.map { it.toInt() }.sorted()
+    }
 
     /** Asserts that each header of [cases] binds the given signatures, and drops nothing. */
     private fun assertBinds(vararg cases: Pair<String, List<String>>) {
@@ -114,6 +154,150 @@ class FreeFunctionCNameTest {
                 "template <> inline int f<int>(int x) { return 2; }\nint f(int x); }" to
                 listOf("f(x: Int)", "_f(x: Int)")
         )
+    }
+
+    // #487: called by its bare name, `f<int>` is the plain `f`, or not deducible at all.
+    @Test
+    fun a_specialization_s_wrapper_calls_that_specialization() {
+        val out = generate(
+            "namespace p { template <typename T> int f(T x) { return 1; }\n" +
+                "template <> inline int f<int>(int x) { return 2; }\n" +
+                "inline int f(int x) { return 3; } }",
+            call = "7"
+        )
+        assertTrue("p::f<int>(" in out.wrapper, out.wrapper)
+        assertEquals(listOf("_f(x: Int)", "f(x: Int)"), out.signatures.sorted())
+        assertEquals(listOf(2, 3), out.results)
+        val moreSpecialized = generate(
+            "namespace p { template <typename T> int f(T x) { return 1; }\n" +
+                "template <> inline int f<int *>(int *x) { return 2; }\n" +
+                "template <typename T> int f(T *x) { return 3; }\n" +
+                "template <> inline int f<char>(char *x) { return 4; } }",
+            call = "nullptr"
+        )
+        assertEquals(listOf(2, 4), moreSpecialized.results, moreSpecialized.wrapper)
+        assertEquals(
+            listOf(1),
+            generate(
+                "namespace p { template <typename T> int f(); " +
+                    "template <> inline int f<int>() { return 1; } }",
+                call = ""
+            ).results
+        )
+    }
+
+    // Each argument is written so that it compiles at global scope, and names what it did in p.
+    @Test
+    fun a_specialization_s_arguments_of_every_kind_are_written() {
+        val specialized = listOf(
+            "typename T" to "S",
+            "typename T" to "const S &",
+            "typename T" to "struct ::stat",
+            "typename T" to "Named",
+            "typename T" to "Hidden",
+            "typename T" to "Inline",
+            "typename T" to "Box<Box<E>>",
+            "typename T" to "int (*)(S)",
+            "typename... T" to "int, S",
+            "typename... T" to "",
+            "E V" to "B",
+            "Scoped V" to "Scoped::C",
+            "bool V" to "true",
+            "char V" to "'\\''",
+            "int V" to "-3",
+            "long V" to "(-9223372036854775807L - 1)",
+            "int *V" to "nullptr",
+            "int *V" to "&object",
+            "int *V" to "array",
+            "int &V" to "hidden",
+            "int S::*V" to "&S::m",
+            "int (*V)(int)" to "overloaded",
+            "template <typename> class T" to "Box"
+        )
+        val out = generate(
+            """
+            struct stat { };
+            int stat(int);
+            namespace p {
+            struct S { int m; };
+            enum E { A, B };
+            enum class Scoped { C = 4 };
+            typedef struct { } Named;
+            namespace { struct Hidden { }; int hidden; }
+            inline namespace v1 { struct Inline { }; }
+            template <typename T> struct Box { };
+            extern int object, array[2];
+            inline int overloaded(int) { return 0; }
+            inline int overloaded(long) { return 0; }
+            """.trimIndent() + specialized.withIndex().joinToString("") { (i, it) ->
+                // Overloads of one another, each called with a null pointer. `stat` hides a type.
+                val parameter = "int *${"*".repeat(i)}stat"
+                "\ntemplate <${it.first}> int f($parameter) { return -1; }\n" +
+                    "template <> inline int f<${it.second}>($parameter) { return $i; }"
+            } + "\n}",
+            call = "nullptr"
+        )
+        assertEquals(specialized.indices.toList(), out.results, out.wrapper)
+        assertTrue("\"drops\": []" in out.index, out.index)
+    }
+
+    @Test
+    fun a_specialization_of_an_operator_is_called() {
+        val out = generate(
+            "namespace p { struct S { int m; };\n" +
+                "template <typename T> bool operator<(const S &a, T b) { return false; }\n" +
+                "template <> inline bool operator< <int>(const S &a, int b) { return true; } }",
+            call = "new int, 0"
+        )
+        assertEquals(listOf(1), out.results)
+        assertTrue("p::operator< <int>(" in out.wrapper, out.wrapper)
+    }
+
+    // A mapping edits a clone of the resolved function.
+    @Test
+    fun a_copy_of_a_resolved_specialization_keeps_its_arguments() {
+        val method = ResolvedMethod(
+            "f",
+            ResolvedType.STRING,
+            MethodType.STATIC,
+            "p_f",
+            null,
+            emptyList(),
+            ReturnStyle.RETURN,
+            false,
+            "p"
+        ).also { it.templateArguments = "<int>" }
+        assertEquals("<int>", (method.clone() as ResolvedMethod).templateArguments)
+    }
+
+    // Any wrapper for these would fail to compile, or call another function.
+    @Test
+    fun a_specialization_no_call_can_pick_is_ledgered() {
+        val written = "the wrapper has no way to write one of its template arguments"
+        val picked = "no call can pick it"
+        val primary = "template <typename T> int f(int x) { return 1; }"
+        for ((header, reason) in listOf(
+            "struct { int m; } object; $primary\n" +
+                "template <> inline int f<decltype(object)>(int x) { return 2; }" to written,
+            "inline auto local() { struct L { }; return L(); } $primary\n" +
+                "template <> inline int f<decltype(local())>(int x) { return 2; }" to written,
+            "class C { struct P { }; }; $primary\n" +
+                "template <> inline int f<C::P>(int x) { return 2; }" to written,
+            "template <typename... T> int f(T... x) { return 1; }\n" +
+                "template <> inline int f<int>(int x) { return 2; }\n" +
+                "template <typename T> int f(T x) { return 3; }" to picked,
+            "template <typename T> int f(T x) { return 1; }\n" +
+                "template <> inline int f<int>(int x) { return 2; }\n" +
+                "template <typename T> int f(const T &x) { return 3; }" to picked,
+            // The wrapper's own pointer is not const.
+            "template <typename T> int f(const T &x) { return 1; }\n" +
+                "template <> inline int f<int *>(int *const &x) { return 2; }\n" +
+                "template <typename T> int f(T &x) { return 3; }" to picked
+        )) {
+            val out = generate("namespace p { $header\ninline int f(int x) { return 9; } }")
+            assertEquals(listOf("f(x: Int)"), out.signatures, header)
+            assertEquals(1, out.index.split(reason).size - 1, out.index)
+        }
     }
 
     @Test
@@ -200,7 +384,7 @@ class FreeFunctionCNameTest {
         )) {
             val out = generate(header)
             assertEquals(listOf(signature), out.signatures, header)
-            assertTrue("p::q::f(" in out.wrapper, out.wrapper)
+            assertTrue(Regex("p::q::f(<int>)?\\(") in out.wrapper, out.wrapper)
             assertTrue("\"drops\": []" in out.index, out.index)
         }
     }
