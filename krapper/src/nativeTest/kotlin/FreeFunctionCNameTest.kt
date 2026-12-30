@@ -60,48 +60,54 @@ class FreeFunctionCNameTest {
      * `int`, and checks each binding calls its own wrapper. With [call], also runs each wrapper with
      * those arguments.
      */
-    private fun generate(header: String, forced: String? = null, call: String? = null): Output =
-        runBlocking {
-            val dir = File.createTempDir("krapper_free_cname")
-            try {
-                val headerFile = File(dir, "p.h").also { it.writeText("#pragma once\n$header\n") }
-                val out = File(dir, "out")
-                val service = KrapperServiceImpl()
-                service.setConfig(
-                    KrapperConfig(
-                        pkg = "p",
-                        compiler = "clang++",
-                        moduleName = "P",
-                        errorPolicy = ErrorPolicy.LOG,
-                        referencePolicy = ReferencePolicy.IGNORE_MISSING,
-                        debug = false
-                    )
+    private fun generate(
+        header: String,
+        forced: String? = null,
+        call: String? = null,
+        std: String = "c++14",
+        policy: ReferencePolicy = ReferencePolicy.IGNORE_MISSING
+    ): Output = runBlocking {
+        val dir = File.createTempDir("krapper_free_cname")
+        try {
+            val headerFile = File(dir, "p.h").also { it.writeText("#pragma once\n$header\n") }
+            val out = File(dir, "out")
+            val service = KrapperServiceImpl()
+            service.setConfig(
+                KrapperConfig(
+                    pkg = "p",
+                    compiler = "clang++",
+                    moduleName = "P",
+                    errorPolicy = ErrorPolicy.LOG,
+                    referencePolicy = policy,
+                    debug = false,
+                    cppStandard = std
                 )
-                val indexed = service.index(IndexRequest(listOf(headerFile.path), emptyList()))
-                indexed.filterAndResolve(
-                    AllowListFilter(listOf("p::S", "p::f", "p::q::f", "p::v1::f", "p::operator<"))
-                )
-                forced?.let {
-                    indexed.requestInstantiation(InstantiationRequest(it, listOf("int")))
-                }
-                indexed.writeTo(out.path)
-                assertTrue(File(out, "libP.a").exists(), "the wrapper did not compile")
-                Output(
-                    File(out, "P.cc").readText(),
-                    File(out, "src").listFiles().filter { it.name.endsWith("_Functions.kt") }
-                        .joinToString("\n") { it.readText() },
-                    File(out, "binding-index.json").readText(),
-                    call?.let { runWrappers(out, it) }.orEmpty()
-                )
-            } finally {
-                dir.rmR()
+            )
+            val indexed = service.index(IndexRequest(listOf(headerFile.path), emptyList()))
+            indexed.filterAndResolve(
+                AllowListFilter(listOf("p::S", "p::f", "p::q::f", "p::v1::f", "p::operator<"))
+            )
+            forced?.let {
+                indexed.requestInstantiation(InstantiationRequest(it, listOf("int")))
             }
-        }.also {
-            assertEquals(it.defined.sorted(), it.called.sorted(), "${it.wrapper}\n${it.kotlin}")
+            indexed.writeTo(out.path)
+            assertTrue(File(out, "libP.a").exists(), "the wrapper did not compile")
+            Output(
+                File(out, "P.cc").readText(),
+                File(out, "src").listFiles().filter { it.name.endsWith("_Functions.kt") }
+                    .joinToString("\n") { it.readText() },
+                File(out, "binding-index.json").readText(),
+                call?.let { runWrappers(out, it, std) }.orEmpty()
+            )
+        } finally {
+            dir.rmR()
         }
+    }.also {
+        assertEquals(it.defined.sorted(), it.called.sorted(), "${it.wrapper}\n${it.kotlin}")
+    }
 
     /** Calls every wrapper `P.h` in [out] declares with the arguments [call]. */
-    private fun runWrappers(out: File, call: String): List<Int> {
+    private fun runWrappers(out: File, call: String, std: String): List<Int> {
         val names = Regex("""(\w+)\(.*\);$""", RegexOption.MULTILINE)
             .findAll(File(out, "P.h").readText()).map { it.groupValues[1] }
             .filter { "_f" in it || "_operator_lt" in it }.toList()
@@ -112,7 +118,7 @@ class FreeFunctionCNameTest {
         )
         val log = File(out, "main.log")
         val status = system(
-            "cd '${out.path}' && clang++ -std=c++14 main.cc libP.a -o main > main.log 2>&1 && " +
+            "cd '${out.path}' && clang++ -std=$std main.cc libP.a -o main > main.log 2>&1 && " +
                 "./main > main.log 2>&1"
         )
         assertEquals(0, status, log.readText())
@@ -212,12 +218,19 @@ class FreeFunctionCNameTest {
             "int &V" to "hidden",
             "int S::*V" to "&S::m",
             "int (*V)(int)" to "overloaded",
-            "template <typename> class T" to "Box"
+            "template <typename> class T" to "Box",
+            "int (*V)[3]" to "grid",
+            "const int &V" to "object",
+            "typename T" to "Constant<long, (-9223372036854775807L - 1)>",
+            "typename T" to "Constant<int *, nullptr>",
+            // Hidden by a parameter named `stat`, but for their `::`.
+            "typename T" to "Box< ::Global<int>>"
         )
         val out = generate(
             """
             struct stat { };
             int stat(int);
+            template <typename T> struct Global { };
             namespace p {
             struct S { int m; };
             enum E { A, B };
@@ -226,7 +239,8 @@ class FreeFunctionCNameTest {
             namespace { struct Hidden { }; int hidden; }
             inline namespace v1 { struct Inline { }; }
             template <typename T> struct Box { };
-            extern int object, array[2];
+            template <typename T, T V> struct Constant { };
+            extern int object, array[2], grid[2][3];
             inline int overloaded(int) { return 0; }
             inline int overloaded(long) { return 0; }
             """.trimIndent() + specialized.withIndex().joinToString("") { (i, it) ->
@@ -241,15 +255,98 @@ class FreeFunctionCNameTest {
         assertTrue("\"drops\": []" in out.index, out.index)
     }
 
+    // An `auto` parameter takes its type from what is written, so one written with another type
+    // is another specialization, or the primary template.
+    @Test
+    fun an_argument_of_an_auto_parameter_keeps_its_type() {
+        val specialized = listOf(
+            "auto V" to "3u",
+            "auto V" to "nullptr",
+            "auto V" to "(int *)nullptr",
+            "auto V" to "&object",
+            "auto V" to "(const int *)&object",
+            "auto V" to "grid",
+            "auto V" to "&grid",
+            "auto *V" to "grid",
+            "auto V" to "static_cast<int (*)(int)>(&overloaded)",
+            "auto V" to "static_cast<bool (*)(S, S)>(&operator> )",
+            "const auto &V" to "object",
+            "decltype(auto) V" to "(object)",
+            "typename T" to "Value<(-2147483647 - 1)>",
+            "typename T" to "Value<(-9223372036854775807LL - 1)>",
+            "typename T" to "Value<(int *)nullptr>",
+            "typename T" to "Value<nullptr>",
+            "typename T" to "Value<grid>",
+            "typename T" to "Value<(const int *)&hidden>",
+            "typename T" to "Value<static_cast<int (*)(int)>(&overloaded)>",
+            "typename T" to "Value<B>",
+            "typename T" to "Value< ::V>",
+            "typename T" to "::Named"
+        )
+        // The parameter's name hides a global one of each kind of name written.
+        val hidden = listOf("V", "Named", "E", "x")
+        val out = generate(
+            """
+            enum E { V };
+            typedef struct { } Named;
+            namespace p {
+            struct S { int m; };
+            enum F { A, B };
+            namespace { int hidden; }
+            template <auto V> struct Value { };
+            inline int object, grid[2][3];
+            inline int overloaded(int) { return 0; }
+            inline int overloaded(long) { return 0; }
+            inline bool operator>(S, S) { return false; }
+            """.trimIndent() + specialized.withIndex().joinToString("") { (i, it) ->
+                val parameter = "int *${"*".repeat(i)}${hidden[i % hidden.size]}"
+                "\ntemplate <${it.first}> int f(int *${"*".repeat(i)}) { return -1; }\n" +
+                    "template <> inline int f<${it.second}>($parameter) { return $i; }"
+            } + "\n}",
+            call = "nullptr",
+            std = "c++17"
+        )
+        assertEquals(specialized.indices.toList(), out.results, out.wrapper)
+        assertTrue("\"drops\": []" in out.index, out.index)
+    }
+
+    // Writing `<T>` where the name alone does would instantiate every `f` with it, and
+    // `Checked<int>` cannot be.
+    @Test
+    fun a_specialization_its_name_alone_calls_is_called_by_it() {
+        val out = generate(
+            "namespace p {\ntemplate <typename T> struct Checked {\n" +
+                "static_assert(sizeof(T) == 1, \"\"); Checked(T); };\n" +
+                "template <typename T> int f(T x) { return 1; }\n" +
+                "template <typename T> int f(const Checked<T> &x) { return 3; }\n" +
+                "template <> inline int f<int>(int x) { return 2; } }",
+            call = "7"
+        )
+        assertTrue("p::f(x)" in out.wrapper, out.wrapper)
+        assertEquals(listOf(2), out.results)
+        assertTrue("\"drops\": []" in out.index, out.index)
+        // The wrapper moves its `unique_ptr`, which no `T &` takes.
+        val moved = generate(
+            "#include <memory>\nnamespace p { template <typename T> int f(T x) { return 1; }\n" +
+                "template <typename T> int f(T &x) { return 3; }\ntemplate <> inline int " +
+                "f<std::unique_ptr<int>>(std::unique_ptr<int> x) { return 2; } }",
+            call = "new void *()",
+            policy = ReferencePolicy.INCLUDE_MISSING
+        )
+        assertTrue("p::f(std::move(" in moved.wrapper, moved.wrapper)
+        assertEquals(listOf(2), moved.results)
+    }
+
     @Test
     fun a_specialization_of_an_operator_is_called() {
         val out = generate(
             "namespace p { struct S { int m; };\n" +
                 "template <typename T> bool operator<(const S &a, T b) { return false; }\n" +
-                "template <> inline bool operator< <int>(const S &a, int b) { return true; } }",
+                "template <> inline bool operator< <int>(const S &a, int b) { return true; }\n" +
+                "inline bool operator<(const S &a, int b) { return false; } }",
             call = "new int, 0"
         )
-        assertEquals(listOf(1), out.results)
+        assertEquals(listOf(0, 1), out.results)
         assertTrue("p::operator< <int>(" in out.wrapper, out.wrapper)
     }
 
@@ -289,9 +386,24 @@ class FreeFunctionCNameTest {
             "template <typename T> int f(T x) { return 1; }\n" +
                 "template <> inline int f<int>(int x) { return 2; }\n" +
                 "template <typename T> int f(const T &x) { return 3; }" to picked,
+            "template <int N, typename T> struct Deep { enum { v = Deep<N - 1, T>::v }; };\n" +
+                "template <typename T> struct Deep<0, T> { enum { v = 0 }; };\n" +
+                "template <typename T> int f(T x) { return 1; }\n" +
+                "template <> inline int f<int>(int x) { return 2; }\n" +
+                "template <typename T, int = Deep<240, T>::v> int f(T x, ...) { return 3; }" to
+                "whether a call can pick it is not known",
+            // Beside this, `p::Hidden` does not name the one in the anonymous namespace.
+            "namespace { struct Hidden { }; } $primary\n" +
+                "template <> inline int f<Hidden>(int x) { return 2; }\n" +
+                "struct Hidden { };" to written,
             // The wrapper's own pointer is not const.
             "template <typename T> int f(const T &x) { return 1; }\n" +
                 "template <> inline int f<int *>(int *const &x) { return 2; }\n" +
+                "template <typename T> int f(T &x) { return 3; }" to picked,
+            // Nor is the view it makes of a string.
+            "} namespace llvm { struct StringRef { StringRef(const char *); }; } namespace p {\n" +
+                "template <typename T> int f(const T &x) { return 1; }\ntemplate <> inline int " +
+                "f<llvm::StringRef>(const llvm::StringRef &x) { return 2; }\n" +
                 "template <typename T> int f(T &x) { return 3; }" to picked
         )) {
             val out = generate("namespace p { $header\ninline int f(int x) { return 9; } }")
@@ -384,7 +496,7 @@ class FreeFunctionCNameTest {
         )) {
             val out = generate(header)
             assertEquals(listOf(signature), out.signatures, header)
-            assertTrue(Regex("p::q::f(<int>)?\\(") in out.wrapper, out.wrapper)
+            assertTrue("p::q::f(" in out.wrapper, out.wrapper)
             assertTrue("\"drops\": []" in out.index, out.index)
         }
     }

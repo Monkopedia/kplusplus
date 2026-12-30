@@ -138,9 +138,9 @@ open class WrappedMethod(
     var usr: String? = null
 
     // The template arguments a free function was specialized for, as the wrapper writes them after
-    // its name (`<int>`), which alone may call another function (#487); empty when it is no
-    // specialization. When no call with them can be written, why, not starting with a `<`: the
-    // function does not resolve. Threaded through copy()/clone()/resolve, like isVirtual.
+    // its name (`<int>`) when that alone does not call it (#487); empty when it does. When no call
+    // with them can be written, why, not starting with a `<`: the function does not resolve.
+    // Threaded through copy()/clone()/resolve, like isVirtual.
     var templateArguments: String = ""
 
     /** Final, so [sourceLocation] is carried whatever a subclass's [copyImpl] rebuilds (#255). */
