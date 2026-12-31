@@ -25,6 +25,7 @@ import com.monkopedia.krapper.generator.builders.Call
 import com.monkopedia.krapper.generator.builders.CodeBuilder
 import com.monkopedia.krapper.generator.builders.CodeGenerationPolicy
 import com.monkopedia.krapper.generator.builders.CodeGeneratorBase
+import com.monkopedia.krapper.generator.builders.CodeStringBuilder
 import com.monkopedia.krapper.generator.builders.Concat
 import com.monkopedia.krapper.generator.builders.ContextParam
 import com.monkopedia.krapper.generator.builders.Dot
@@ -199,6 +200,9 @@ class KotlinWriter(
     // The FQ stem of every classifier this generate() has declared -> its FQ name; see [declare].
     private var declaredStems = mutableMapOf<String, String>()
     private var needsCCaller = false
+
+    // By C name, the Kotlin names the specializations of the class being written were given (#497).
+    private val specializationNames = mutableMapOf<String, String>()
 
     // Whether a binding queued a delete with `deferDispose`, so the file declaring it is needed.
     private var needsDisposals = false
@@ -884,11 +888,23 @@ class KotlinWriter(
         return prefix + suffix
     }
 
+    // A specialized `==` or `<` is among the rest: the `equals` or `compareTo` it becomes overrides
+    // Kotlin's, so its name cannot give way.
     private fun instanceMethods(cls: ResolvedClass, specializations: Boolean) =
         cls.children.filterIsInstance<ResolvedMethod>().filter {
+            val givesWay = it.isSpecialization &&
+                it.operator != ResolvedOperator.EQ && it.operator != ResolvedOperator.LT
             (it.methodType == MethodType.STATIC_OP || it.methodType == MethodType.METHOD) &&
-                it.isSpecialization == specializations
+                givesWay == specializations
         }
+
+    // The companion's `size` or `align`, which gives way to a method's name, also when that is a
+    // specialization, emitted later.
+    private fun companionName(cls: ResolvedClass, name: String): String {
+        val taken = generateSequence(cls) { c -> c.baseClass?.let { currentClasses["$it"] } }
+            .any { c -> instanceMethods(c, specializations = true).any { it.name == name } }
+        return if (taken) "_$name" else name
+    }
 
     private fun KotlinCodeBuilder.generateInstanceMethods(
         cls: ResolvedClass,
@@ -925,7 +941,7 @@ class KotlinWriter(
         companion {
             val sizeOf = methods.find { (it as? ResolvedMethod)?.methodType == SIZE_OF }!!
             val size = define(
-                "size",
+                companionName(cls, "size"),
                 sizeOf.returnType
             )
             +property(size) {
@@ -937,7 +953,7 @@ class KotlinWriter(
             }
             val alignOf = methods.find { (it as? ResolvedMethod)?.methodType == ALIGN_OF }!!
             val align = define(
-                "align",
+                companionName(cls, "align"),
                 alignOf.returnType
             )
             +property(align) {
@@ -2097,7 +2113,9 @@ class KotlinWriter(
         // interfaceMethodRequiresScope).
         forceScopeContext: Boolean = false
     ) {
+        lateinit var emitted: FunctionBuilder<KotlinFactory>
         function {
+            emitted = this
             name = methodName.kotlinMethodName()
             // Declared return upcast to a base interface when applicable; body keeps the
             // concrete returnType (constructs the concrete wrapper). See onGenerate(method).
@@ -2143,6 +2161,9 @@ class KotlinWriter(
                 uniqueCName = uniqueCName,
                 forceScopeContext = forceScopeContext
             )
+        }
+        if (method.isSpecialization) {
+            specializationNames[method.uniqueCName!!] = emitted.name!!
         }
     }
 
@@ -2805,11 +2826,13 @@ class KotlinWriter(
      * @param indexGet the resolved index-get method itself (the `operator[]` or the
      *   `get`/`at` fallback) — so the basic-method emitter can recognize THIS method and
      *   keep its element type CONCRETE (see [generateBasicMethod]).
+     * @param size the resolved `size()`
      */
     private data class IndexIterable(
         val elemFq: String,
         val getName: String,
-        val indexGet: ResolvedMethod
+        val indexGet: ResolvedMethod,
+        val size: ResolvedMethod
     )
 
     /**
@@ -2854,7 +2877,8 @@ class KotlinWriter(
         return IndexIterable(
             renderFqKotlinType(indexGet.returnType.kotlinType),
             getName,
-            indexGet
+            indexGet,
+            sizeMethod
         )
     }
 
@@ -2877,30 +2901,34 @@ class KotlinWriter(
      * `sumOf`/…) work. It just loops `0 until size()` over the existing index `get`; no
      * C++-iterator wrapping. The class also carries `: Iterable<Elem>` (added in
      * onGenerate) — `for` needs only `iterator()`, but the stdlib extensions are defined
-     * on `Iterable`, so the supertype is what unlocks `map`/`toList`/`sumOf`.
+     * on `Iterable`, so the supertype is what unlocks `map`/`toList`/`sumOf`. It is built only
+     * once a specialization among the two has been emitted, after it, and has its name.
      */
     private fun KotlinCodeBuilder.generateIndexIterator(cls: ResolvedClass) {
         val iterable = detectIndexIterable(cls) ?: return
         val elem = iterable.elemFq
-        // The index cursor matches `size()`'s type so the `<` comparison and the
-        // `get(...)` arg type both line up with no conversion. `size() - size()` is a
-        // typed zero of exactly the size type (`size_t`, a ULong typealias) — robust to
-        // whatever integral that aliases, without guessing a literal suffix.
-        val zero = "(size() - size())"
         // Emitted verbatim (FQ types, no imports), mirroring the Raw-string approach in
         // generateCompareTo/generateHashCode. `size()`/`get(...)` are this class's own members.
-        +Raw(
-            buildString {
-                appendLine(
-                    "override operator fun iterator(): kotlin.collections.Iterator<$elem> ="
+        +object : Symbol {
+            override fun build(builder: CodeStringBuilder) {
+                val size = specializationNames[iterable.size.uniqueCName] ?: "size"
+                val get = specializationNames[iterable.indexGet.uniqueCName] ?: iterable.getName
+                // The index cursor matches `size()`'s type so the `<` comparison and the
+                // `get(...)` arg type both line up with no conversion. `size() - size()` is a
+                // typed zero of exactly the size type (`size_t`, a ULong typealias) — robust to
+                // whatever integral that aliases, without guessing a literal suffix.
+                builder.append(
+                    """
+                    |override operator fun iterator(): kotlin.collections.Iterator<$elem> =
+                    |    object : kotlin.collections.Iterator<$elem> {
+                    |        private var __i = ($size() - $size())
+                    |        override fun hasNext(): Boolean = __i < $size()
+                    |        override fun next(): $elem = $get(__i++)
+                    |    }
+                    """.trimMargin()
                 )
-                appendLine("    object : kotlin.collections.Iterator<$elem> {")
-                appendLine("        private var __i = $zero")
-                appendLine("        override fun hasNext(): Boolean = __i < size()")
-                appendLine("        override fun next(): $elem = ${iterable.getName}(__i++)")
-                append("    }")
             }
-        )
+        }
     }
 
     // Normalize a C++ index type for the size-vs-key comparison: drop a leading/trailing

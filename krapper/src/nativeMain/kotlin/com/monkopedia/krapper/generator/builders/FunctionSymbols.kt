@@ -83,11 +83,9 @@ open class FunctionSymbol<T : LangFactory>(functionBuilder: CodeBuilder<T>) :
         get() = listOf(signature)
 
     open fun init() {
-        signature = functionBuilder.funSig(
-            functionBuilder.scope.allocateName(name ?: error("Name was not specified")),
-            retType,
-            args
-        )
+        val given = functionBuilder.scope.allocateName(name ?: error("Name was not specified"))
+        name = given
+        signature = functionBuilder.funSig(given, retType, args)
         (signature as? KotlinFunctionSig)?.contextParams = contextParams
     }
 

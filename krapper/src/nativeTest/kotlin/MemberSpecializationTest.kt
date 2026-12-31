@@ -303,6 +303,115 @@ class MemberSpecializationTest {
         }
     }
 
+    /**
+     * Checks that the iterator of `p::S` in Kotlin gets its size from the wrapper [size] and its
+     * elements from [get], and that the Kotlin compiles.
+     */
+    private fun assertIterates(out: File, size: String, get: String) {
+        assertKotlinCompiles(out, "P")
+        val kotlin = File(out, "src/p_S.kt").readText()
+        fun wrapperOf(use: String): String {
+            val name = Regex(
+                "$use(\\w+)\\((__i\\+\\+)?\\)$",
+                MULTILINE
+            ).find(kotlin)!!.groupValues[1]
+            return Regex("""fun $name\(.*\{\n *return (\w+)\(""").find(kotlin)!!.groupValues[1]
+        }
+        assertEquals(size, wrapperOf("__i < "), kotlin)
+        assertEquals(get, wrapperOf("next\\(\\): .* = "), kotlin)
+    }
+
+    // The names of the methods the iterator is made of may have given way. `p_S_get` is no call to
+    // check, as it is named like a field's getter.
+    private val specializedIndex = "int v; unsigned long size() { return 3; }\n" +
+        "template <class T> int operator[](T x) { return 90; }\n" +
+        "template <> int operator[](unsigned long x) { return 1; }\n"
+    private val specializedSize = "int v; template <class T = int> int size() { return 90; }\n" +
+        "template <> int size<int>() { return 3; } int get(int x) { return 5; }\n"
+
+    @Test
+    fun the_kotlin_iterator_calls_the_specialized_index_it_is_made_of() {
+        assertCalls(
+            "struct S { $specializedIndex int get(const char *x) { return 2; } };",
+            "p_S_size(o)" to 3,
+            "p_S_op_ind(o, 7)" to 1,
+            new
+        ) { assertIterates(it, "p_S_size", "p_S_op_ind") }
+    }
+
+    // It would compile with either.
+    @Test
+    fun the_kotlin_iterator_does_not_call_a_get_like_the_index_it_is_made_of() {
+        assertCalls(
+            "struct S { $specializedIndex int get(unsigned long x) { return 2; } };",
+            "p_S_size(o)" to 3,
+            "p_S_op_ind(o, 7)" to 1,
+            new
+        ) { assertIterates(it, "p_S_size", "p_S_op_ind") }
+    }
+
+    @Test
+    fun the_kotlin_iterator_calls_the_specialized_size_it_is_made_of() {
+        assertCalls(
+            "struct S { $specializedSize };",
+            "p_S_size(o)" to 3,
+            new
+        ) { assertIterates(it, "p_S_size", "p_S_get") }
+    }
+
+    @Test
+    fun the_kotlin_iterator_does_not_call_another_size_than_it_is_made_of() {
+        assertCalls(
+            "struct S { $specializedSize int size(int x) { return 4; } };",
+            "p_S_size(o)" to 3,
+            "p_S_size__int(o, 7)" to 4,
+            new
+        ) { assertIterates(it, "p_S_size", "p_S_get") }
+    }
+
+    // The companion's `size` and `align` give way, as to any other method.
+    @Test
+    fun a_specialization_keeps_a_name_only_the_companion_has() {
+        for (name in listOf("size", "align")) {
+            val members = "template <class T> int $name(T x) { return 1; }\n" +
+                "template <> int $name(int x) { return 2; }"
+            for ((header, c) in listOf(
+                "struct S { int v; $members };" to "p_S",
+                "struct B { int v; $members }; struct S : B { };" to "p_B"
+            )) {
+                val made = if (c == "p_B") arrayOf("p_B_new(o)" to 0) else emptyArray()
+                assertCalls(header, "${c}_$name(o, 7)" to 2, *made, new) {
+                    assertKotlinCompiles(it, "P")
+                    val kotlin = File(it, "src/p_S.kt").readText()
+                    assertTrue(" fun $name(" in kotlin, kotlin)
+                }
+            }
+        }
+    }
+
+    // It becomes Kotlin's `equals` or `compareTo`, a name that cannot give way.
+    @Test
+    fun a_specialized_comparison_keeps_its_kotlin_name() {
+        for ((op, name, c) in listOf(
+            Triple("==", "equals", "eq" to "equals"),
+            Triple("<", "compareTo", "lt" to "compare_to")
+        )) {
+            assertCalls(
+                "struct S { int v; template <class T> bool operator$op(const T &x) const\n" +
+                    "{ return false; }\n" +
+                    "template <> bool operator$op(const S &x) const { return true; }\n" +
+                    "int $name(int x) { return 3; } };",
+                "p_S_op_${c.first}(o, o)" to 1,
+                "p_S_${c.second}(o, 7)" to 3,
+                new
+            ) {
+                assertKotlinCompiles(it, "P")
+                val kotlin = File(it, "src/p_S.kt").readText()
+                assertTrue("fun $name(other: " in kotlin && "fun _$name(" in kotlin, kotlin)
+            }
+        }
+    }
+
     @Test
     fun an_inherited_specialization_gives_way_to_the_kotlin_name_of_a_plain_method() {
         assertCalls(
