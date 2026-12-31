@@ -207,7 +207,7 @@ open class ResolvedMethod(
     // serialized for the model round-trip.
     var rangeElementType: String? = null
 
-    // Mirror of WrappedMethod.templateArguments: what CppWriter writes after a free function
+    // Mirror of WrappedMethod.templateArguments: what CppWriter writes after a function
     // specialization's name (`<int>`). A `var` so resolve()/copy() propagate it; serialized for
     // the model round-trip.
     var templateArguments: String = ""

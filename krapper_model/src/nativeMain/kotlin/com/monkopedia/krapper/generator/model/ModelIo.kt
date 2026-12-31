@@ -160,6 +160,9 @@ data class ConstructorDto(
     val allocationStyle: AllocationStyle = AllocationStyle.DIRECT,
     val isVirtual: Boolean = false,
     val isConst: Boolean = false,
+    val usr: String? = null,
+    val templateArguments: String = "",
+    val fewestArguments: Int = 0,
     override val children: List<NodeDto> = emptyList()
 ) : NodeDto()
 
@@ -420,6 +423,9 @@ private class ModelEncoder(
                 element.allocationStyle,
                 element.isVirtual,
                 element.isConst,
+                element.usr,
+                element.templateArguments,
+                element.fewestArguments,
                 kids()
             )
 
@@ -543,6 +549,9 @@ private class ModelDecoder {
             ).also {
                 it.isVirtual = dto.isVirtual
                 it.isConst = dto.isConst
+                it.usr = dto.usr
+                it.templateArguments = dto.templateArguments
+                it.fewestArguments = dto.fewestArguments
             }
 
             is DestructorDto -> WrappedDestructor(dto.name, type(dto.returnType)).also {

@@ -333,11 +333,8 @@ class CppWriter(
                     generateArgumentCast(a)
                 }.toMutableList()
                 val returnCast = if (method.returnStyle == ARG_CAST) argCasts.removeLast() else null
-                // `operator<<int>` would be a shift.
-                val templateArguments = method.templateArguments
-                    .let { if (method.name.endsWith("<") && it.isNotEmpty()) " $it" else it }
                 val call = Raw(method.qualified) coloncolon Call(
-                    method.name + templateArguments,
+                    method.name + method.writtenTemplateArguments,
                     *(argCasts.map { it.reference }.toTypedArray())
                 )
                 generateReturn(
@@ -424,7 +421,7 @@ class CppWriter(
 
             MethodType.STATIC -> {
                 val call = Raw(cls.type.toString()) coloncolon Call(
-                    method.name,
+                    method.name + method.writtenTemplateArguments,
                     *(argCasts.map { it.reference }.toTypedArray())
                 )
                 generateReturn(
@@ -462,7 +459,7 @@ class CppWriter(
 
                         else -> {
                             thizRef arrow Call(
-                                conversionCallName(method),
+                                conversionCallName(method) + method.writtenTemplateArguments,
                                 *(argCasts.map { it.reference }.toTypedArray())
                             )
                         }
@@ -479,6 +476,11 @@ class CppWriter(
             }
         }
     }
+
+    // `operator<<int>` would be a shift.
+    private val ResolvedMethod.writtenTemplateArguments: String
+        get() = templateArguments
+            .let { if (name.endsWith("<") && it.isNotEmpty()) " $it" else it }
 
     private fun CppCodeBuilder.generateArgumentCast(a: SignatureArgument) = when (a.arg?.castMode) {
         NATIVE -> a

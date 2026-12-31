@@ -114,6 +114,9 @@ class ModelIoTest {
             isDefaultConstructor = false,
             allocationStyle = STACK
         )
+        ctor.usr = "cpp:2"
+        ctor.templateArguments = "not callable"
+        ctor.fewestArguments = 1
         cls.addChild(ctor)
         cls.addChild(WrappedDestructor("~Thing", WrappedType.VOID).also { it.isVirtual = true })
 
@@ -194,6 +197,9 @@ class ModelIoTest {
         assertTrue(ctor.isCopyConstructor)
         assertEquals(false, ctor.isDefaultConstructor)
         assertEquals(STACK, ctor.allocationStyle)
+        assertEquals("cpp:2", ctor.usr)
+        assertEquals("not callable", ctor.templateArguments)
+        assertEquals(1, ctor.fewestArguments)
         assertTrue(cls.children.filterIsInstance<WrappedDestructor>().single().isVirtual)
 
         val template = assertIs<WrappedTemplate>(ns.children[1])
@@ -213,7 +219,7 @@ class ModelIoTest {
     @Test
     fun a_method_without_fewestArguments_loads() {
         val current = ModelIo.encodeToString(buildModel())
-        val old = current.replace(Regex(""""fewestArguments": *\d+,"""), "")
+        val old = current.replace(Regex(""","fewestArguments": *\d+"""), "")
         assertTrue("fewestArguments" in current && "fewestArguments" !in old, current)
         val method = ModelIo.decodeFromString(old).filterRecursive { it is WrappedMethod }.first()
         assertEquals(0, (method as WrappedMethod).fewestArguments)

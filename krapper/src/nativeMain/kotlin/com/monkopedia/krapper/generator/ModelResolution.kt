@@ -295,8 +295,11 @@ private suspend fun WrappedClass.resolveMembers(context: ResolveContext): List<R
 // in pass 1 must be tried again then, or the non-const half stays bound in its place.
 // Methods with equal keys are copies of one binding: at most one binds per resolve, and all of
 // them share its C name (NameHandler), so a later pass that binds another copy keeps the name.
+//
+// #497: `f<int>(int)` is not a copy of `f(int)`. When the wrapper calls each by a call that picks
+// it, those calls differ, in the template arguments they write.
 internal val WrappedMethod.duplicateKey: Any
-    get() = Triple(methodType, name, args.map { it.type.toString() })
+    get() = listOf(methodType, name, args.map { it.type.toString() }, templateArguments)
 
 private suspend fun WrappedClass.resolveDuplicates(
     copies: List<WrappedMethod>,
@@ -524,6 +527,9 @@ private suspend fun WrappedConstructor.resolveConstructor(
         pointedType,
         "Parent class resolve"
     )
+    if (templateArguments.isNotEmpty()) {
+        return resolverContext.notifyFailed(this@resolveConstructor, null, templateArguments)
+    }
     // #434: the C name is claimed only once the arguments bind.
     val params = resolveArguments(resolverContext) ?: return null
     val postArgs = postArgs(resolverContext) ?: return null
@@ -677,14 +683,6 @@ private suspend fun WrappedMethod.resolvePlainMethod(
     // #434: the C name is claimed only once the arguments bind.
     val thiz = thizArg(resolverContext) ?: return null
     val params = resolveArguments(resolverContext) ?: return null
-    if (params.size < fewestArguments) {
-        return resolverContext.notifyFailed(
-            this@resolvePlainMethod,
-            null,
-            "the wrapper leaves out its arguments from `${args[params.size].name}` on, which do " +
-                "not bind, and that call is not known to pick it"
-        )
-    }
     return ResolvedMethod(
         name,
         resolvedReturnType,
@@ -732,7 +730,13 @@ private suspend fun WrappedMethod.resolveArguments(
             // "defaulted". Such params are never C++-default-omittable, so they drop
             // the method instead of trimming to a short call.
             if (args.subList(index, args.size).all { it.isOmittableDefault }) {
-                return retArgs
+                if (index >= fewestArguments) return retArgs
+                return resolverContext.notifyFailed(
+                    this,
+                    null,
+                    "the wrapper leaves out its arguments from `${wrappedArgument.name}` on, " +
+                        "which do not bind, and that call is not known to pick it"
+                )
             }
             return resolverContext.notifyFailed(
                 this,

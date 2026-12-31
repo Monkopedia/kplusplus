@@ -630,7 +630,8 @@ class ParsedResolver(val tu: WrappedTU) : Resolver {
                 // the members of the pattern it did use.
                 val specialization = template.specializations[key]
                     ?: return template.typedAs(type, context)
-                specialization.pattern?.typedAs(type, context, specialization.args)
+                specialization.pattern
+                    ?.typedAs(type, context, specialization.args, specialization.calls)
             }
 
             is WrappedTemplateRef -> {
@@ -679,12 +680,14 @@ suspend fun parseHeader(headerPath: String, std: String): Resolver {
 /**
  * Materialize [templateSpec] from this template pattern, substituting [args] for its type
  * parameters in order: the specialization's own arguments for the primary pattern, or those
- * clang deduced for a partial specialization's pattern (#332).
+ * clang deduced for a partial specialization's pattern (#332). [calls] is its
+ * [TemplateSpecialization.calls].
  */
 suspend fun WrappedTemplate.typedAs(
     templateSpec: WrappedTemplateType,
     baseContext: ResolveContext,
-    args: List<WrappedType> = templateSpec.templateArgs
+    args: List<WrappedType> = templateSpec.templateArgs,
+    calls: Map<String, String> = emptyMap()
 ): Pair<ResolvedClass, WrappedClass>? {
     val fullyQualified = templateSpec.baseType.toString()
     val templates =
@@ -758,6 +761,9 @@ suspend fun WrappedTemplate.typedAs(
             it.expandPackBase(packKeys, packElements) ?: listOf(it.cloneRecursive())
         }
     )
+    for (method in outputClass.children.filterIsInstance<WrappedMethod>()) {
+        calls[method.usr]?.let(method::calledBy)
+    }
     expandPackArguments(outputClass, packKeys, packElements)
     dropMistypedInitializerListMembers(outputClass)
     rewritePairSecondReturns(outputClass, fullyQualified)

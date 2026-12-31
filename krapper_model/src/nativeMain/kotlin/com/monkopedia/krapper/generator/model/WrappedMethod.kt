@@ -44,12 +44,14 @@ class WrappedConstructor(
         WrappedConstructor(name, returnType, isCopyConstructor, isDefaultConstructor).also {
             it.addAllChildren(children)
             it.parent = parent
+            it.specializedAs(this)
         }
 
     override fun cloneImpl(): WrappedConstructor =
         WrappedConstructor(name, returnType, isCopyConstructor, isDefaultConstructor).also {
             it.parent = parent
             it.addAllChildren(children)
+            it.specializedAs(this)
         }
 
     fun checkCopyConstructor(type: WrappedType) {
@@ -132,13 +134,15 @@ open class WrappedMethod(
     var rangeElementType: String? = null
 
     // The identity of the C++ function a free function declares, in the namespace it names it in;
-    // null for a member. An `extern "C"` function declared in two namespaces is one function to
-    // C++ but two names to a caller, so it has two. Each redeclaration is its own element, and
-    // those sharing a usr bind once (#474). Threaded through copy()/clone(), like isVirtual.
+    // null for a member, but for a function template specialization in a class template (#497,
+    // [TemplateSpecialization.calls]). An `extern "C"` function declared in two namespaces is one
+    // function to C++ but two names to a caller, so it has two. Each redeclaration is its own
+    // element, and those sharing a usr bind once (#474). Threaded through copy()/clone(), like
+    // isVirtual.
     var usr: String? = null
 
-    // The template arguments a free function was specialized for, as the wrapper writes them after
-    // its name (`<int>`) when that alone does not call it (#487); empty when it does. When no call
+    // The template arguments a function was specialized for, as the wrapper writes them after its
+    // name (`<int>`) when that alone does not call it (#487); empty when it does. When no call
     // with them can be written, why, not starting with a `<`: the function does not resolve.
     // Threaded through copy()/clone()/resolve, like isVirtual.
     var templateArguments: String = ""
@@ -147,6 +151,19 @@ open class WrappedMethod(
     // the wrapper leaves out a default that does not bind; 0 for any other function. Threaded
     // through copy()/clone(), like isVirtual.
     var fewestArguments: Int = 0
+
+    /** Records the answer [call] of `kppbridge::specializationArgs`, which describes its form. */
+    fun calledBy(call: String) {
+        val fewest = call.takeWhile { it.isDigit() }
+        fewestArguments = fewest.toIntOrNull() ?: 0
+        templateArguments = call.removePrefix(fewest)
+    }
+
+    protected fun specializedAs(other: WrappedMethod) {
+        usr = other.usr
+        templateArguments = other.templateArguments
+        fewestArguments = other.fewestArguments
+    }
 
     /** Final, so [sourceLocation] is carried whatever a subclass's [copyImpl] rebuilds (#255). */
     fun copy(
@@ -170,9 +187,7 @@ open class WrappedMethod(
         it.returnsPairSecond = returnsPairSecond
         it.returnViaMemberCall = returnViaMemberCall
         it.rangeElementType = rangeElementType
-        it.usr = usr
-        it.templateArguments = templateArguments
-        it.fewestArguments = fewestArguments
+        it.specializedAs(this)
     }
 
     override fun cloneImpl(): WrappedMethod = WrappedMethod(name, returnType, methodType).also {
@@ -184,9 +199,7 @@ open class WrappedMethod(
         it.returnsPairSecond = returnsPairSecond
         it.returnViaMemberCall = returnViaMemberCall
         it.rangeElementType = rangeElementType
-        it.usr = usr
-        it.templateArguments = templateArguments
-        it.fewestArguments = fewestArguments
+        it.specializedAs(this)
     }
 
     override fun toString(): String = "fun $name(${args.joinToString(", ")}): $returnType"

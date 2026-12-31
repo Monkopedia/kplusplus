@@ -763,13 +763,14 @@ class KotlinWriter(
             ?: error("Can't find specified base class ${cls.baseClass}")
         // Method signatures already emitted from a nearer ancestor; a method
         // re-declared higher up the chain is skipped so it isn't double-emitted.
+        // (#497) `f<int>()` and `f<char>()` are not one method.
         val claimedSignatures = mutableSetOf<String>()
         while (true) {
             superClass.children.filterIsInstance<ResolvedMethod>().filter {
                 it.methodType == MethodType.STATIC_OP || it.methodType == MethodType.METHOD
             }.forEach { method ->
                 val sig = methodSignature(method)
-                if (!claimedSignatures.add(sig)) return@forEach
+                if (!claimedSignatures.add(sig + method.templateArguments)) return@forEach
                 // A virtual method overridden by the leaf is one logical method:
                 // emit only the leaf's own override (keeps the bare name).
                 val overridden = method.isVirtual && descendantMethods.any {
