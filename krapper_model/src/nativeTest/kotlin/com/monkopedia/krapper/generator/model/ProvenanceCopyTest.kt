@@ -22,6 +22,7 @@ import com.monkopedia.krapper.generator.resolvedmodel.MethodType
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNotEquals
+import kotlin.test.assertTrue
 
 /**
  * #255: [WrappedElement.sourceLocation] is base-class provenance, so `clone()`, and `copy()`
@@ -100,6 +101,7 @@ class ProvenanceCopyTest {
                 assertEquals("cpp:1", copy.usr)
                 assertEquals("<int>", copy.templateArguments)
                 assertEquals(2, copy.fewestArguments)
+                assertTrue(copy.isSpecialization)
             }
         }
     }

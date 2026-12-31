@@ -152,17 +152,23 @@ open class WrappedMethod(
     // through copy()/clone(), like isVirtual.
     var fewestArguments: Int = 0
 
+    // #497: true for a function template specialization, whether or not the wrapper writes its
+    // [templateArguments]. Threaded through copy()/clone()/resolve, like isVirtual.
+    var isSpecialization: Boolean = false
+
     /** Records the answer [call] of `kppbridge::specializationArgs`, which describes its form. */
     fun calledBy(call: String) {
         val fewest = call.takeWhile { it.isDigit() }
         fewestArguments = fewest.toIntOrNull() ?: 0
         templateArguments = call.removePrefix(fewest)
+        isSpecialization = call.isNotEmpty()
     }
 
     protected fun specializedAs(other: WrappedMethod) {
         usr = other.usr
         templateArguments = other.templateArguments
         fewestArguments = other.fewestArguments
+        isSpecialization = other.isSpecialization
     }
 
     /** Final, so [sourceLocation] is carried whatever a subclass's [copyImpl] rebuilds (#255). */

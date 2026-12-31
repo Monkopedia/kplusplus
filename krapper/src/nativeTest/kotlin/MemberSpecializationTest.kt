@@ -24,6 +24,7 @@ import com.monkopedia.krapper.generator.codegen.File
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
+import kotlin.text.RegexOption.MULTILINE
 import kotlinx.coroutines.runBlocking
 import platform.posix.system
 
@@ -73,9 +74,10 @@ class MemberSpecializationTest {
             val reasons = Regex(""""message": "(.*)"""").findAll(index).map { it.groupValues[1] }
                 .filterNot { it.startsWith("template facade dropped") }.toList()
             assertEquals(drops.sorted(), reasons.sorted(), "$header\n$index")
-            val defined = Regex("""^.*?(\w+)\(.*\) \{$""", RegexOption.MULTILINE)
+            val synthesized = Regex("_(size_of|align_of|get|set|as|dyncast|dispose)(_|$)")
+            val defined = Regex("""^.*?(\w+)\(.*\) \{$""", MULTILINE)
                 .findAll(wrapper).map { it.groupValues[1] }
-                .filterNot { it.contains(Regex("_(size_of|align_of|get|set|as|dyncast)(_|$)")) }
+                .filterNot { it.contains(synthesized) }
             val called = calls.map { it.first.substringBefore("(") }
             assertEquals(called.sorted(), defined.toList().sorted(), wrapper)
             assertEquals(calls.toList(), run(out, calls.map { it.first }, std), wrapper)
@@ -100,6 +102,20 @@ class MemberSpecializationTest {
         )
         assertEquals(0, status, log.readText())
         return calls.zip(log.readText().lines().filter { it.isNotBlank() }.map { it.toInt() })
+    }
+
+    /**
+     * Checks that the Kotlin of [cls] compiles, and that its members which call a wrapper of a
+     * function `f`, `h` or `in` are [names], each with its modifier and the wrapper it calls.
+     */
+    private fun assertKotlin(out: File, cls: String, vararg names: Pair<String, String>) {
+        val kotlin = File(out, "src/$cls.kt").readText()
+        val signature = """^ *(\w+ )(context\(.*?\) )?fun ([`\w]+)\(.*\{\n"""
+        val call = """ *return (\w+_(?:f|h|in)(__\w+)?)\("""
+        val members = Regex(signature + call, MULTILINE).findAll(kotlin)
+            .map { it.groupValues[1] + it.groupValues[3] to it.groupValues[4] }
+        assertEquals(names.sortedBy { it.first }, members.sortedBy { it.first }.toList(), kotlin)
+        assertKotlinCompiles(out, "P")
     }
 
     private val new = "p_S_new(o)" to 0
@@ -217,10 +233,144 @@ class MemberSpecializationTest {
             "p_B_new(o)" to 0,
             new
         ) { out ->
-            val derived = File(out, "src/p_S.kt").readText()
-            assertTrue("return p_B_f(ptr)" in derived, derived)
-            assertTrue("return _p_B_f(ptr)" in derived, derived)
-            assertKotlinCompiles(out, "P")
+            assertKotlin(out, "p_S", "inline f" to "p_B_f", "inline _f" to "_p_B_f")
+        }
+    }
+
+    private val intF = "template <typename T> int f(T x) { return 1; }\n" +
+        "template <> int f<int>(int x) { return 2; }\n"
+
+    @Test
+    fun a_specialization_gives_way_to_the_kotlin_name_of_a_plain_method() {
+        val plain = "int f(int x) { return 3; }\n"
+        val staticF = intF.replace("int f", "static int f")
+        for ((members, args, c) in listOf(
+            Triple(intF + plain, "(o, 7)", "p_S_f" to "p_S_f__int"),
+            Triple(plain + intF, "(o, 7)", "p_S_f__int" to "p_S_f"),
+            Triple("$staticF static $plain", "(7)", "p_S_f" to "p_S_f__int"),
+            Triple("static $plain $staticF", "(7)", "p_S_f__int" to "p_S_f")
+        )) {
+            assertCalls(
+                "struct S { int v; $members };",
+                c.first + args to 2,
+                c.second + args to 3,
+                new
+            ) { assertKotlin(it, "p_S", "inline f" to c.second, "inline _f" to c.first) }
+        }
+        // `in` is a Kotlin keyword, which `_in` is not.
+        assertCalls(
+            "struct S { int v; template <typename T> int in(T x) { return 1; }\n" +
+                "template <> int in<int>(int x) { return 2; } int in(int x) { return 3; } };",
+            "p_S_in(o, 7)" to 2,
+            "p_S_in__int(o, 7)" to 3,
+            new
+        ) { assertKotlin(it, "p_S", "inline `in`" to "p_S_in__int", "inline _in" to "p_S_in") }
+        // Whatever the arguments, and for each specialization.
+        assertCalls(
+            "struct S { int v; $intF template <> int f<char>(char x) { return 4; }\n" +
+                "int f(long x) { return 3; } };",
+            "p_S_f(o, 7)" to 2,
+            "p_S_f__char(o, 7)" to 4,
+            "p_S_f__long(o, 7)" to 3,
+            new
+        ) {
+            assertKotlin(
+                it,
+                "p_S",
+                "inline f" to "p_S_f__long",
+                "inline f__int" to "p_S_f",
+                "inline f__char" to "p_S_f__char"
+            )
+        }
+    }
+
+    // The iterator calls Kotlin's `get`, so its elements are of the type that returns.
+    @Test
+    fun a_specialization_does_not_make_the_kotlin_iterator() {
+        assertCalls(
+            "struct S { int v; unsigned long size() { return 1; }\n" +
+                "template <typename T> char operator[](T x) { return 1; }\n" +
+                "template <> char operator[](unsigned long x) { return 2; }\n" +
+                "int operator[](unsigned long x) { return 3; } };",
+            "p_S_size(o)" to 1,
+            "p_S_op_ind(o, 7)" to 2,
+            "p_S_op_ind__unsigned_long(o, 7)" to 3,
+            new
+        ) {
+            val kotlin = File(it, "src/p_S.kt").readText()
+            assertTrue("kotlin.collections.Iterable<kotlin.Int>" in kotlin, kotlin)
+            assertKotlinCompiles(it, "P")
+        }
+    }
+
+    @Test
+    fun an_inherited_specialization_gives_way_to_the_kotlin_name_of_a_plain_method() {
+        assertCalls(
+            "struct B { int v; $intF }; struct S : B { int f(int x) { return 4; } };",
+            "p_B_f(o, 7)" to 2,
+            "p_S_f(o, 7)" to 4,
+            "p_B_new(o)" to 0,
+            new
+        ) { assertKotlin(it, "p_S", "inline f" to "p_S_f", "inline _f" to "p_B_f") }
+    }
+
+    // `BApi.f` is the virtual `f`, which an `S` overrides.
+    @Test
+    fun a_specialization_does_not_override_a_virtual_method_in_kotlin() {
+        for (body in listOf("{ return 3; }", "= 0;")) {
+            val virtual = "virtual int f(int x) $body virtual ~B() { }\n"
+            val made = if ("=" in body) emptyArray() else arrayOf("p_B_new(o) == nullptr" to 0)
+            for ((members, c) in listOf(
+                intF + virtual to ("p_B_f" to "p_B_f__int"),
+                virtual + intF to ("p_B_f__int" to "p_B_f")
+            )) {
+                assertCalls(
+                    "struct B { int v; $members };\n" +
+                        "struct S : B { int f(int x) override { return 4; } };",
+                    // The calls after it are on the `S` it makes.
+                    "p_S_new(o) == nullptr" to 0,
+                    "${c.first}(o, 7)" to 2,
+                    "${c.second}(o, 7)" to 4,
+                    "p_S_f(o, 7)" to 4,
+                    *made
+                ) {
+                    assertKotlin(it, "p_B", "override f" to c.second, "inline _f" to c.first)
+                    assertKotlin(it, "p_S", "override f" to "p_S_f", "inline _f" to c.first)
+                }
+            }
+        }
+    }
+
+    // The interface `C` of a template at global scope has the methods all its instantiations have.
+    @Test
+    fun a_specialization_does_not_override_a_facade_method_in_kotlin() {
+        val plain = "int f(int x) { return 3; }\n"
+        for ((members, c) in listOf(
+            intF + plain to ("C_int_f" to "C_int_f__int"),
+            plain + intF to ("C_int_f__int" to "C_int_f")
+        )) {
+            assertCalls(
+                // Out of the namespace that assertCalls opens, and back in.
+                "}\ntemplate <class A> struct C { int v; $members\n" +
+                    "template <typename T> int h() { return 1; }\n" +
+                    "template <> int h<int>() { return 5; }\n" +
+                    "template <> int h<A *>() { return 6; } };\nnamespace p { struct S { int v; C<int> a; };",
+                "${c.first}(o, 7)" to 2,
+                "${c.second}(o, 7)" to 3,
+                "C_int_h(o)" to 5,
+                "_C_int_h(o)" to 6,
+                "C_int_new(o)" to 0,
+                new
+            ) {
+                assertKotlin(
+                    it,
+                    "root_C__Int",
+                    "override f" to c.second,
+                    "inline _f" to c.first,
+                    "inline h" to "C_int_h",
+                    "inline _h" to "_C_int_h"
+                )
+            }
         }
     }
 
@@ -253,6 +403,30 @@ class MemberSpecializationTest {
                     "call is not known to pick it",
                 "Missing type int p::C::*"
             )
+        )
+    }
+
+    // To tell whether `new S(x)` or `*thiz + x` picks it, clang would have to go deeper into `R`
+    // than it may. As far as it goes, `*thiz + x` does; each has an `R` of its own, as clang goes
+    // into one only once.
+    @Test
+    fun an_unnamed_specialization_is_dropped_when_what_picks_it_is_not_known() {
+        val deep = "template <int N> struct R { typedef typename R<N - 1>::type type; };\n" +
+            "template <> struct R<0> { typedef int type; };\n"
+        val unknown = "whether a call can pick it is not known: a template needed to tell may " +
+            "recurse deeper than 128"
+        assertCalls(
+            "${deep}struct S { int v; template <class T> S(T x) : v(1) { }\n" +
+                "template <> S(int *x) : v(2) { } template <class T>\n" +
+                "S(T *x, typename R<sizeof(T) * 60>::type y = 0) : v(3) { } };",
+            drops = listOf(unknown)
+        )
+        assertCalls(
+            "${deep}struct S { int v; template <class T> int operator+(T x) { return 1; }\n" +
+                "template <> int operator+(int *x) { return 2; } template <class T>\n" +
+                "typename R<sizeof(T) * 60>::type operator+(T *x) { return 3; } };",
+            new,
+            drops = listOf(unknown)
         )
     }
 

@@ -37,7 +37,8 @@ class Scope<T : LangFactory>(internal val parent: Scope<T>? = null) {
     fun allocateName(desiredName: String): String {
         if (desiredName.isEmpty()) return allocateName("v")
         if (isUsed(desiredName)) {
-            return allocateName("_$desiredName")
+            // An escaped keyword (`in`) is none once prefixed, and _`in` does not parse.
+            return allocateName("_" + desiredName.removeSurrounding("`"))
         }
         names.add(desiredName)
         return desiredName

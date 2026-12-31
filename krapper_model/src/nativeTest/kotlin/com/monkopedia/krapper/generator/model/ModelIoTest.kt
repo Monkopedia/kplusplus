@@ -117,6 +117,7 @@ class ModelIoTest {
         ctor.usr = "cpp:2"
         ctor.templateArguments = "not callable"
         ctor.fewestArguments = 1
+        ctor.isSpecialization = true
         cls.addChild(ctor)
         cls.addChild(WrappedDestructor("~Thing", WrappedType.VOID).also { it.isVirtual = true })
 
@@ -200,6 +201,7 @@ class ModelIoTest {
         assertEquals("cpp:2", ctor.usr)
         assertEquals("not callable", ctor.templateArguments)
         assertEquals(1, ctor.fewestArguments)
+        assertTrue(ctor.isSpecialization)
         assertTrue(cls.children.filterIsInstance<WrappedDestructor>().single().isVirtual)
 
         val template = assertIs<WrappedTemplate>(ns.children[1])

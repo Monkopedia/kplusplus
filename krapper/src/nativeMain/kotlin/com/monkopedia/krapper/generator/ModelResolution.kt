@@ -700,6 +700,7 @@ private suspend fun WrappedMethod.resolvePlainMethod(
         it.returnViaMemberCall = returnViaMemberCall
         it.rangeElementType = rangeElementType
         it.templateArguments = templateArguments
+        it.isSpecialization = isSpecialization
         it.addAllChildren(children.mapNotNull { it.resolve(resolverContext) })
     }
 }
