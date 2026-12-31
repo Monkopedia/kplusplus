@@ -19,6 +19,7 @@ import com.monkopedia.krapper.AllowListFilter
 import com.monkopedia.krapper.Diagnostic
 import com.monkopedia.krapper.ErrorPolicy
 import com.monkopedia.krapper.IndexRequest
+import com.monkopedia.krapper.InstantiationRequest
 import com.monkopedia.krapper.KrapperConfig
 import com.monkopedia.krapper.ReferencePolicy
 import com.monkopedia.krapper.RemoteLogger
@@ -51,11 +52,16 @@ class ArrayPointerTest {
         fun binds(function: String) = Regex("""\bfun $function\(""").containsMatchIn(kotlin)
     }
 
-    /** Binds [allow] of [body], in namespace `p`, and compiles the wrapper. */
+    /**
+     * Binds [allow] of [body], in namespace `p`, forces [template] over each of [instantiate],
+     * and compiles the wrapper.
+     */
     private fun generate(
         body: String,
         allow: List<String>,
-        policy: ReferencePolicy = ReferencePolicy.IGNORE_MISSING
+        policy: ReferencePolicy = ReferencePolicy.IGNORE_MISSING,
+        template: String = "",
+        instantiate: List<String> = emptyList()
     ): Outcome = runBlocking {
         val dir = File.createTempDir("krapper_array_pointer")
         val logger = ReportLogger()
@@ -77,6 +83,9 @@ class ArrayPointerTest {
             )
             val indexed = service.index(IndexRequest(listOf(headerFile.path), emptyList()))
             indexed.filterAndResolve(AllowListFilter(allow))
+            for (arg in instantiate) {
+                indexed.requestInstantiation(InstantiationRequest(template, listOf(arg)))
+            }
             val out = File(dir, "out")
             indexed.writeTo(out.path)
             assertTrue(File(out, "libP.a").exists(), "[$body] the wrapper did not compile")
@@ -218,6 +227,99 @@ class ArrayPointerTest {
             "p::Box<int[3]*[2]>*",
             ReferencePolicy.OPAQUE_MISSING
         )
+        assertParameterDrops(
+            "$box\nvoid f(Box<Box<int (&)[3]>[2]> *a);",
+            "p::Box<p::Box<int[3]&>[2]>*",
+            ReferencePolicy.OPAQUE_MISSING
+        )
+    }
+
+    // A template argument names the callback by its typedef, which is spelled correctly: only the
+    // members that use the parameter itself emit the signature.
+    private val callback = "}\ntypedef void (*Cb)(int (*)[3]);\n"
+
+    @Test
+    fun a_class_over_such_a_callback_binds_without_the_members_that_use_it() {
+        val body = "${callback}template <class T> struct Box {\n" +
+            "  int v; T t; void add(T t); T *get(); Box<T> *self();\n};\n" +
+            "namespace p {\nstruct S { void f(Box<Cb> *a); Box<Cb> &g(); };\nvoid ok(int x);"
+        for ((policy, instantiate) in listOf(
+            ReferencePolicy.IGNORE_MISSING to listOf("Cb"),
+            ReferencePolicy.THROW_MISSING to listOf("Cb"),
+            ReferencePolicy.INCLUDE_MISSING to emptyList()
+        )) {
+            // THROW_MISSING throws where `S` names the class, before it is instantiated.
+            val bindsUses = policy != ReferencePolicy.THROW_MISSING
+            val allow = if (bindsUses) "p::S" else "p::ok"
+            val out = generate(body, listOf(allow), policy, "Box", instantiate)
+            assertEquals(bindsUses, out.binds("f") && out.binds("g"), "$policy:\n${out.kotlin}")
+            assertEquals(
+                listOf(
+                    "Box<Cb>::t — Field type: template<T>",
+                    "Box<Cb>::add(t) — Missing type template<T>",
+                    "Box<Cb>::add — Method failed from argument t: template<T>",
+                    "Box<Cb>::get — Couldn't resolve return: template<T>*"
+                ).sorted(),
+                out.drops.filter { it.startsWith("Box<Cb>") }.distinct().sorted(),
+                "$policy"
+            )
+            assertTrue("var v: Int" in out.kotlin, "$policy:\n${out.kotlin}")
+            assertTrue(out.binds("self"), "$policy:\n${out.kotlin}")
+            assertFalse("int[3]" in out.kotlin, "$policy:\n${out.kotlin}")
+        }
+    }
+
+    @Test
+    fun a_function_naming_a_class_over_such_a_callback_binds() {
+        val body = "${callback}template <class T> struct Box { int v; };\n" +
+            "namespace p {\nvoid f(Box<Cb> *a);\nBox<Cb> &g();"
+        for (policy in listOf(ReferencePolicy.OPAQUE_MISSING, ReferencePolicy.INCLUDE_MISSING)) {
+            val out = generate(body, listOf("p::f", "p::g"), policy)
+            assertEquals(emptyList(), out.drops, "$policy")
+            assertTrue(out.binds("f") && out.binds("g"), "$policy:\n${out.kotlin}")
+        }
+    }
+
+    // A pack's elements are mapped apart from the parameters before it.
+    @Test
+    fun a_pack_holding_such_a_callback_binds() {
+        val out = generate(
+            "${callback}template <class... Ts> struct Tuple { int v; void set(Ts... t); };\n" +
+                "namespace p {\nvoid f(Tuple<int, Cb> *a);",
+            listOf("p::f"),
+            ReferencePolicy.INCLUDE_MISSING
+        )
+        assertEquals(
+            listOf(
+                "Tuple<int, Cb>::set — Method failed from argument t_1: Cb",
+                "Tuple<int, Cb>::set(t_1) — Missing type Cb"
+            ),
+            out.drops.sorted()
+        )
+        assertTrue(out.binds("f"), out.kotlin)
+        assertTrue("var v: Int" in out.kotlin, out.kotlin)
+    }
+
+    // The specialization's parameter is the array pointer itself, deduced from `Cb`. What spells
+    // it drops, and the class `Foo` would be over it is not pulled in.
+    @Test
+    fun a_partial_specialization_deducing_an_array_pointer_binds() {
+        val out = generate(
+            "${callback}template <class T> struct Foo { int w; };\n" +
+                "template <class T> struct Box { int z; };\n" +
+                "template <class R, class A>\n" +
+                "struct Box<R (*)(A)> { int v; A a; Foo<A> *foo(); };\n" +
+                "namespace p {\nvoid f(Box<Cb> *a);",
+            listOf("p::f"),
+            ReferencePolicy.INCLUDE_MISSING
+        )
+        assertTrue(out.binds("f"), out.kotlin)
+        assertTrue("var v: Int" in out.kotlin, out.kotlin)
+        assertFalse(out.binds("foo"), out.kotlin)
+        assertFalse("var w: Int" in out.kotlin, out.kotlin)
+        for (member in listOf("a", "foo")) {
+            assertEquals(1, out.drops.count { it.startsWith("Box<Cb>::$member ") }, "${out.drops}")
+        }
     }
 
     // MUST DIFFER: the shapes next to the refused ones are spelled correctly, and still bind.
