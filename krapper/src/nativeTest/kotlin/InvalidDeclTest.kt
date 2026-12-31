@@ -171,9 +171,11 @@ class InvalidDeclTest {
             good.drops.filter { it.phase == DropPhase.PARSE },
             "[$decl] over `long` nothing is a parse drop"
         )
-        if (bindsWhenValid) {
-            assertTrue("fun f(" in good.kotlin, "[$decl] must bind over `long`:\n${good.kotlin}")
-        }
+        assertEquals(
+            bindsWhenValid,
+            "fun f(" in good.kotlin,
+            "[$decl] bound over `long`:\n${good.kotlin}"
+        )
     }
 
     @Test
@@ -186,11 +188,11 @@ class InvalidDeclTest {
 
     @Test
     fun an_array_typedef_element_is_walked() =
-        assertShape("void f(Arr* a)", bindsWhenValid = true, prelude = "typedef H Arr[4];")
+        assertShape("void f(Arr* a)", bindsWhenValid = false, prelude = "typedef H Arr[4];")
 
     @Test
     fun a_pointer_to_array_element_is_walked() =
-        assertShape("void f(H (*a)[4])", bindsWhenValid = true)
+        assertShape("void f(H (*a)[4])", bindsWhenValid = false)
 
     @Test
     fun a_member_pointer_pointee_is_walked() =

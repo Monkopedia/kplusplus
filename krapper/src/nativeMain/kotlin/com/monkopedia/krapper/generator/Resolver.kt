@@ -627,7 +627,7 @@ data class ResolveContext(
 ) {
 
     suspend fun map(type: WrappedType): WrappedType? {
-        if (type.isArray) return null
+        if (type.isArray || type.namesArrayPointer) return null
         tracker.resolving.lastOrNull()?.named?.add(type)
         return when (
             val mapResult = mappingCache.getOrPut(type) {
@@ -845,6 +845,26 @@ data class ResolveContext(
             )
     }
 }
+
+// #498: true when this type names a pointer or reference to an array, at any depth. It would be
+// spelled `int[3]*`, which neither C++ nor the C header can parse. An array that is itself a
+// template argument (`Box<int[3]>`) is spelled correctly.
+private val WrappedType.namesArrayPointer: Boolean
+    get() = when (this) {
+        is WrappedModifiedType ->
+            ((isPointer || isReference) && baseType.isArray) || baseType.namesArrayPointer
+
+        is WrappedPrefixedType -> baseType.namesArrayPointer
+
+        is WrappedTemplateType -> templateArgs.any { it.namesArrayPointer }
+
+        is WrappedFunctionPointer -> (argTypes + returnType).any { it.namesArrayPointer }
+
+        // An array is one leaf, element and all: `int (*[2])[3]` is `int[3]*[2]`.
+        is WrappedTypeReference -> "]*" in name
+
+        else -> false
+    }
 
 private fun typeMapper(policy: ReferencePolicy): TypeMapping {
     val mapper: TypeMapping = when (policy) {
