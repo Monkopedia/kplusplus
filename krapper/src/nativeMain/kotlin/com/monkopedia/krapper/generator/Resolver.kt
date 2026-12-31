@@ -626,7 +626,18 @@ data class ResolveContext(
     val forcingTargetKeys: Set<String> = emptySet()
 ) {
 
-    suspend fun map(type: WrappedType): WrappedType? {
+    // The type is checked again once mapped: `T` may have become a type that is refused.
+    suspend fun map(type: WrappedType): WrappedType? = if (type.namesArrayPointer) {
+        null
+    } else {
+        mapTemplateArgument(type)?.takeUnless { it.namesArrayPointer }
+    }
+
+    /**
+     * [type] mapped as what a template's parameter stands for. That alone emits nothing, so a
+     * type [map] refuses is refused only in the members that use the parameter (#498).
+     */
+    suspend fun mapTemplateArgument(type: WrappedType): WrappedType? {
         if (type.isArray) return null
         tracker.resolving.lastOrNull()?.named?.add(type)
         return when (
@@ -845,6 +856,36 @@ data class ResolveContext(
             )
     }
 }
+
+// #498: true when using this type emits a pointer or reference to an array, at any depth. It would
+// be spelled `int[3]*`, which neither C++ nor the C header can parse. An array that is itself a
+// template argument (`Box<int[3]>`) is spelled correctly.
+private val WrappedType.namesArrayPointer: Boolean
+    get() = when (this) {
+        is WrappedModifiedType ->
+            ((isPointer || isReference) && baseType.isArray) || baseType.namesArrayPointer
+
+        is WrappedPrefixedType -> baseType.namesArrayPointer
+
+        // A callback typedef is only named here (`Box<Cb>`), so its signature is not emitted.
+        is WrappedTemplateType -> templateArgs.any { !it.isCallback && it.namesArrayPointer }
+
+        // The C header redeclares the typedef, signature and all.
+        is WrappedFunctionPointer -> (argTypes + returnType).any { it.namesArrayPointer }
+
+        // An array is one leaf, element and all: `int (*[2])[3]` is `int[3]*[2]`.
+        is WrappedTypeReference -> "]*" in name || "]&" in name
+
+        else -> false
+    }
+
+// A function-pointer typedef, or a pointer or reference to one.
+private val WrappedType.isCallback: Boolean
+    get() = when (this) {
+        is WrappedModifiedType -> baseType.isCallback
+        is WrappedPrefixedType -> baseType.isCallback
+        else -> this is WrappedFunctionPointer
+    }
 
 private fun typeMapper(policy: ReferencePolicy): TypeMapping {
     val mapper: TypeMapping = when (policy) {
