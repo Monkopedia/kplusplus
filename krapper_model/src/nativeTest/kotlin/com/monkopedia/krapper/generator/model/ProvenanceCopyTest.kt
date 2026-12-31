@@ -22,6 +22,7 @@ import com.monkopedia.krapper.generator.resolvedmodel.MethodType
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNotEquals
+import kotlin.test.assertTrue
 
 /**
  * #255: [WrappedElement.sourceLocation] is base-class provenance, so `clone()`, and `copy()`
@@ -86,19 +87,22 @@ class ProvenanceCopyTest {
         }
     }
 
-    // #474: a rewritten redeclaration is still one of its function's, and (#487) still names the
-    // same specialization.
+    // #474: a rewritten redeclaration is still one of its function's, and (#487, #497) still names
+    // the same specialization.
     @Test
-    fun copy_and_clone_keep_a_free_function_s_identity() {
-        val function = WrappedMethod("lookup", int).also {
-            it.usr = "cpp:1"
-            it.templateArguments = "<int>"
-            it.fewestArguments = 2
-        }
-        for (copy in listOf(function.copy(name = "find"), function.clone() as WrappedMethod)) {
-            assertEquals("cpp:1", copy.usr)
-            assertEquals("<int>", copy.templateArguments)
-            assertEquals(2, copy.fewestArguments)
+    fun copy_and_clone_keep_a_function_s_identity() {
+        for (function in listOf(
+            WrappedMethod("lookup", int),
+            WrappedConstructor("Thing", WrappedType.VOID, false, false)
+        )) {
+            function.usr = "cpp:1"
+            function.calledBy("2<int>")
+            for (copy in listOf(function.copy(name = "find"), function.clone() as WrappedMethod)) {
+                assertEquals("cpp:1", copy.usr)
+                assertEquals("<int>", copy.templateArguments)
+                assertEquals(2, copy.fewestArguments)
+                assertTrue(copy.isSpecialization)
+            }
         }
     }
 

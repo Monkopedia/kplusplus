@@ -102,8 +102,14 @@ class WrappedTemplate(val name: String) : WrappedElement() {
  * specialization's body (no parameters, no [args]) or a partial specialization's (its own
  * parameters, with the [args] clang deduced for them). A null [pattern] is a specialization
  * clang could not instantiate (#341): it has no members to bind, so it does not resolve.
+ * [calls] (#497) is how it calls the [pattern]'s member function template specializations
+ * ([WrappedMethod.calledBy]), by their usr.
  */
-data class TemplateSpecialization(val pattern: WrappedTemplate?, val args: List<WrappedType>)
+data class TemplateSpecialization(
+    val pattern: WrappedTemplate?,
+    val args: List<WrappedType>,
+    val calls: Map<String, String> = emptyMap()
+)
 
 // [isPack]: a parameter pack (`class... Ts`), which a pack expansion repeats per element (#423).
 class WrappedTemplateParam(val name: String, val usr: String, val isPack: Boolean = false) :

@@ -25,6 +25,7 @@ import com.monkopedia.krapper.generator.builders.Call
 import com.monkopedia.krapper.generator.builders.CodeBuilder
 import com.monkopedia.krapper.generator.builders.CodeGenerationPolicy
 import com.monkopedia.krapper.generator.builders.CodeGeneratorBase
+import com.monkopedia.krapper.generator.builders.CodeStringBuilder
 import com.monkopedia.krapper.generator.builders.Concat
 import com.monkopedia.krapper.generator.builders.ContextParam
 import com.monkopedia.krapper.generator.builders.Dot
@@ -199,6 +200,9 @@ class KotlinWriter(
     // The FQ stem of every classifier this generate() has declared -> its FQ name; see [declare].
     private var declaredStems = mutableMapOf<String, String>()
     private var needsCCaller = false
+
+    // By C name, the Kotlin names the specializations of the class being written were given (#497).
+    private val specializationNames = mutableMapOf<String, String>()
 
     // Whether a binding queued a delete with `deferDispose`, so the file declaring it is needed.
     private var needsDisposals = false
@@ -587,8 +591,12 @@ class KotlinWriter(
             if (implementedInterfaces.isNotEmpty()) override(property(ptr)) else property(ptr)
         val superType = superTypes.ifEmpty { null }?.let { Raw(it.joinToString(", ")) }
         cls(named(type), listOf(ptrProp), superType) {
-            handleSuperClassesRecursive(cls)
+            handleSuperClassesRecursive(cls, specializations = false)
             handleChildren()
+            // #497: last, so that a specialization's name is the one that gives way, as C++
+            // prefers the function that is no template, and the one an interface declares.
+            handleSuperClassesRecursive(cls, specializations = true)
+            generateInstanceMethods(cls, specializations = true)
             generateDisposeMethods(cls)
             generateCastMethods(cls)
             generateDownCastMethods(cls)
@@ -751,8 +759,12 @@ class KotlinWriter(
     // member's wrapper runs on the derived `ptr` unchanged). Naming details — bare name
     // owned by the base-most decl, virtual overrides emitted once, non-virtual shadows
     // class-prefixed — are inline below and in `shadowsInheritedNonVirtual`. See the
-    // matrix "Inheritance & virtual dispatch" section.
-    private fun KotlinCodeBuilder.handleSuperClassesRecursive(cls: ResolvedClass) {
+    // matrix "Inheritance & virtual dispatch" section. Emits only the member function template
+    // [specializations], or all else.
+    private fun KotlinCodeBuilder.handleSuperClassesRecursive(
+        cls: ResolvedClass,
+        specializations: Boolean
+    ) {
         if (cls.baseClass == null) return
         // Methods of the leaf class only — used to detect an inherited method that the
         // leaf virtually overrides. NOTE: this is just `cls`'s own methods; a deeper
@@ -763,13 +775,12 @@ class KotlinWriter(
             ?: error("Can't find specified base class ${cls.baseClass}")
         // Method signatures already emitted from a nearer ancestor; a method
         // re-declared higher up the chain is skipped so it isn't double-emitted.
+        // `f<int>()` and `f<char>()` are not one method.
         val claimedSignatures = mutableSetOf<String>()
         while (true) {
-            superClass.children.filterIsInstance<ResolvedMethod>().filter {
-                it.methodType == MethodType.STATIC_OP || it.methodType == MethodType.METHOD
-            }.forEach { method ->
+            instanceMethods(superClass, specializations).forEach { method ->
                 val sig = methodSignature(method)
-                if (!claimedSignatures.add(sig)) return@forEach
+                if (!claimedSignatures.add(sig + method.templateArguments)) return@forEach
                 // A virtual method overridden by the leaf is one logical method:
                 // emit only the leaf's own override (keeps the bare name).
                 val overridden = method.isVirtual && descendantMethods.any {
@@ -782,11 +793,13 @@ class KotlinWriter(
                     codeGenerationPolicy.onGenerateMethodFailed(cls, method, t)
                 }
             }
-            for (field in superClass.children.filterIsInstance<ResolvedField>()) {
-                try {
-                    onGenerate(superClass, field)
-                } catch (t: Throwable) {
-                    codeGenerationPolicy.onGenerateFieldFailed(cls, field, t)
+            if (!specializations) {
+                for (field in superClass.children.filterIsInstance<ResolvedField>()) {
+                    try {
+                        onGenerate(superClass, field)
+                    } catch (t: Throwable) {
+                        codeGenerationPolicy.onGenerateFieldFailed(cls, field, t)
+                    }
                 }
             }
             superClass = superClass.baseClass?.let { currentClasses[it.toString()] } ?: break
@@ -847,6 +860,7 @@ class KotlinWriter(
     // of the same signature inherited from a (bound) base class. Such a method yields
     // the bare Kotlin name to the inherited member and is class-prefixed instead.
     // Intrinsic to cls + its bases (libclang sees base members regardless of binding).
+    // An inherited specialization has no claim on the name of a method that is none.
     private fun shadowsInheritedNonVirtual(cls: ResolvedClass?, method: ResolvedMethod): Boolean {
         if (cls == null || method.isVirtual) return false
         if (method.operator != null) return false
@@ -855,6 +869,7 @@ class KotlinWriter(
         while (base != null) {
             val match = base.children.filterIsInstance<ResolvedMethod>().any {
                 (it.methodType == MethodType.METHOD || it.methodType == MethodType.STATIC_OP) &&
+                    (method.isSpecialization || !it.isSpecialization) &&
                     methodSignature(it) == sig
             }
             if (match) return true
@@ -873,17 +888,45 @@ class KotlinWriter(
         return prefix + suffix
     }
 
-    override fun KotlinCodeBuilder.onGenerateMethods(cls: ResolvedClass) {
-        val methods = cls.children.filterIsInstance<ResolvedMethod>()
-        methods.filter {
-            it.methodType == MethodType.STATIC_OP || it.methodType == MethodType.METHOD
-        }.forEach { method ->
+    // A specialized `==` or `<` is among the rest: the `equals` or `compareTo` it becomes overrides
+    // Kotlin's, so its name cannot give way.
+    private fun instanceMethods(cls: ResolvedClass, specializations: Boolean) =
+        cls.children.filterIsInstance<ResolvedMethod>().filter {
+            val givesWay = it.isSpecialization &&
+                it.operator != ResolvedOperator.EQ && it.operator != ResolvedOperator.LT
+            (it.methodType == MethodType.STATIC_OP || it.methodType == MethodType.METHOD) &&
+                givesWay == specializations
+        }
+
+    // The companion's `size` or `align`, which gives way to a method's name, also when that is a
+    // specialization, emitted later.
+    private fun companionName(cls: ResolvedClass, name: String): String {
+        val taken = generateSequence(cls) { c -> c.baseClass?.let { currentClasses["$it"] } }
+            .any { c -> instanceMethods(c, specializations = true).any { it.name == name } }
+        return if (taken) "_$name" else name
+    }
+
+    private fun KotlinCodeBuilder.generateInstanceMethods(
+        cls: ResolvedClass,
+        specializations: Boolean
+    ) {
+        instanceMethods(cls, specializations).forEach { method ->
             try {
                 onGenerate(cls, method, null, null)
             } catch (t: Throwable) {
                 codeGenerationPolicy.onGenerateMethodFailed(cls, method, t)
             }
         }
+    }
+
+    // The functions whose names a specialization among them gives way to: those that are none, or
+    // when there are none, all.
+    private fun List<ResolvedMethod>.namedFirst(): List<ResolvedMethod> =
+        filterNot { it.isSpecialization }.ifEmpty { this }
+
+    override fun KotlinCodeBuilder.onGenerateMethods(cls: ResolvedClass) {
+        val methods = cls.children.filterIsInstance<ResolvedMethod>()
+        generateInstanceMethods(cls, specializations = false)
         // A class with `operator==` got an `equals`/`valueEquals` override above; emit the
         // paired `hashCode` override here so the equals/hashCode contract is always honoured.
         // The field-fold hashCode is only sound when the `==` is a DEFAULTED (memberwise-over-
@@ -898,7 +941,7 @@ class KotlinWriter(
         companion {
             val sizeOf = methods.find { (it as? ResolvedMethod)?.methodType == SIZE_OF }!!
             val size = define(
-                "size",
+                companionName(cls, "size"),
                 sizeOf.returnType
             )
             +property(size) {
@@ -910,7 +953,7 @@ class KotlinWriter(
             }
             val alignOf = methods.find { (it as? ResolvedMethod)?.methodType == ALIGN_OF }!!
             val align = define(
-                "align",
+                companionName(cls, "align"),
                 alignOf.returnType
             )
             +property(align) {
@@ -923,7 +966,7 @@ class KotlinWriter(
             for (
             method in methods.filter {
                 it.methodType == MethodType.CONSTRUCTOR || it.methodType == MethodType.STATIC
-            }
+            }.sortedBy { it.isSpecialization }
             ) {
                 try {
                     onGenerate(cls, method, size, align)
@@ -1284,12 +1327,13 @@ class KotlinWriter(
 
     // Candidate methods for the generic interface: plain instance methods (METHOD), no
     // operator, not a constructor. (STATIC_OP and operators are excluded — their Kotlin
-    // surface isn't a normal nameable method.)
+    // surface isn't a normal nameable method — and so are specializations, whose names give way.)
     private fun interfaceCandidateMethods(cls: ResolvedClass): List<ResolvedMethod> =
         cls.children.filterIsInstance<ResolvedMethod>().filter {
             it !is ResolvedConstructor &&
                 it.methodType == MethodType.METHOD &&
-                it.operator == null
+                it.operator == null &&
+                !it.isSpecialization
         }
 
     /**
@@ -1786,7 +1830,7 @@ class KotlinWriter(
                     // sibling instantiation / the base allocates) forces this concrete
                     // override to declare it too, even when THIS instance wouldn't allocate on
                     // its own (e.g. `Box<Int>.get(): Int` overriding a `T`-returning method).
-                    val forceScopeContext =
+                    val forceScopeContext = !method.isSpecialization &&
                         interfaceMethodRequiresScope(cls, method)
                     val emit: KotlinCodeBuilder.() -> Unit = {
                         generateBasicMethod(
@@ -1800,9 +1844,13 @@ class KotlinWriter(
                     // A method declared on the generic template interface OR on a base
                     // interface (single-inheritance upcast) must `override` it — and
                     // `override` can't combine with `inline` (illegal on a virtual member),
-                    // so the override drops `inline`. Others stay `inline`.
-                    if (overridesTemplateInterface(cls, method) ||
-                        overridesBaseInterface(cls, method)
+                    // so the override drops `inline`. Others stay `inline`. A specialization
+                    // overrides nothing: the interface's method is another one of its name.
+                    if (!method.isSpecialization &&
+                        (
+                            overridesTemplateInterface(cls, method) ||
+                                overridesBaseInterface(cls, method)
+                            )
                     ) {
                         override(emit)
                     } else {
@@ -1845,6 +1893,7 @@ class KotlinWriter(
     // it (suffix dropped when the first sibling, so a method's identity here is its
     // arg types). const/non-const overloads share identical arg types, so their
     // suffixes collide and they fall back to the downstream `_`-prefix uniquifier.
+    // Specializations (#497) don't count for a method that is none: it is named as without them.
     private fun overloadMethodName(cls: ResolvedClass?, method: ResolvedMethod): String {
         val base = method.name
         if (cls == null) return base
@@ -1857,13 +1906,14 @@ class KotlinWriter(
             it !is ResolvedConstructor &&
                 it.operator == null &&
                 (it.methodType == MethodType.METHOD || it.methodType == MethodType.STATIC_OP) &&
+                (method.isSpecialization || !it.isSpecialization) &&
                 fixNaming(it).name == base
         }
         if (siblings.size <= 1) return base
         // Real parameter types only; arg[0] is the receiver pointer.
         val suffix = method.args.drop(1).joinToString("_") { it.type.typeString }.cleanupName()
         // The first overload (by arg-type identity) keeps the bare name.
-        val first = siblings.minByOrNull {
+        val first = siblings.namedFirst().minByOrNull {
             it.args.drop(1).joinToString("_") { a -> a.type.typeString }
         }
         val isFirst = first != null &&
@@ -2063,7 +2113,9 @@ class KotlinWriter(
         // interfaceMethodRequiresScope).
         forceScopeContext: Boolean = false
     ) {
+        lateinit var emitted: FunctionBuilder<KotlinFactory>
         function {
+            emitted = this
             name = methodName.kotlinMethodName()
             // Declared return upcast to a base interface when applicable; body keeps the
             // concrete returnType (constructs the concrete wrapper). See onGenerate(method).
@@ -2109,6 +2161,9 @@ class KotlinWriter(
                 uniqueCName = uniqueCName,
                 forceScopeContext = forceScopeContext
             )
+        }
+        if (method.isSpecialization) {
+            specializationNames[method.uniqueCName!!] = emitted.name!!
         }
     }
 
@@ -2771,11 +2826,13 @@ class KotlinWriter(
      * @param indexGet the resolved index-get method itself (the `operator[]` or the
      *   `get`/`at` fallback) — so the basic-method emitter can recognize THIS method and
      *   keep its element type CONCRETE (see [generateBasicMethod]).
+     * @param size the resolved `size()`
      */
     private data class IndexIterable(
         val elemFq: String,
         val getName: String,
-        val indexGet: ResolvedMethod
+        val indexGet: ResolvedMethod,
+        val size: ResolvedMethod
     )
 
     /**
@@ -2791,11 +2848,12 @@ class KotlinWriter(
             it.methodType == MethodType.METHOD || it.methodType == MethodType.STATIC_OP
         }
         // size(): a no-user-arg method named `size` returning a non-Unit value.
-        val sizeMethod = instanceMethods.firstOrNull {
+        val sizeMethod = instanceMethods.filter {
             it.operator == null &&
                 it.name == "size" &&
-                it.args.size == 1 &&
-                it.returnType.kotlinType.fullyQualified != "kotlin.Unit"
+                it.args.size == 1
+        }.namedFirst().firstOrNull {
+            it.returnType.kotlinType.fullyQualified != "kotlin.Unit"
         } ?: return null
         // Compare the C++ index type ignoring const/whitespace: `size()` surfaces as
         // `const size_t` but the index arg is a bare `size_t`; the size-vs-key
@@ -2808,18 +2866,19 @@ class KotlinWriter(
         fun ResolvedMethod.isIndexGet(): Boolean = args.size == 2 &&
             normalizeIndexType(args[1].type.typeString) == sizeType &&
             returnType.kotlinType.fullyQualified != "kotlin.Unit"
-        val indexGet = instanceMethods.firstOrNull {
-            it.operator == ResolvedOperator.IND && it.isIndexGet()
-        } ?: instanceMethods.firstOrNull {
-            it.operator == null && (it.name == "get" || it.name == "at") && it.isIndexGet()
-        } ?: return null
+        val indexGet = instanceMethods.filter { it.operator == ResolvedOperator.IND }
+            .namedFirst().firstOrNull { it.isIndexGet() }
+            ?: instanceMethods.filter {
+                it.operator == null && (it.name == "get" || it.name == "at") && it.isIndexGet()
+            }.namedFirst().firstOrNull() ?: return null
         val getName = indexGet.operator?.kotlinOperatorType?.let {
             (it as? KotlinOperator)?.name
         } ?: overloadMethodName(cls, fixNaming(indexGet))
         return IndexIterable(
             renderFqKotlinType(indexGet.returnType.kotlinType),
             getName,
-            indexGet
+            indexGet,
+            sizeMethod
         )
     }
 
@@ -2842,30 +2901,34 @@ class KotlinWriter(
      * `sumOf`/…) work. It just loops `0 until size()` over the existing index `get`; no
      * C++-iterator wrapping. The class also carries `: Iterable<Elem>` (added in
      * onGenerate) — `for` needs only `iterator()`, but the stdlib extensions are defined
-     * on `Iterable`, so the supertype is what unlocks `map`/`toList`/`sumOf`.
+     * on `Iterable`, so the supertype is what unlocks `map`/`toList`/`sumOf`. It is built only
+     * once a specialization among the two has been emitted, after it, and has its name.
      */
     private fun KotlinCodeBuilder.generateIndexIterator(cls: ResolvedClass) {
         val iterable = detectIndexIterable(cls) ?: return
         val elem = iterable.elemFq
-        // The index cursor matches `size()`'s type so the `<` comparison and the
-        // `get(...)` arg type both line up with no conversion. `size() - size()` is a
-        // typed zero of exactly the size type (`size_t`, a ULong typealias) — robust to
-        // whatever integral that aliases, without guessing a literal suffix.
-        val zero = "(size() - size())"
         // Emitted verbatim (FQ types, no imports), mirroring the Raw-string approach in
         // generateCompareTo/generateHashCode. `size()`/`get(...)` are this class's own members.
-        +Raw(
-            buildString {
-                appendLine(
-                    "override operator fun iterator(): kotlin.collections.Iterator<$elem> ="
+        +object : Symbol {
+            override fun build(builder: CodeStringBuilder) {
+                val size = specializationNames[iterable.size.uniqueCName] ?: "size"
+                val get = specializationNames[iterable.indexGet.uniqueCName] ?: iterable.getName
+                // The index cursor matches `size()`'s type so the `<` comparison and the
+                // `get(...)` arg type both line up with no conversion. `size() - size()` is a
+                // typed zero of exactly the size type (`size_t`, a ULong typealias) — robust to
+                // whatever integral that aliases, without guessing a literal suffix.
+                builder.append(
+                    """
+                    |override operator fun iterator(): kotlin.collections.Iterator<$elem> =
+                    |    object : kotlin.collections.Iterator<$elem> {
+                    |        private var __i = ($size() - $size())
+                    |        override fun hasNext(): Boolean = __i < $size()
+                    |        override fun next(): $elem = $get(__i++)
+                    |    }
+                    """.trimMargin()
                 )
-                appendLine("    object : kotlin.collections.Iterator<$elem> {")
-                appendLine("        private var __i = $zero")
-                appendLine("        override fun hasNext(): Boolean = __i < size()")
-                appendLine("        override fun next(): $elem = ${iterable.getName}(__i++)")
-                append("    }")
             }
-        )
+        }
     }
 
     // Normalize a C++ index type for the size-vs-key comparison: drop a leading/trailing

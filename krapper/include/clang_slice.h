@@ -18,6 +18,8 @@
 #include <clang/Basic/DiagnosticSema.h>
 #include <clang/Basic/SourceManager.h>
 #include <clang/Frontend/FrontendAction.h>
+#include <clang/Sema/EnterExpressionEvaluationContext.h>
+#include <clang/Sema/Initialization.h>
 #include <clang/Sema/Lookup.h>
 #include <clang/Sema/Overload.h>
 #include <clang/Sema/Scope.h>
@@ -1649,22 +1651,70 @@ inline bool wrapperArguments(clang::ASTContext &context, const clang::FunctionDe
     return true;
 }
 
+// Whether the wrapper's expression for the constructor or binary operator [method], which has no
+// place for template arguments, is known to pick it: `new S(x)` or `*thiz + x`.
+inline bool expressionPicks(PostParseSema &guard, clang::CXXMethodDecl *method,
+                            llvm::ArrayRef<clang::Expr *> values) {
+    clang::Sema &sema = guard.sema;
+    clang::SourceLocation at = method->getLocation();
+    clang::EnterExpressionEvaluationContext unevaluated(
+        sema, clang::Sema::ExpressionEvaluationContext::Unevaluated);
+    clang::QualType type = sema.getASTContext().getCanonicalTagType(method->getParent());
+    const clang::FunctionDecl *picked = nullptr;
+    if (llvm::isa<clang::CXXConstructorDecl>(method)) {
+        llvm::SmallVector<clang::Expr *, 4> args(values);
+        clang::InitializationSequence initialization(
+            sema, clang::InitializedEntity::InitializeTemporary(type),
+            clang::InitializationKind::CreateDirect(at, at, at), args);
+        for (const auto &step : initialization.steps())
+            if (step.Kind == clang::InitializationSequence::SK_ConstructorInitialization)
+                picked = step.Function.Function;
+    } else {
+        auto *thiz = new (sema.getASTContext()) clang::OpaqueValueExpr(at, type, clang::VK_LValue);
+        clang::ExprResult result = sema.BuildBinOp(
+            sema.TUScope, at,
+            clang::BinaryOperator::getOverloadedOpcode(method->getOverloadedOperator()), thiz,
+            values[0]);
+        const auto *call = result.isUsable() ? llvm::dyn_cast<clang::CXXOperatorCallExpr>(
+                                                   result.get()->IgnoreImplicit())
+                                             : nullptr;
+        if (call) picked = call->getDirectCallee();
+    }
+    // The wrapper's compiler goes deeper, where another candidate may fit differently.
+    return picked && picked->getCanonicalDecl() == method->getCanonicalDecl() && !guard.mayBeCut();
+}
+
 // Whether a call naming [function] with [values], and with the template arguments [written] when
-// not null, is known to pick it rather than another function or none.
+// not null, is known to pick it rather than another function or none. The wrapper calls a member
+// on an object that is not const, or for a static one through its class.
 inline bool callPicks(PostParseSema &guard, clang::FunctionDecl *function,
                       llvm::ArrayRef<clang::Expr *> values,
                       clang::TemplateArgumentListInfo *written) {
     clang::Sema &sema = guard.sema;
     clang::SourceLocation at = function->getLocation();
+    auto *method = llvm::dyn_cast<clang::CXXMethodDecl>(function);
+    clang::QualType object;
+    if (method && !method->isStatic())
+        object = sema.getASTContext().getCanonicalTagType(method->getParent());
+    auto lvalue = clang::Expr::Classification::makeSimpleLValue();
     clang::LookupResult found(sema, function->getNameInfo(), clang::Sema::LookupOrdinaryName);
     found.suppressDiagnostics();
-    sema.LookupQualifiedName(found, function->getDeclContext()->getEnclosingNamespaceContext());
+    clang::DeclContext *in = function->getDeclContext();
+    sema.LookupQualifiedName(found, method ? in : in->getEnclosingNamespaceContext());
     clang::OverloadCandidateSet candidates(at, clang::OverloadCandidateSet::CSK_Normal);
     for (auto it = found.begin(); it != found.end(); ++it) {
         clang::NamedDecl *decl = (*it)->getUnderlyingDecl();
-        if (auto *primary = llvm::dyn_cast<clang::FunctionTemplateDecl>(decl))
+        auto *primary = llvm::dyn_cast<clang::FunctionTemplateDecl>(decl);
+        auto *plain = llvm::dyn_cast<clang::FunctionDecl>(decl);
+        if (primary && !object.isNull())
+            sema.AddMethodTemplateCandidate(
+                primary, it.getPair(), llvm::cast<clang::CXXRecordDecl>((*it)->getDeclContext()),
+                written, object, lvalue, values, candidates);
+        else if (primary)
             sema.AddTemplateOverloadCandidate(primary, it.getPair(), written, values, candidates);
-        else if (auto *plain = llvm::dyn_cast<clang::FunctionDecl>(decl); plain && !written)
+        else if (plain && !written && !object.isNull())
+            sema.AddMethodCandidate(it.getPair(), object, lvalue, values, candidates);
+        else if (plain && !written)
             sema.AddOverloadCandidate(plain, it.getPair(), values, candidates);
     }
     clang::OverloadCandidateSet::iterator best;
@@ -1678,10 +1728,14 @@ inline bool callPicks(PostParseSema &guard, clang::FunctionDecl *function,
 // and still pick it (callPicks), as every longer call does; one more than all when none does.
 inline size_t fewestArguments(PostParseSema &guard, clang::FunctionDecl *function,
                               llvm::ArrayRef<clang::Expr *> values,
-                              clang::TemplateArgumentListInfo *written) {
+                              clang::TemplateArgumentListInfo *written, bool unnamed) {
     size_t count = values.size() + 1;
-    while (count > function->getMinRequiredArguments() &&
-           callPicks(guard, function, values.take_front(count - 1), written))
+    auto picks = [&](llvm::ArrayRef<clang::Expr *> passed) {
+        return unnamed
+                   ? expressionPicks(guard, llvm::cast<clang::CXXMethodDecl>(function), passed)
+                   : callPicks(guard, function, passed, written);
+    };
+    while (count > function->getMinRequiredArguments() && picks(values.take_front(count - 1)))
         --count;
     return count;
 }
@@ -1694,18 +1748,37 @@ inline size_t fewestArguments(PostParseSema &guard, clang::FunctionDecl *functio
 // writing the arguments could only break that, as clang then instantiates every template of the
 // name with them. When the wrapper cannot call it with them either, why (no such reason starts
 // with a digit). Empty when [function] is no specialization. Sema is asked which function a call
-// picks, so ask only after the walk.
-inline std::string specializationArgs(clang::ASTUnit *unit, clang::FunctionDecl *function) {
+// picks, so ask only after the walk. [unnamed] (#497) says the wrapper calls the member [function]
+// by an expression that does not name it (expressionPicks), so has no place for the arguments.
+inline std::string specializationArgs(clang::ASTUnit *unit, clang::FunctionDecl *function,
+                                      bool unnamed) {
+    if (function->getDependentSpecializationInfo())
+        return "clang has not instantiated it with its class template's arguments, so how to call "
+               "it is not known";
     const clang::TemplateArgumentList *args = function->getTemplateSpecializationArgs();
     if (!args || !unit || !unit->hasSema()) return std::string();
+    const auto *method = llvm::dyn_cast<clang::CXXMethodDecl>(function);
+    if (method && method->getRefQualifier() == clang::RQ_RValue)
+        return "it is `&&`-qualified, and the wrapper calls it on an lvalue";
+    if (method && method->isExplicitObjectMemberFunction())
+        return "it declares its object as a parameter, which the wrapper passes as an argument";
     PostParseSema guard(unit);
     clang::Sema &sema = guard.sema;
     llvm::SmallVector<clang::Expr *, 4> values;
     if (!detail::wrapperArguments(sema.getASTContext(), function, values))
         return "the wrapper has no way to pass one of its arguments (such as an array of arrays, or "
                "a template specialization with a `volatile` argument)";
-    size_t bare = detail::fewestArguments(guard, function, values, nullptr);
+    size_t bare = detail::fewestArguments(guard, function, values, nullptr, unnamed);
     if (bare == function->getMinRequiredArguments()) return std::to_string(bare);
+    std::string unknown =
+        "whether a call can pick it is not known: a template needed to tell may recurse deeper "
+        "than " + std::to_string(postParseTemplateDepth());
+    if (unnamed) {
+        if (bare <= values.size()) return std::to_string(bare);
+        return guard.mayBeCut() ? unknown
+                                : "the wrapper's call of it picks another function or none, and has "
+                                  "no place to write its template arguments";
+    }
     // An explicit pack takes every argument after it; those can only be deduced.
     llvm::ArrayRef<clang::TemplateArgument> writing = args->asArray().take_until(
         [](const auto &arg) { return arg.getKind() == clang::TemplateArgument::Pack; });
@@ -1735,12 +1808,10 @@ inline std::string specializationArgs(clang::ASTUnit *unit, clang::FunctionDecl 
             }
             written.addArgument(loc);
         }
-    size_t fewest = detail::fewestArguments(guard, function, values, &written);
+    size_t fewest = detail::fewestArguments(guard, function, values, &written, unnamed);
     if (std::min(bare, fewest) <= values.size())
         return bare <= fewest ? std::to_string(bare) : std::to_string(fewest) + out;
-    if (guard.mayBeCut())
-        return "whether a call can pick it is not known: a template needed to tell may recurse "
-               "deeper than " + std::to_string(postParseTemplateDepth());
+    if (guard.mayBeCut()) return unknown;
     return "no call can pick it: with its template arguments, " + out + ", one fits another "
            "template of its name as well or better, or cannot deduce the rest";
 }

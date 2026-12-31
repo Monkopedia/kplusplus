@@ -207,10 +207,15 @@ open class ResolvedMethod(
     // serialized for the model round-trip.
     var rangeElementType: String? = null
 
-    // Mirror of WrappedMethod.templateArguments: what CppWriter writes after a free function
+    // Mirror of WrappedMethod.templateArguments: what CppWriter writes after a function
     // specialization's name (`<int>`). A `var` so resolve()/copy() propagate it; serialized for
     // the model round-trip.
     var templateArguments: String = ""
+
+    // Mirror of WrappedMethod.isSpecialization: KotlinWriter names such a member after the others,
+    // and never as an `override`. A `var` so resolve()/copy() propagate it; serialized for the
+    // model round-trip.
+    var isSpecialization: Boolean = false
 
     open fun copy(
         name: String = this.name,
@@ -240,6 +245,7 @@ open class ResolvedMethod(
         it.returnViaMemberCall = returnViaMemberCall
         it.rangeElementType = rangeElementType
         it.templateArguments = templateArguments
+        it.isSpecialization = isSpecialization
     }
 
     override fun cloneWithoutChildren(): ResolvedMethod = copy()

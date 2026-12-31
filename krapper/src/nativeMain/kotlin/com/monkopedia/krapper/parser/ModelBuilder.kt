@@ -38,9 +38,12 @@ import clang.TemplateParameterList
 import clang.TemplateTypeParmDecl
 import clang.TypedefNameDecl
 import clang.decl.Kind
+import clang.functionDecl.TemplatedKind.TK_DependentFunctionTemplateSpecialization
 import clang.templateArgument.ArgKind
 import com.monkopedia.krapper.KrapperConfig
+import com.monkopedia.krapper.OperatorType
 import com.monkopedia.krapper.SourceLocation
+import com.monkopedia.krapper.generator.codegen.Operator
 import com.monkopedia.krapper.generator.model.ClassMetadata
 import com.monkopedia.krapper.generator.model.TemplateSpecialization
 import com.monkopedia.krapper.generator.model.WrappedArgument
@@ -227,8 +230,15 @@ private class ModelBuilder(
     // through its typedef), so the resolver picks the one that binds (resolveFunctions).
     private val functions = mutableMapOf<String, WrappedMethod>()
 
-    // #487: the elements of the free functions, with their declarations.
+    // #487: the elements of the free functions and members, with their declarations.
     private val declared = mutableListOf<Pair<FunctionDecl, WrappedMethod>>()
+
+    // #497: the member function template specializations written in class template patterns, by
+    // usr, and their instantiations in each specialization attached, with the
+    // [TemplateSpecialization.calls] to record their calls in.
+    private val dependentMembers = mutableMapOf<String, WrappedMethod>()
+    private val instantiatedMembers =
+        mutableListOf<Triple<FunctionDecl, WrappedMethod, MutableMap<String, String>>>()
 
     // #483: the free functions declared outside their namespace, with their qualified names.
     private val outOfLine = mutableListOf<Pair<String, WrappedMethod>>()
@@ -286,15 +296,28 @@ private class ModelBuilder(
                 pattern?.let { expand(pending, it) }
             }
             // Last: asking which function a call picks can instantiate what the walk read.
-            for ((function, element) in declared) {
-                val call = specializationArgs(unit, function).orEmpty()
-                val fewest = call.takeWhile { it.isDigit() }
-                element.fewestArguments = fewest.toIntOrNull() ?: 0
-                element.templateArguments = call.removePrefix(fewest)
+            for ((function, element) in declared) element.calledBy(callOf(function, element))
+            for ((function, element, calls) in instantiatedMembers) {
+                calls[element.usr!!] = callOf(function, element)
             }
         } finally {
             onSpecialization = null
         }
+    }
+
+    // How the wrapper of [element] calls [function] (see [WrappedMethod.calledBy]).
+    private fun callOf(function: FunctionDecl, element: WrappedMethod): String {
+        val operator = Operator.from(element)?.resolvedOperator
+        val unnamed = when (element.methodType) {
+            MethodType.CONSTRUCTOR -> true
+
+            MethodType.METHOD ->
+                operator?.supportsDirectCall == true ||
+                    operator?.operatorType == OperatorType.ASSIGN
+
+            else -> false
+        }
+        return specializationArgs(unit, function, unnamed).orEmpty()
     }
 
     // Record on [spec]'s primary template the members [spec] really has, unless they are the
@@ -366,8 +389,11 @@ private class ModelBuilder(
         } else {
             partial
         } ?: return Decl(primaryDecl.ptr).cppUsr().also {
-            withInstantiatedBases(primary, spec)?.let {
-                primary.specializations[key] = TemplateSpecialization(it, type.templateArgs)
+            val calls = memberCalls(spec)
+            val pattern = withInstantiatedBases(primary, spec)
+            if (pattern != null || calls.isNotEmpty()) {
+                primary.specializations[key] =
+                    TemplateSpecialization(pattern ?: primary, type.templateArgs, calls)
             }
         }
         val params = partial?.let { partialParameters(it) }?.let { TemplateParameterList(it.ptr) }
@@ -384,9 +410,28 @@ private class ModelBuilder(
             }
         }
         val args = params?.let { deducedTypeArgs(spec, it) }.orEmpty()
-        primary.specializations[key] =
-            TemplateSpecialization(withInstantiatedBases(pattern, spec) ?: pattern, args)
+        primary.specializations[key] = TemplateSpecialization(
+            withInstantiatedBases(pattern, spec) ?: pattern,
+            args,
+            memberCalls(spec)
+        )
         return body.asDecl().cppUsr()
+    }
+
+    // #497: how [spec] calls the member function template specializations its pattern has: which
+    // one a call picks can differ with the class template's arguments. Each is asked for last, so
+    // is empty until then.
+    private fun memberCalls(spec: ClassTemplateSpecializationDecl): Map<String, String> {
+        val calls = mutableMapOf<String, String>()
+        if (dependentMembers.isEmpty()) return calls
+        for (decl in CXXRecordDecl(spec.ptr).asDeclContext().declList()) {
+            val function = decl.asCXXMethodDecl()?.asFunctionDecl() ?: continue
+            val pattern = function.getInstantiatedFromMemberFunction() ?: continue
+            val element = dependentMembers[Decl(pattern.ptr).cppUsr()] ?: continue
+            calls[element.usr!!] = ""
+            instantiatedMembers += Triple(function, element, calls)
+        }
+        return calls
     }
 
     // #407: [pattern] with the bases clang instantiated [spec] with, when one of its own is a
@@ -1066,7 +1111,7 @@ private class ModelBuilder(
         if (skippedAsInvalid(decl)) return
         val constructor = decl.asCXXConstructorDecl()
         if (constructor != null) {
-            parent.addChild(buildConstructor(constructor).locatedAt(decl))
+            addDeclared(constructor.asFunctionDecl(), buildConstructor(constructor), parent)
             return
         }
         val destructor = decl.asCXXDestructorDecl()
@@ -1077,7 +1122,7 @@ private class ModelBuilder(
         val method = decl.asCXXMethodDecl()
         if (method != null) {
             if (method.asNamedDecl().getNameAsString() in NEW_DELETE_OPERATORS) return
-            parent.addChild(buildMethod(method).locatedAt(decl))
+            addDeclared(method.asFunctionDecl(), buildMethod(method), parent)
             return
         }
         val field = decl.asFieldDecl()
@@ -1109,6 +1154,21 @@ private class ModelBuilder(
         }
         // Anything else (static data members, nested enums) falls through
         // ModelFactories.map's `else -> return null` and is dropped.
+    }
+
+    // #497: add [element], built from the method or constructor [function], to [parent].
+    private fun addDeclared(
+        function: FunctionDecl,
+        element: WrappedMethod,
+        parent: WrappedElement
+    ) {
+        parent.addChild(element.locatedAt(function.asDecl()))
+        declared += function to element
+        if (function.getTemplatedKind() == TK_DependentFunctionTemplateSpecialization) {
+            val usr = function.asDecl().cppUsr()
+            element.usr = usr
+            dependentMembers[usr] = element
+        }
     }
 
     // Mirror of the metadata side-effects ModelFactories.map records for a member it
