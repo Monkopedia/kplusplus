@@ -694,7 +694,7 @@ suspend fun WrappedTemplate.typedAs(
         filterRecursive { it is WrappedTemplateParam }.filterIsInstance<WrappedTemplateParam>()
     val mapping = mutableMapOf<String, WrappedType?>()
     for (i in 0 until min(templates.size, args.size)) {
-        val mappedType = baseContext.map(args[i])
+        val mappedType = baseContext.mapTemplateArgument(args[i])
             ?: throw IllegalArgumentException("Can't resolve ${args[i]} in $templateSpec")
         mapping[templates[i].name] = mappedType
         mapping[templates[i].usr] = mappedType
@@ -708,7 +708,8 @@ suspend fun WrappedTemplate.typedAs(
     val packKeys = pack?.let { (it.otherParams + it).flatMap { p -> listOf(p.name, p.usr) } }
         .orEmpty().toSet()
     val packElements = pack?.let { args.drop(templates.lastIndex) }.orEmpty().map {
-        baseContext.map(it) ?: throw IllegalArgumentException("Can't resolve $it in $templateSpec")
+        baseContext.mapTemplateArgument(it)
+            ?: throw IllegalArgumentException("Can't resolve $it in $templateSpec")
     }
     // An expansion lives in a template's arguments, which operateOn always replaces, so the
     // expanded type is never lost to an ElementUnchanged.
