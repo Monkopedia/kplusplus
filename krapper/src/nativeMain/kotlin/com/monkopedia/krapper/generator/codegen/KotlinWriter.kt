@@ -165,7 +165,7 @@ class KotlinWriter(
     // FQ Kotlin name (e.g. "root.Shape") of every base-class binding -> its interface
     // FQ name ("root.ShapeApi"), for remapping a base-typed method position to the
     // interface. Derived from baseInterfaces; built once in generate().
-    private var baseInterfaceByFqType = mapOf<String, BaseInterface>()
+    private var baseInterfaceByFqType = mapOf<String, String>()
 
     // C++ template base ("Box") -> its facade, carrying the Kotlin name the facade declares.
     // Built once in generate(), claiming each name; see claimName.
@@ -227,9 +227,14 @@ class KotlinWriter(
             .mapTo(mutableSetOf()) { it.replace(".", "_") }
         declaredStems = mutableMapOf()
         templateFacades = collectTemplateFacades()
+        // #508: the methods of an interface can name any base's interface, so all are named first.
+        baseInterfaces = nameBaseInterfaces()
+        baseInterfaceByFqType =
+            baseInterfaces.values.associate { it.baseFqType to it.interfaceFqType }
+        baseInterfaces = baseInterfaces.mapValues { (_, bi) ->
+            bi.copy(methods = baseInterfaceMethods(bi.baseClass))
+        }
         templateInterfaces = computeTemplateInterfaces()
-        baseInterfaces = computeBaseInterfaces()
-        baseInterfaceByFqType = baseInterfaces.values.associateBy { it.baseFqType }
         for (cls in currentClasses.values) {
             declare(cls.type.kotlinType.pkg, cls.type.kotlinType.plainDeclaredName)
             val clsFile =
@@ -1372,7 +1377,10 @@ class KotlinWriter(
         // Not a param: must be one identical, renderable concrete type everywhere.
         if (fqs.toSet().size != 1) return null
         val kt = extract(perInst.first().second)
-        return if (isRenderableConcreteType(kt)) fqs.first() else null
+        if (!isRenderableConcreteType(kt)) return null
+        // The emission of an index get keeps the element concrete, so its interface can too.
+        if (perInst.all { (cls, method) -> isIndexGetMethod(cls, method) }) return fqs.first()
+        return remapBaseToInterfaceFq(kt) ?: fqs.first()
     }
 
     // A non-param interface position renders only if its type is a plain value we can name
@@ -1486,8 +1494,14 @@ class KotlinWriter(
         val interfaceFqType: String,
         val baseFqType: String,
         val pkg: String,
-        val methods: List<BaseInterfaceMethod>
-    )
+        val methods: List<BaseInterfaceMethod> = emptyList()
+    ) {
+        // Whether [method], of an interface extending this one, overrides a method of this one.
+        fun declares(method: BaseInterfaceMethod): Boolean = methods.any {
+            it.name == method.name &&
+                it.params.map { (_, type) -> type } == method.params.map { (_, type) -> type }
+        }
+    }
 
     // One method on a base interface: its emitted Kotlin name + the (user) arg count and
     // already-rendered FQ param/return type strings. name + params.size match a concrete
@@ -1511,8 +1525,9 @@ class KotlinWriter(
      * whose signature can't be rendered as plain FQ types (e.g. a base-typed position we
      * can't yet map, or an enum/string) is dropped from the interface rather than risk a
      * wrong signature — the upcast/dispatch for the renderable methods still holds.
+     * The methods are left for [baseInterfaceMethods], once every interface has its name.
      */
-    private fun computeBaseInterfaces(): Map<String, BaseInterface> {
+    private fun nameBaseInterfaces(): Map<String, BaseInterface> {
         val baseTypeStrings = LinkedHashSet<String>()
         for (cls in currentClasses.values) {
             var base = cls.baseClass?.toString()
@@ -1529,14 +1544,12 @@ class KotlinWriter(
             val pkg = baseCls.type.kotlinType.pkg
             val interfaceName = claimName(pkg, kotlinName + "Api")
             val interfaceFqType = if (pkg.isEmpty()) interfaceName else "$pkg.$interfaceName"
-            val methods = baseInterfaceMethods(baseCls)
             result[typeString] = BaseInterface(
                 baseClass = baseCls,
                 interfaceName = interfaceName,
                 interfaceFqType = interfaceFqType,
                 baseFqType = baseCls.type.kotlinType.fullyQualified,
-                pkg = pkg,
-                methods = methods
+                pkg = pkg
             )
         }
         return result
@@ -1571,11 +1584,31 @@ class KotlinWriter(
             methods += BaseInterfaceMethod(
                 name = overloadMethodName(baseCls, named),
                 params = params,
-                renderedReturn = ret,
+                renderedReturn =
+                    if (keepsElement(baseCls, method)) fqOf(method.returnType.kotlinType) else ret,
                 allocatesScope = allocatesByValueReturn(method.returnStyle, method.returnType)
             )
         }
         return methods
+    }
+
+    // True when [method] of [baseCls] and all its overrides are emitted as the index get of their
+    // class, which returns the same concrete element, not its interface.
+    private fun keepsElement(baseCls: ResolvedClass, method: ResolvedMethod): Boolean {
+        if (!isIndexGetMethod(baseCls, method)) return false
+        val signature = methodSignature(method)
+        return currentClasses.values
+            .filter { cls ->
+                generateSequence(cls) { c -> c.baseClass?.let { currentClasses["$it"] } }
+                    .any { it === baseCls }
+            }.all { cls ->
+                cls.children.filterIsInstance<ResolvedMethod>()
+                    .filter { methodSignature(it) == signature }
+                    .all {
+                        isIndexGetMethod(cls, it) &&
+                            fqOf(it.returnType.kotlinType) == fqOf(method.returnType.kotlinType)
+                    }
+            }
     }
 
     // Render a method-position Kotlin type as a plain FQ string for a base interface, or
@@ -1602,8 +1635,8 @@ class KotlinWriter(
     // position's nullability preserved (`root.Shape?` -> `root.ShapeApi?`); else null.
     private fun remapBaseToInterfaceFq(type: ResolvedKotlinType): String? {
         if (!type.isWrapper) return null
-        val bi = baseInterfaceByFqType[type.fullyQualified] ?: return null
-        return bi.interfaceFqType + if (type.isNullable) "?" else ""
+        val interfaceFqType = baseInterfaceByFqType[type.fullyQualified] ?: return null
+        return interfaceFqType + if (type.isNullable) "?" else ""
     }
 
     // The base interfaces [cls] implements: its own interface (when [cls] is itself a base)
@@ -1676,9 +1709,9 @@ class KotlinWriter(
     // remaining `isWrapper` so the `.ptr` boundary handling is unchanged; else null.
     private fun interfaceKotlinType(type: ResolvedKotlinType): ResolvedKotlinType? {
         if (!type.isWrapper) return null
-        val bi = baseInterfaceByFqType[type.fullyQualified] ?: return null
+        val interfaceFqType = baseInterfaceByFqType[type.fullyQualified] ?: return null
         return ResolvedKotlinType(
-            fullyQualified = bi.interfaceFqType,
+            fullyQualified = interfaceFqType,
             isWrapper = true,
             isNullable = type.isNullable
         )
@@ -1688,8 +1721,12 @@ class KotlinWriter(
     // per base class. The base's own binding and every derived binding implement it; the
     // interface is what lets a derived be passed/returned where the base is wanted, and a
     // virtual call through it vtable-dispatches to the real override at the C boundary.
+    // It extends the interface of the base's own base, as a covariant return needs (#508).
     private fun generateBaseInterfaces(outputDir: File) {
         for (bi in baseInterfaces.values) {
+            // Nearest first, after the base's own.
+            val inherited = baseInterfacesImplementedBy(bi.baseClass).drop(1)
+            val superType = inherited.firstOrNull()?.let { " : ${it.interfaceFqType}" }.orEmpty()
             val clsFile = sourceFile(outputDir, stemOf(bi.pkg, bi.interfaceName))
             clsFile.writeText(
                 buildString {
@@ -1703,15 +1740,19 @@ class KotlinWriter(
                     }
                     appendLine()
                     appendLine("// BEGIN KRAPPER GEN for base interface ${bi.interfaceName}")
-                    appendLine("interface ${declare(bi.pkg, bi.interfaceName)} {")
+                    appendLine("interface ${declare(bi.pkg, bi.interfaceName)}$superType {")
                     // The backing pointer: every implementor exposes it (as `override val
                     // ptr`), so a base-interface-typed value can reach the C boundary.
-                    appendLine("    val ptr: COpaquePointer")
+                    val ptrOverride = if (inherited.isEmpty()) "" else "override "
+                    appendLine("    ${ptrOverride}val ptr: COpaquePointer")
                     for (m in bi.methods) {
                         val params = m.params.joinToString(", ") { (n, t) -> "$n: $t" }
                         // Allocating method -> `context(scope: MemScope)`, matching the override.
                         val ctx = if (m.allocatesScope) "context(scope: MemScope) " else ""
-                        appendLine("    ${ctx}fun ${m.name}($params): ${m.renderedReturn}")
+                        val override = if (inherited.any { it.declares(m) }) "override " else ""
+                        appendLine(
+                            "    $ctx${override}fun ${m.name}($params): ${m.renderedReturn}"
+                        )
                     }
                     appendLine("}")
                     appendLine("// END KRAPPER GEN for base interface ${bi.interfaceName}")
