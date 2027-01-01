@@ -1816,6 +1816,16 @@ inline std::string specializationArgs(clang::ASTUnit *unit, clang::FunctionDecl 
            "template of its name as well or better, or cannot deduce the rest";
 }
 
+// #507 BRIDGE: whether the wrapper cannot write `new T()` for [record]: no default constructor of
+// it is usable and public. Clang is asked, which declares the implicit one, so ask only after the
+// walk. False for a template's pattern: only each of its specializations can tell.
+inline bool lacksDefaultConstructor(clang::ASTUnit *unit, clang::CXXRecordDecl *record) {
+    record = record->getDefinition();
+    if (!record || record->isDependentContext() || !unit || !unit->hasSema()) return false;
+    const auto *constructor = PostParseSema(unit).sema.LookupDefaultConstructor(record);
+    return !constructor || constructor->isDeleted() || constructor->getAccess() != clang::AS_public;
+}
+
 // The specialization's TEMPLATE name, qualified — the decl-side equivalent of
 // createForType(forTemplateBase=true)'s referencedDecl.fullyQualified (libclang's
 // clang_getTypeDeclaration resolves a TST to its ClassTemplateDecl and a resolved

@@ -73,6 +73,7 @@ import kppbridge.declLocation
 import kppbridge.defaultArgText
 import kppbridge.defaultArgType
 import kppbridge.instantiateSpecialization
+import kppbridge.lacksDefaultConstructor
 import kppbridge.partialParameters
 import kppbridge.partialPattern
 import kppbridge.postParseTemplateDepth
@@ -240,6 +241,11 @@ private class ModelBuilder(
     private val instantiatedMembers =
         mutableListOf<Triple<FunctionDecl, WrappedMethod, MutableMap<String, String>>>()
 
+    // #507: the classes that declare no constructor, and the specializations attached, to ask clang
+    // which it can default-construct.
+    private val constructorless = mutableListOf<Pair<CXXRecordDecl, ClassMetadata>>()
+    private val specialized = mutableListOf<PendingSpecialization>()
+
     // #483: the free functions declared outside their namespace, with their qualified names.
     private val outOfLine = mutableListOf<Pair<String, WrappedMethod>>()
 
@@ -292,6 +298,7 @@ private class ModelBuilder(
                 } else {
                     attachSpecialization(pending.type, pending.spec, pending.through.size)
                         .also { attached[key] = it }
+                        ?.also { specialized += pending }
                 }
                 pattern?.let { expand(pending, it) }
             }
@@ -300,8 +307,32 @@ private class ModelBuilder(
             for ((function, element, calls) in instantiatedMembers) {
                 calls[element.usr!!] = callOf(function, element)
             }
+            for ((record, metadata) in constructorless) {
+                metadata.hasDeletedDefaultConstructor = lacksDefaultConstructor(unit, record)
+            }
+            for ((type, spec) in specialized) markDefaultConstructor(type, spec)
         } finally {
             onSpecialization = null
+        }
+    }
+
+    // #507: record when clang cannot default-construct [spec]: a `T t` member or base deletes the
+    // constructor for some arguments only, even one the pattern declares `= default`.
+    private fun markDefaultConstructor(
+        type: WrappedTemplateType,
+        spec: ClassTemplateSpecializationDecl
+    ) {
+        val primary = spec.getSpecializedTemplate()
+            ?.let { templates[Decl(it.ptr).cppUsr()] } ?: return
+        val key = type.toString()
+        val specialization = primary.specializations[key]
+            ?: TemplateSpecialization(primary, type.templateArgs)
+        val pattern = specialization.pattern ?: return
+        val constructors = pattern.children.filterIsInstance<WrappedConstructor>()
+        val asked = constructors.any { it.args.isEmpty() } ||
+            (constructors.isEmpty() && !pattern.metadata.hasConstructor)
+        if (asked && lacksDefaultConstructor(unit, CXXRecordDecl(spec.ptr))) {
+            primary.specializations[key] = specialization.copy(hasDeletedDefaultConstructor = true)
         }
     }
 
@@ -923,13 +954,11 @@ private class ModelBuilder(
             if (decl.isImplicit()) continue
             addMember(decl, parent, metadata)
         }
-        // #10 GATE 2 (deleted default ctor): generalize the reference-field-only fact
-        // addField already records so the resolver's `_new` guard covers ALL deletion
-        // reasons, not just a reference member. The direct decl scan catches an already-
-        // materialized deleted default ctor (Module::Header family), the structural check
-        // the still-lazy implicit case (TargetInfo::GCCRegAlias const-array family). Runs
-        // AFTER the member loop so it sees the same decls addMember walked.
-        if (defaultCtorIsDeleted(record)) metadata.hasDeletedDefaultConstructor = true
+        // #507: a class that declares no constructor gets a `new`, if clang can default-construct
+        // it. Asked last, like how a call resolves.
+        if (!metadata.hasConstructor && parent.children.none { it is WrappedConstructor }) {
+            constructorless += record to metadata
+        }
         // #10 GATE 1 (value-equality): record whether this record has an accessible
         // `operator==` (member / public base / enclosing-namespace free function). The
         // consumer (Parsing.typedAs) drops a container `equals`/`operator==` whose
@@ -965,94 +994,6 @@ private class ModelBuilder(
                 }
             )
         }
-    }
-
-    // #10 GATE 2 predicate — is [record]'s DEFAULT constructor deleted? Two-step hybrid
-    // (`hasDefaultConstructor()` is useless: it returns true even for an implicitly-deleted
-    // default ctor, and clang 22 has no `defaultedDefaultConstructorIsDeleted()`):
-    //  1. DIRECT — a materialized `CXXConstructorDecl` that isDefaultConstructor() AND
-    //     isDeleted() (clang already built the decl because it was odr-used in the parse);
-    //  2. STRUCTURAL — when the implicit default ctor is still lazy
-    //     (needsImplicitDefaultConstructor), apply `[class.default.ctor]` deletion rules
-    //     over bases + non-in-class-initialized fields.
-    // Keep-on-doubt: returns true ONLY on a positive proof of deletion; every ambiguous
-    // case leaves the existing behaviour (a false KEEP is at worst an unchanged error, a
-    // false DROP would lose a valid `_new`).
-    private fun defaultCtorIsDeleted(record: CXXRecordDecl): Boolean {
-        for (decl in record.asDeclContext().declList()) {
-            val ctor = decl.asCXXConstructorDecl() ?: continue
-            if (ctor.isDefaultConstructor() &&
-                ctor.asFunctionDecl().isDeleted()
-            ) {
-                return true
-            }
-        }
-        // Only reach the structural rules when the implicit default ctor hasn't been
-        // materialized (otherwise the direct scan above is authoritative). If a usable
-        // default ctor decl exists, needsImplicitDefaultConstructor() is false and we
-        // correctly keep the `_new`.
-        if (!record.needsImplicitDefaultConstructor()) return false
-        return structuralDefaultCtorDeleted(record)
-    }
-
-    // `[class.default.ctor]` structural deletion over the AST: the implicit default ctor is
-    // deleted if any base or non-in-class-initialized field can't be default-constructed —
-    // a record base/field whose OWN default ctor is unusable (recurse), a reference field,
-    // or a const-qualified field. Recursion is depth-bounded by [seen] (a self-referential
-    // record type can't complete-construct anyway). Anything not positively proven deleting
-    // is treated as constructible (keep-on-doubt).
-    private fun structuralDefaultCtorDeleted(
-        record: CXXRecordDecl,
-        seen: MutableSet<String> = mutableSetOf()
-    ): Boolean = with(memScope) {
-        if (!seen.add(record.asNamedDecl().getNameAsString().orEmpty().ifEmpty { return false })) {
-            return false
-        }
-        for (base in record.baseList()) {
-            if (baseOrFieldTypeDeletesDefaultCtor(base.getType(), seen)) return true
-        }
-        for (decl in record.asDeclContext().declList()) {
-            val field = decl.asFieldDecl() ?: continue
-            // A field with an in-class initializer (`int n = 0;`) is default-initialized by
-            // that initializer, so it never deletes the default ctor.
-            if (field.hasInClassInitializer()) continue
-            if (baseOrFieldTypeDeletesDefaultCtor(field.getType(), seen)) return true
-        }
-        false
-    }
-
-    // Whether a base/field of [type] makes the enclosing class's implicit default ctor
-    // deleted: a reference member (must be initialized), a const-qualified member (a const
-    // scalar/array/pointer has no default initializer), or a record member whose own
-    // default ctor is deleted (recurse). A non-const scalar/pointer/enum default-initializes
-    // fine and does not delete.
-    private fun baseOrFieldTypeDeletesDefaultCtor(
-        type: QualType,
-        seen: MutableSet<String>
-    ): Boolean = with(memScope) {
-        val ty = type.typePtr() ?: return false
-        if (ty.isReferenceType()) return true
-        if (type.isConstQualified()) return true
-        val nested = ty.asRecord() ?: return false
-        // Only a DEFINED record can be introspected; reach the definition when the leaf
-        // itself is a forward declaration, and leave a never-defined record as
-        // constructible (keep-on-doubt).
-        val defn = nested.definitionOrNull() ?: return false
-        defaultCtorIsDeletedForNested(defn, seen)
-    }
-
-    // The nested-record arm of the structural recursion: a direct deleted default-ctor decl
-    // OR (when still lazy) the structural rules again.
-    private fun defaultCtorIsDeletedForNested(
-        record: CXXRecordDecl,
-        seen: MutableSet<String>
-    ): Boolean {
-        for (decl in record.asDeclContext().declList()) {
-            val ctor = decl.asCXXConstructorDecl() ?: continue
-            if (ctor.isDefaultConstructor() && ctor.asFunctionDecl().isDeleted()) return true
-        }
-        if (!record.needsImplicitDefaultConstructor()) return false
-        return structuralDefaultCtorDeleted(record, seen)
     }
 
     // #10 GATE 1 predicate — does [record] have an accessible `operator==` usable for value
@@ -1223,14 +1164,10 @@ private class ModelBuilder(
         val name = field.asNamedDecl().getNameAsString()?.takeIf { it.isNotBlank() } ?: return
         val type = with(memScope) { buildWrappedType(field.getType()) }
         // A public REFERENCE or CONST member implicitly deletes the enclosing class's
-        // copy assignment, and a reference member also deletes the implicit default
-        // constructor — recorded structurally because the implicit special members are
+        // copy assignment — recorded structurally because the implicit special members are
         // never emitted as decls (ModelFactories' FieldDecl branch, T-skip residuals).
         if (type.isReference || type.isConst) {
             metadata.hasDeletedCopyAssignment = true
-        }
-        if (type.isReference) {
-            metadata.hasDeletedDefaultConstructor = true
         }
         parent.addChild(WrappedField(name, type).locatedAt(decl))
     }
