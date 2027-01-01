@@ -180,4 +180,88 @@ class BaseInterfaceTypesTest {
             "fun use(c: CApi, c2: C2): ElApi? = c.get(0uL) ?: c2.get(0uL)"
         )
     }
+
+    @Test
+    fun a_facade_index_get_names_the_interface_when_one_instantiation_is_no_container() {
+        // `V<double>` has no `size`, so its `get` returns `ElApi?`.
+        compile(
+            "struct El { int i; virtual ~El() {} };\n" +
+                "struct El2 : El {};\n" +
+                "template<class T> struct V { T v; int size() const { return 0; }\n" +
+                "  El *get(int i) { return 0; } };\n" +
+                "template<> struct V<double> { double v; El *get(int i) { return 0; } };\n" +
+                "struct U { V<int> *a; V<double> *b; };",
+            "fun <T> use(v: V<T>): ElApi? = v.get(0)"
+        )
+    }
+
+    @Test
+    fun an_index_get_overridden_by_a_covariant_one_names_the_interface() {
+        // Both are index gets, but the class `El2` is no subtype of the class `El`.
+        compile(
+            "struct El { int i; virtual ~El() {} };\n" +
+                "struct El2 : El { int j; };\n" +
+                "struct C { virtual unsigned long size() const { return 0; }\n" +
+                "  virtual El *get(unsigned long i) { return 0; } virtual ~C() {} };\n" +
+                "struct C2 : C { unsigned long size() const override { return 0; }\n" +
+                "  El2 *get(unsigned long i) override { return 0; } };\n" +
+                "struct C3 : C2 {};",
+            "fun use(c: CApi, c2: C2Api, c3: C3): Int {\n" +
+                "    val el: ElApi? = c.get(0uL)\n" +
+                "    return if (el == null) c2.get(0uL)!!.j else c3.get(0uL)!!.j\n" +
+                "}"
+        )
+    }
+
+    @Test
+    fun each_of_three_interfaces_extends_the_nearest() {
+        val out = compile(
+            "struct A { virtual A *me() { return this; } virtual ~A() {} };\n" +
+                "struct B : A { B *me() override { return this; } };\n" +
+                "struct C : B { C *me() override { return this; } };\n" +
+                "struct D : C { D *me() override { return this; } };",
+            "fun use(c: CApi, d: D): D? {\n" +
+                "    val b: BApi = c\n" +
+                "    val viaB: BApi? = b.me()\n" +
+                "    val viaC: CApi? = c.me()\n" +
+                "    return if (viaB == viaC) null else d.me()\n" +
+                "}"
+        )
+        out.assertIn("root_D.kt", "D_me(ptr)")
+    }
+
+    @Test
+    fun a_diamond_extends_its_first_side() {
+        val out = compile(
+            "struct T { virtual T *me(T *o) { return o; } virtual ~T() {} };\n" +
+                "struct L : virtual T { L *me(T *o) override { return this; } };\n" +
+                "struct M : virtual T { M *me(T *o) override { return this; } };\n" +
+                "struct N : L, M { N *me(T *o) override { return this; } };\n" +
+                "struct N2 : N { N2 *me(T *o) override { return this; } };",
+            "fun use(t: TApi, n: NApi, m: M, n2: N2): N2? {\n" +
+                "    val l: LApi = n\n" +
+                "    val viaL: LApi? = l.me(m.me(t))\n" +
+                "    return n2.me(viaL)\n" +
+                "}"
+        )
+        out.assertIn("root_N2.kt", "N2_me(ptr")
+    }
+
+    @Test
+    fun a_class_with_two_bound_bases_extends_the_first() {
+        val out = compile(
+            "struct T { virtual T *me(T *o) { return o; } virtual ~T() {} };\n" +
+                "struct Q { virtual Q *q(Q *o) { return o; } virtual ~Q() {} };\n" +
+                "struct Q1 : Q {};\n" +
+                "struct R : T, Q { R *me(T *o) override { return this; }\n" +
+                "  Q *q(Q *o) override { return o; } };\n" +
+                "struct R1 : R {};",
+            "fun use(t: TApi, r: RApi, r1: R1, q1: Q1): RApi? {\n" +
+                "    val up: TApi = r\n" +
+                "    val viaQ: QApi? = r.q(r1.asQ()) ?: r1.q(q1)\n" +
+                "    return if (viaQ == null) r.me(up.me(t)) else r1.me(r)\n" +
+                "}"
+        )
+        out.assertIn("root_R1.kt", "R_me(ptr", "R_q(ptr")
+    }
 }
