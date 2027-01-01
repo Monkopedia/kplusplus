@@ -334,6 +334,11 @@ private fun WrappedClass.modifyMethodsIfNeeded(baseClasses: List<WrappedClass>) 
     if (!metadata.hasConstructor && children.any { it is WrappedConstructor }) {
         metadata.hasConstructor = true
     }
+    // #507: one a template declares `= default` is deleted for some arguments only.
+    if (metadata.hasDeletedDefaultConstructor) {
+        children.filterIsInstance<WrappedConstructor>().filter { it.args.isEmpty() }
+            .forEach(::removeChild)
+    }
     if (!metadata.hasDefaultConstructor) {
         metadata.hasDefaultConstructor =
             children.any { (it as? WrappedConstructor)?.isDefaultConstructor == true }

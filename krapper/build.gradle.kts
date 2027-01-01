@@ -314,6 +314,9 @@ kplusplus {
         // #487: a function template specialization's arguments, spelled for the wrapper's call
         // (TemplateArgument's value kinds and Sema's overload resolution are unbound).
         "kppbridge::specializationArgs",
+        // #507: whether clang can default-construct a class (Sema's constructor lookup is
+        // unbound).
+        "kppbridge::lacksDefaultConstructor",
         // #332: the partial specialization clang instantiated a specialization from, and its
         // own parameters (ClassTemplatePartialSpecializationDecl is unbound).
         "kppbridge::partialPattern",
