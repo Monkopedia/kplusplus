@@ -103,12 +103,14 @@ class WrappedTemplate(val name: String) : WrappedElement() {
  * parameters, with the [args] clang deduced for them). A null [pattern] is a specialization
  * clang could not instantiate (#341): it has no members to bind, so it does not resolve.
  * [calls] (#497) is how it calls the [pattern]'s member function template specializations
- * ([WrappedMethod.calledBy]), by their usr.
+ * ([WrappedMethod.calledBy]), by their usr. [hasDeletedDefaultConstructor] (#507) is
+ * [ClassMetadata.hasDeletedDefaultConstructor] for these arguments; the [pattern]'s cannot tell.
  */
 data class TemplateSpecialization(
     val pattern: WrappedTemplate?,
     val args: List<WrappedType>,
-    val calls: Map<String, String> = emptyMap()
+    val calls: Map<String, String> = emptyMap(),
+    val hasDeletedDefaultConstructor: Boolean = false
 )
 
 // [isPack]: a parameter pack (`class... Ts`), which a pack expansion repeats per element (#423).

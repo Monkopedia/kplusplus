@@ -631,7 +631,13 @@ class ParsedResolver(val tu: WrappedTU) : Resolver {
                 val specialization = template.specializations[key]
                     ?: return template.typedAs(type, context)
                 specialization.pattern
-                    ?.typedAs(type, context, specialization.args, specialization.calls)
+                    ?.typedAs(
+                        type,
+                        context,
+                        specialization.args,
+                        specialization.calls,
+                        specialization.hasDeletedDefaultConstructor
+                    )
             }
 
             is WrappedTemplateRef -> {
@@ -681,13 +687,14 @@ suspend fun parseHeader(headerPath: String, std: String): Resolver {
  * Materialize [templateSpec] from this template pattern, substituting [args] for its type
  * parameters in order: the specialization's own arguments for the primary pattern, or those
  * clang deduced for a partial specialization's pattern (#332). [calls] is its
- * [TemplateSpecialization.calls].
+ * [TemplateSpecialization.calls], and [hasDeletedDefaultConstructor] its own.
  */
 suspend fun WrappedTemplate.typedAs(
     templateSpec: WrappedTemplateType,
     baseContext: ResolveContext,
     args: List<WrappedType> = templateSpec.templateArgs,
-    calls: Map<String, String> = emptyMap()
+    calls: Map<String, String> = emptyMap(),
+    hasDeletedDefaultConstructor: Boolean = false
 ): Pair<ResolvedClass, WrappedClass>? {
     val fullyQualified = templateSpec.baseType.toString()
     val templates =
@@ -756,6 +763,7 @@ suspend fun WrappedTemplate.typedAs(
     // The instantiation has no declaration of its own; it is reported at its pattern's (#255).
     outputClass.sourceLocation = sourceLocation
     outputClass.metadata = metadata.copy()
+    if (hasDeletedDefaultConstructor) outputClass.metadata.hasDeletedDefaultConstructor = true
     outputClass.parent = parent
     outputClass.addAllChildren(
         children.flatMap {

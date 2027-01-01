@@ -48,13 +48,10 @@ data class ClassMetadata(
     // Same idea for copy ASSIGNMENT (`operator=`): when it's deleted/inaccessible the
     // generated field setter's `field = *value` won't compile, so the setter is dropped.
     var hasDeletedCopyAssignment: Boolean = false,
-    // Set when this class can't be DEFAULT-constructed because its default constructor is
-    // deleted — either a materialized default ctor decl is `isDeleted()`, or the structural
-    // `[class.default.ctor]` check fires (a base/field with no usable default ctor, a
-    // reference field, or a const-qualified field). krapper must NOT synthesize a
-    // default-construct path (`new T()`) for such a class — that would emit a call to the
-    // implicitly-deleted default ctor (#10 gate 2; the reference-field case is the original
-    // T-skip residual, e.g. FunctionEffectSet::Conflict).
+    // Set when clang cannot default-construct this class from outside it (#10 gate 2, #507): its
+    // default constructor is deleted or not public, or it has none. krapper must NOT synthesize
+    // `new T()` for it. Only asked of a class that declares no constructor it binds, or of a
+    // specialization whose pattern declares a default one.
     var hasDeletedDefaultConstructor: Boolean = false,
     // Set when this class (a RECORD) has an accessible `operator==` reachable for value
     // comparison — as a member, an inherited member on a public base, or a free function in
