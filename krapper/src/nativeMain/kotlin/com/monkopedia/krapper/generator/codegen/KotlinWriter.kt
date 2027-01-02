@@ -167,6 +167,10 @@ class KotlinWriter(
     // interface. Derived from baseInterfaces; built once in generate().
     private var baseInterfaceByFqType = mapOf<String, String>()
 
+    // Interface FQ name ("root.ShapeApi") -> the property holding the base's own address, which
+    // an argument of that type is passed by (#520).
+    private var basePtrByInterface = mapOf<String, String>()
+
     // C++ template base ("Box") -> its facade, carrying the Kotlin name the facade declares.
     // Built once in generate(), claiming each name; see claimName.
     private var templateFacades = mapOf<String, TemplateFacade>()
@@ -231,6 +235,7 @@ class KotlinWriter(
         baseInterfaces = nameBaseInterfaces()
         baseInterfaceByFqType =
             baseInterfaces.values.associate { it.baseFqType to it.interfaceFqType }
+        basePtrByInterface = baseInterfaces.values.associate { it.interfaceFqType to it.ptrName }
         baseInterfaces = baseInterfaces.mapValues { (_, bi) ->
             bi.copy(methods = baseInterfaceMethods(bi.baseClass))
         }
@@ -596,6 +601,7 @@ class KotlinWriter(
             if (implementedInterfaces.isNotEmpty()) override(property(ptr)) else property(ptr)
         val superType = superTypes.ifEmpty { null }?.let { Raw(it.joinToString(", ")) }
         cls(named(type), listOf(ptrProp), superType) {
+            generateBasePointer(cls)
             handleSuperClassesRecursive(cls, specializations = false)
             handleChildren()
             // #497: last, so that a specialization's name is the one that gives way, as C++
@@ -682,15 +688,36 @@ class KotlinWriter(
         }
     }
 
-    // Uniform offset-correct upcast methods (IH-multi-inherit). For every (transitive)
-    // public, non-virtual base B of D, emit
+    /**
+     * `override val ptr_as_B get() = D_as_B(ptr)!!` for the nearest base B of [cls], from which
+     * B's interface derives the addresses of its own bases (#520). A class that is a base itself
+     * has the same from its own interface. Each address is computed per use, as that of a virtual
+     * base is read from the object, which a `_Holder` has yet to construct.
+     */
+    private fun KotlinCodeBuilder.generateBasePointer(cls: ResolvedClass) {
+        val implemented = baseInterfacesImplementedBy(cls)
+        val isBase = cls.type.toString() in baseInterfaces
+        val overridden = if (isBase) null else implemented.firstOrNull()
+        // No member may take the name of an inherited one.
+        (implemented - setOfNotNull(overridden)).forEach { scope.allocateName(it.ptrName) }
+        if (overridden == null) return
+        val helper = CastTarget(cls, overridden.baseClass).cHelperName
+        +override(
+            property(define(overridden.ptrName, fullyQualifiedType(C_OPAQUE_POINTER))) {
+                getter = getter {
+                    +Return(asserting(Call(extensionMethod(pkg, helper), ptr)))
+                }
+            }
+        )
+    }
+
+    // Uniform offset-correct upcast methods (IH-multi-inherit). For every upcast target B of D
+    // (see castTargetsFor), emit
     //   fun asB(): B = B(D_as_B(ptr))
     // returning a NON-owning wrapper over the same object viewed as its base subobject.
     // The `D_as_B` C helper does `static_cast<B*>(reinterpret_cast<D*>(p))`, which applies
-    // B's (possibly non-zero) subobject offset — correct for a 2nd base and for a single
-    // base pushed off offset 0 by a vtable-adding derived, where the implicit interface
-    // upcast's plain reinterpret_cast would read garbage. Complements (does not replace)
-    // the offset-0 interface-per-base upcast in handleSuperClassesRecursive.
+    // B's (possibly non-zero) subobject offset. Complements the implicit interface-per-base
+    // upcast, which reaches the first base and its own first bases only.
     private fun KotlinCodeBuilder.generateCastMethods(cls: ResolvedClass) {
         val existingNames = memberMethodNames(cls)
         for (target in castTargetsFor(cls) { currentClasses[it] }) {
@@ -760,8 +787,8 @@ class KotlinWriter(
 
     // Single (one-base) public-inheritance flattening (decision A): re-emit a derived
     // class's inherited public methods + fields onto its binding so `derived.move(...)`
-    // / base fields work with no downcast (derived IS-A base at offset 0, so the base
-    // member's wrapper runs on the derived `ptr` unchanged). Naming details — bare name
+    // / base fields work with no upcast: the base member's wrapper runs on the base's own
+    // address, `ptr_as_<Base>` (#520). Naming details — bare name
     // owned by the base-most decl, virtual overrides emitted once, non-virtual shadows
     // class-prefixed — are inline below and in `shadowsInheritedNonVirtual`. See the
     // matrix "Inheritance & virtual dispatch" section. Emits only the member function template
@@ -783,6 +810,7 @@ class KotlinWriter(
         // `f<int>()` and `f<char>()` are not one method.
         val claimedSignatures = mutableSetOf<String>()
         while (true) {
+            val receiver = Raw(baseInterfaces.getValue(superClass.type.toString()).ptrName)
             instanceMethods(superClass, specializations).forEach { method ->
                 val sig = methodSignature(method)
                 if (!claimedSignatures.add(sig + method.templateArguments)) return@forEach
@@ -793,7 +821,7 @@ class KotlinWriter(
                 }
                 if (overridden) return@forEach
                 try {
-                    onGenerate(superClass, method)
+                    onGenerate(superClass, method, null, null, receiver)
                 } catch (t: Throwable) {
                     codeGenerationPolicy.onGenerateMethodFailed(cls, method, t)
                 }
@@ -801,7 +829,7 @@ class KotlinWriter(
             if (!specializations) {
                 for (field in superClass.children.filterIsInstance<ResolvedField>()) {
                     try {
-                        onGenerate(superClass, field)
+                        generateField(field, receiver)
                     } catch (t: Throwable) {
                         codeGenerationPolicy.onGenerateFieldFailed(cls, field, t)
                     }
@@ -1475,8 +1503,8 @@ class KotlinWriter(
 
     /**
      * The generated `interface <Name>Api` for a class used as a base in single public
-     * inheritance. It carries the base's `ptr` (so a base-typed value can reach the C
-     * boundary) plus its virtual instance-method surface; the base's own binding and
+     * inheritance. It carries the object's `ptr` and the base's own address in it, [ptrName] (so
+     * a base-typed value can reach the C boundary), plus its virtual instance-method surface; the base's own binding and
      * every derived binding implement it. [methods] are the virtual methods that go on
      * the interface (by their EMITTED Kotlin name, so a concrete method matches by
      * name + user-arg count and is emitted with `override`).
@@ -1496,6 +1524,9 @@ class KotlinWriter(
         val pkg: String,
         val methods: List<BaseInterfaceMethod> = emptyList()
     ) {
+        // From the C++ name, as the interfaces of one chain may share a Kotlin one.
+        val ptrName = "ptr_as_${baseClass.type.toString().cleanupName()}"
+
         // Whether [method], of an interface extending this one, overrides a method of this one.
         fun declares(method: BaseInterfaceMethod): Boolean = methods.any {
             it.name == method.name &&
@@ -1706,7 +1737,7 @@ class KotlinWriter(
 
     // If [type] is a wrapper naming a base class, a ResolvedKotlinType that RENDERS as the
     // base's interface (same package, name `<Base>Api`, nullability preserved) while
-    // remaining `isWrapper` so the `.ptr` boundary handling is unchanged; else null.
+    // remaining `isWrapper` so it crosses the boundary as a pointer; else null.
     private fun interfaceKotlinType(type: ResolvedKotlinType): ResolvedKotlinType? {
         if (!type.isWrapper) return null
         val interfaceFqType = baseInterfaceByFqType[type.fullyQualified] ?: return null
@@ -1717,7 +1748,7 @@ class KotlinWriter(
         )
     }
 
-    // Emit one `interface <Name>Api { val ptr: COpaquePointer; <virtual methods> }` file
+    // Emit one `interface <Name>Api { val ptr; val ptr_as_<Name>; <virtual methods> }` file
     // per base class. The base's own binding and every derived binding implement it; the
     // interface is what lets a derived be passed/returned where the base is wanted, and a
     // virtual call through it vtable-dispatches to the real override at the C boundary.
@@ -1726,7 +1757,9 @@ class KotlinWriter(
         for (bi in baseInterfaces.values) {
             // Nearest first, after the base's own.
             val inherited = baseInterfacesImplementedBy(bi.baseClass).drop(1)
-            val superType = inherited.firstOrNull()?.let { " : ${it.interfaceFqType}" }.orEmpty()
+            val parent = inherited.firstOrNull()
+            val superType = parent?.let { " : ${it.interfaceFqType}" }.orEmpty()
+            val upcast = parent?.let { CastTarget(bi.baseClass, it.baseClass).cHelperName }
             val clsFile = sourceFile(outputDir, stemOf(bi.pkg, bi.interfaceName))
             clsFile.writeText(
                 buildString {
@@ -1738,13 +1771,24 @@ class KotlinWriter(
                     if (bi.methods.any { it.allocatesScope }) {
                         appendLine("import kotlinx.cinterop.MemScope")
                     }
+                    if (upcast != null && pkg.isNotEmpty()) appendLine("import $pkg.$upcast")
                     appendLine()
                     appendLine("// BEGIN KRAPPER GEN for base interface ${bi.interfaceName}")
                     appendLine("interface ${declare(bi.pkg, bi.interfaceName)}$superType {")
-                    // The backing pointer: every implementor exposes it (as `override val
-                    // ptr`), so a base-interface-typed value can reach the C boundary.
+                    // The object's own address: every implementor exposes it (as `override val
+                    // ptr`), and it is what identifies and deletes the object.
                     val ptrOverride = if (inherited.isEmpty()) "" else "override "
                     appendLine("    ${ptrOverride}val ptr: COpaquePointer")
+                    // The address of the base in it, which reaches the C boundary (#520): `ptr`
+                    // in the base's own binding, overridden by each derived class. The parent's
+                    // is one cast further, so each step casts to a direct base.
+                    appendLine("    val ${bi.ptrName}: COpaquePointer get() = ptr")
+                    if (parent != null) {
+                        appendLine(
+                            "    override val ${parent.ptrName}: COpaquePointer " +
+                                "get() = $upcast(${bi.ptrName})!!"
+                        )
+                    }
                     for (m in bi.methods) {
                         val params = m.params.joinToString(", ") { (n, t) -> "$n: $t" }
                         // Allocating method -> `context(scope: MemScope)`, matching the override.
@@ -1820,7 +1864,7 @@ class KotlinWriter(
                 retType = type(remapReturnType(method.returnType))
                 defineArgsAndBody(
                     // Base-typed params upcast to the base interface (the upcast enabler):
-                    // the body forwards `arg.ptr`, which the interface also exposes.
+                    // the body forwards the base's address, which the interface exposes.
                     userArgs = method.args.map { remapArgType(it) },
                     startArgs = emptyList(),
                     returnStyle = method.returnStyle,
@@ -1835,7 +1879,8 @@ class KotlinWriter(
         cls: ResolvedClass,
         method: ResolvedMethod,
         size: LocalVar?,
-        align: LocalVar?
+        align: LocalVar?,
+        receiver: Symbol = ptr
     ) {
         val uniqueCName =
             extensionMethod(pkg, method.uniqueCName ?: error("Unnamed method $method"))
@@ -1858,7 +1903,7 @@ class KotlinWriter(
             STATIC_OP -> {
                 val operator = method.operator
                 if (operator != null) {
-                    generateOperator(operator, cls, method)
+                    generateOperator(operator, cls, method, receiver)
                 } else {
                     val named = fixNaming(method)
                     // A `get`/`at`-keyed index container's index-get returns a container
@@ -1878,6 +1923,7 @@ class KotlinWriter(
                             named,
                             uniqueCName,
                             methodName = overloadMethodName(cls, named),
+                            startArgs = listOf(receiver),
                             keepConcreteElement = keepConcreteElement,
                             forceScopeContext = forceScopeContext
                         )
@@ -2616,7 +2662,8 @@ class KotlinWriter(
     private fun KotlinCodeBuilder.generateOperator(
         operator: ResolvedOperator,
         cls: ResolvedClass,
-        method: ResolvedMethod
+        method: ResolvedMethod,
+        receiver: Symbol
     ) {
         // C++ operator== maps to Kotlin equality. A DEFAULTED `==` (C++20 `= default`) is
         // guaranteed memberwise over ALL members, so it becomes an idiomatic `equals`
@@ -2628,9 +2675,9 @@ class KotlinWriter(
         // `hashCode` override is emitted alongside in onGenerateMethods either way.
         if (operator == ResolvedOperator.EQ) {
             if (method.isDefaulted) {
-                generateEquals(cls, method)
+                generateEquals(cls, method, receiver)
             } else {
-                generateValueEquals(cls, method)
+                generateValueEquals(cls, method, receiver)
             }
             return
         }
@@ -2639,14 +2686,14 @@ class KotlinWriter(
         // swapped operands) rather than an `infix fun lt`, so `a < b`, `a > b`,
         // `compareTo`, and `sorted()` all work.
         if (operator == ResolvedOperator.LT) {
-            generateCompareTo(cls, method)
+            generateCompareTo(cls, method, receiver)
             return
         }
         // A C++ conversion operator (`operator double`, `operator bool`, ...) becomes
         // an idiomatic Kotlin `toDouble()`/`toBoolean()`/... named after the (scalar)
         // destination type rather than a symbolic operator.
         if (operator == ResolvedOperator.CONVERSION) {
-            generateConversion(method)
+            generateConversion(method, receiver)
             return
         }
         when (val kotlinType = operator.kotlinOperatorType) {
@@ -2663,7 +2710,8 @@ class KotlinWriter(
                     generateBasicMethod(
                         method,
                         extensionMethod(pkg, method.uniqueCName!!),
-                        kotlinType.name
+                        kotlinType.name,
+                        startArgs = listOf(receiver)
                     )
                 }
                 inline {
@@ -2677,7 +2725,8 @@ class KotlinWriter(
                         generateBasicMethod(
                             method,
                             extensionMethod(pkg, method.uniqueCName!!),
-                            kotlinType.name
+                            kotlinType.name,
+                            startArgs = listOf(receiver)
                         )
                     }
                 }
@@ -2689,7 +2738,7 @@ class KotlinWriter(
                         method.copy(args = emptyList()),
                         extensionMethod(pkg, method.uniqueCName!!),
                         kotlinType.name,
-                        startArgs = listOf(ptr, Raw("0"))
+                        startArgs = listOf(receiver, Raw("0"))
                     )
                 }
             }
@@ -2699,7 +2748,8 @@ class KotlinWriter(
                     generateBasicMethod(
                         method,
                         extensionMethod(pkg, method.uniqueCName!!),
-                        kotlinType.name
+                        kotlinType.name,
+                        startArgs = listOf(receiver)
                     )
                 }
             }
@@ -2710,12 +2760,13 @@ class KotlinWriter(
     // names the method: `operator double` → `toDouble`, `operator bool` →
     // `toBoolean`). The destination is a primitive scalar, so the C wrapper returns
     // it by value and this is just a plain forwarding method named after the type.
-    private fun KotlinCodeBuilder.generateConversion(method: ResolvedMethod) {
+    private fun KotlinCodeBuilder.generateConversion(method: ResolvedMethod, receiver: Symbol) {
         inline {
             generateBasicMethod(
                 method,
                 extensionMethod(pkg, method.uniqueCName!!),
-                "to" + method.returnType.kotlinType.name
+                "to" + method.returnType.kotlinType.name,
+                startArgs = listOf(receiver)
             )
         }
     }
@@ -2726,7 +2777,11 @@ class KotlinWriter(
     // defaulted `==` is memberwise over ALL members (so the paired field-fold hashCode
     // agrees). Using the extensionMethod Call (rather than a Raw) keeps the C symbol's
     // import wired up.
-    private fun KotlinCodeBuilder.generateEquals(cls: ResolvedClass, method: ResolvedMethod) {
+    private fun KotlinCodeBuilder.generateEquals(
+        cls: ResolvedClass,
+        method: ResolvedMethod,
+        receiver: Symbol
+    ) {
         val typeName = cls.type.kotlinType.plainName
         override {
             function {
@@ -2739,7 +2794,7 @@ class KotlinWriter(
                             Raw("other is $typeName && "),
                             Call(
                                 extensionMethod(pkg, method.uniqueCName!!),
-                                ptr,
+                                receiver,
                                 Raw("(other as $typeName).ptr")
                             )
                         )
@@ -2756,7 +2811,11 @@ class KotlinWriter(
     //    onGenerateMethods with a `ptr.hashCode()` hashCode — always contract-sound), and
     //  * the C++ comparison stays reachable as `valueEquals(other): Boolean`, delegating
     //    to the same `_op_eq` C wrapper the delegating `equals` would have used.
-    private fun KotlinCodeBuilder.generateValueEquals(cls: ResolvedClass, method: ResolvedMethod) {
+    private fun KotlinCodeBuilder.generateValueEquals(
+        cls: ResolvedClass,
+        method: ResolvedMethod,
+        receiver: Symbol
+    ) {
         val typeName = cls.type.kotlinType.plainName
         override {
             function {
@@ -2764,7 +2823,13 @@ class KotlinWriter(
                 retType = type(ResolvedKotlinType("kotlin.Boolean", false))
                 define("other", nullable(fullyQualifiedType("kotlin.Any")))
                 body {
-                    +Return(Raw("other is $typeName && ptr == (other as $typeName).ptr"))
+                    +Return(
+                        Concat(
+                            Raw("other is $typeName && "),
+                            receiver,
+                            Raw(" == (other as $typeName).ptr")
+                        )
+                    )
                 }
             }
         }
@@ -2776,7 +2841,7 @@ class KotlinWriter(
                 +Return(
                     Call(
                         extensionMethod(pkg, method.uniqueCName!!),
-                        ptr,
+                        receiver,
                         Raw("other.ptr")
                     )
                 )
@@ -2789,7 +2854,11 @@ class KotlinWriter(
     // call the generated `_op_lt` C function twice over the backing pointers with
     // swapped operands — `this < other` → -1, else `other < this` → 1, else equal → 0.
     // Using the extensionMethod Call (rather than a Raw) keeps the C symbol imported.
-    private fun KotlinCodeBuilder.generateCompareTo(cls: ResolvedClass, method: ResolvedMethod) {
+    private fun KotlinCodeBuilder.generateCompareTo(
+        cls: ResolvedClass,
+        method: ResolvedMethod,
+        receiver: Symbol
+    ) {
         override {
             operator {
                 function {
@@ -2802,14 +2871,14 @@ class KotlinWriter(
                                 Raw("if ("),
                                 Call(
                                     extensionMethod(pkg, method.uniqueCName!!),
-                                    ptr,
+                                    receiver,
                                     Raw("other.ptr")
                                 ),
                                 Raw(") -1 else if ("),
                                 Call(
                                     extensionMethod(pkg, method.uniqueCName!!),
                                     Raw("other.ptr"),
-                                    ptr
+                                    receiver
                                 ),
                                 Raw(") 1 else 0")
                             )
@@ -3004,16 +3073,22 @@ class KotlinWriter(
             // the underlying integer, so pass `<arg>.value`.
             v.reference dot Raw("value")
         } else if (type != null && type.isWrapper) {
+            // An argument typed as a base's interface is passed by the base's own address.
+            val address = basePtrByInterface[type.fullyQualified]?.let(::Raw) ?: ptr
             if (type.toString().endsWith("?")) {
-                v.reference qdot ptr
+                v.reference qdot address
             } else {
-                v.reference dot ptr
+                v.reference dot address
             }
         } else {
             v.reference
         }
 
     override fun KotlinCodeBuilder.onGenerate(cls: ResolvedClass, field: ResolvedField) {
+        generateField(field, ptr)
+    }
+
+    private fun KotlinCodeBuilder.generateField(field: ResolvedField, receiver: Symbol) {
         // A field whose getter ALLOCATES a by-value wrapper (ARG_CAST via `_Emplace`) can't
         // be a Kotlin PROPERTY: a property accessor cannot carry a `context(scope: MemScope)`,
         // so there is no ambient scope to allocate the return slot on. Emit such an accessor
@@ -3021,14 +3096,14 @@ class KotlinWriter(
         // and the setter, if any, as a plain `fun name(value)`), keeping the allocation on the
         // ambient scope per the MemScope→context-param rule.
         if (allocatesByValueReturn(field.getter.returnStyle, field.getter.returnType)) {
-            generateByValueFieldAccessors(field)
+            generateByValueFieldAccessors(field, receiver)
             return
         }
         +property(define(field.name, field.kotlinType)) {
             getter = inline(
                 getter {
                     generateMethodBody(
-                        listOf(ptr),
+                        listOf(receiver),
                         field.getter.returnStyle,
                         field.getter.returnType,
                         extensionMethod(pkg, field.getter.uniqueCName!!)
@@ -3040,7 +3115,7 @@ class KotlinWriter(
                     setter { value ->
                         +Call(
                             extensionMethod(pkg, field.setter.uniqueCName!!),
-                            ptr,
+                            receiver,
                             reference(field.kotlinType, value)
                         )
                     }
@@ -3052,7 +3127,10 @@ class KotlinWriter(
     // Function-form accessors for a by-value-wrapper field (see onGenerate(cls, field)): the
     // getter allocates via `_Emplace`, so it is a `context(scope: MemScope) fun <name>()`; the
     // setter (mutable field) forwards the value pointer with no allocation, a plain `fun`.
-    private fun KotlinCodeBuilder.generateByValueFieldAccessors(field: ResolvedField) {
+    private fun KotlinCodeBuilder.generateByValueFieldAccessors(
+        field: ResolvedField,
+        receiver: Symbol
+    ) {
         inline {
             function {
                 contextParams = scopeContext()
@@ -3060,7 +3138,7 @@ class KotlinWriter(
                 retType = type(field.getter.returnType)
                 body {
                     generateMethodBody(
-                        listOf(ptr),
+                        listOf(receiver),
                         field.getter.returnStyle,
                         field.getter.returnType,
                         extensionMethod(pkg, field.getter.uniqueCName!!)
@@ -3077,7 +3155,7 @@ class KotlinWriter(
                     body {
                         +Call(
                             extensionMethod(pkg, field.setter.uniqueCName!!),
-                            ptr,
+                            receiver,
                             reference(field.kotlinType, value)
                         )
                     }

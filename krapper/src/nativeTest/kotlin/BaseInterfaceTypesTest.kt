@@ -76,7 +76,7 @@ class BaseInterfaceTypesTest {
             "fun use(b: BApi, d: D): BApi? { d.me(1)?.clone(); return b.me(1)?.clone() }"
         )
         out.assertIn("root_BApi.kt", "fun me(x: kotlin.Int): root.BApi?", "fun clone(): root.BApi?")
-        out.assertIn("root_D.kt", "B_me(ptr, x)", "D_clone(ptr)")
+        out.assertIn("root_D.kt", "B_me(ptr_as_B, x)", "D_clone(ptr)")
     }
 
     @Test
@@ -138,7 +138,7 @@ class BaseInterfaceTypesTest {
             "override fun me(a: root.AApi?): root.BApi?",
             "    fun own("
         )
-        out.assertIn("root_C.kt", "C_me(ptr", "B_own(ptr")
+        out.assertIn("root_C.kt", "C_me(ptr,", "B_own(ptr_as_B,")
     }
 
     @Test
@@ -244,7 +244,38 @@ class BaseInterfaceTypesTest {
                 "    return n2.me(viaL)\n" +
                 "}"
         )
-        out.assertIn("root_N2.kt", "N2_me(ptr")
+        out.assertIn("root_N2.kt", "N2_me(ptr,")
+    }
+
+    @Test
+    fun each_interface_casts_one_base_further() {
+        // `a::B` and `b::B` share a Kotlin name, and the field `ptr_as_a_B` the name of a pointer.
+        val out = compile(
+            "namespace a { struct B { int x; virtual ~B() {} }; }\n" +
+                "namespace b { struct B : virtual a::B { int ptr_as_a_B; }; }\n" +
+                "struct D : b::B {};\n" +
+                "struct S { static int f(const a::B *p) { return p->x; } };",
+            "fun use(d: D): Int = S.f(d) + S.f(null) + d.x + d.asB().x"
+        )
+        out.assertIn("a_BApi.kt", "val ptr_as_a_B: COpaquePointer get() = ptr\n")
+        out.assertIn(
+            "b_BApi.kt",
+            "val ptr_as_b_B: COpaquePointer get() = ptr\n",
+            "override val ptr_as_a_B: COpaquePointer get() = b_B_as_a_B(ptr_as_b_B)!!"
+        )
+        out.assertIn("root_D.kt", "D_as_b_B(ptr)", "a_B_x_get(ptr_as_a_B)")
+    }
+
+    @Test
+    fun a_virtual_base_has_an_upcast_and_no_downcast() {
+        val out = compile(
+            "struct V { int x; virtual ~V() {} };\n" +
+                "struct D : virtual V {};\n" +
+                "struct E : D {};",
+            "fun use(d: D, e: E): Int = d.asV().x + e.asD().asV().x + (d.asE()?.x ?: 0)"
+        )
+        val text = out.values.joinToString("\n")
+        assertTrue("V_dyncast_" !in text, text)
     }
 
     @Test
@@ -262,6 +293,6 @@ class BaseInterfaceTypesTest {
                 "    return if (viaQ == null) r.me(up.me(t)) else r1.me(r)\n" +
                 "}"
         )
-        out.assertIn("root_R1.kt", "R_me(ptr", "R_q(ptr")
+        out.assertIn("root_R1.kt", "R_me(ptr_as_R,", "R_q(ptr_as_R,")
     }
 }

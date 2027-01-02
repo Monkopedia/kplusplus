@@ -52,17 +52,14 @@ class IhCastTest {
         assertEquals(99, v.vid())
     }
 
-    // The non-zero offset is REAL, not 0: a write through the offset-correct `asPlainBase()`
-    // view lands at a different address than the offset-0 reinterpret_cast the inherited
-    // (flattened) `getPx()` uses. So after `asPlainBase().setPx(7)`, the flattened
-    // `v.getPx()` — which reads at offset 0 — does NOT see 7. (This is exactly the bug the
-    // cast methods exist to avoid; the flatten path is intentionally left offset-0.)
+    // The offset is REAL, not 0, and the inherited (flattened) members apply it as the
+    // `asPlainBase()` view does (#520; IhBaseOffsetTest covers the other ways to displace a base).
     @Test fun nonzero_offset_is_genuinely_nonzero() = memScoped {
         val v = with(VDerived) { VDerived() }
+        assertNotEquals(v.ptr, v.asPlainBase().ptr)
         v.asPlainBase().setPx(7)
-        // Read through the correctly-offset cast view: sees 7.
         assertEquals(7, v.asPlainBase().getPx())
-        // Read through the offset-0 flattened view: does NOT see 7 (different address).
-        assertNotEquals(7, v.getPx())
+        assertEquals(7, v.getPx())
+        assertEquals(7, v.px)
     }
 }

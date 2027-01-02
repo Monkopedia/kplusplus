@@ -36,8 +36,7 @@ data class ResolvedClassMetadata(
 
 // One resolved DIRECT base of a class: the base's resolved type plus the access /
 // virtual-base attributes captured from the C++ base specifier. `isVirtualBase`
-// marks a `virtual` base (diamond inheritance), which multi-inheritance codegen
-// detects and skips (out of scope — no vbase offset tables).
+// marks a `virtual` base, which gets an upcast but never a checked down-cast.
 @Serializable
 data class ResolvedMultiBase(
     val type: ResolvedType,
@@ -58,7 +57,7 @@ data class ResolvedClass(
     @SerialName("cppType")
     val type: ResolvedCppType,
     // Every (resolvable) DIRECT base of this class, in declaration order. `baseClass`
-    // above is the first (offset-0) base, kept for the existing single-inheritance
+    // above is the first base (not always at offset 0), kept for the existing single-inheritance
     // paths; this carries all of them so multi-inheritance codegen can flatten 2nd+
     // bases with an offset-aware C wrapper. Empty list for a class with no bases.
     val allBaseClasses: List<ResolvedMultiBase> = emptyList()

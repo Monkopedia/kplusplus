@@ -995,4 +995,140 @@ public:
     int plain() const { return 99; }
 };
 
+// IH-base-method / IH-upcast where the base is NOT at offset 0 (#520). OffP is the base of every
+// class below, each displacing it in another way; OffProbe reads and writes it from C++.
+struct OffP {
+    int a;
+    Point at;
+    OffP() : a(0) {}
+    int getA() const { return a; }
+    void setA(int v) { a = v; }
+    Point where() const { return at; }
+    int operator+(int v) const { return a + v; }
+    int operator[](int i) const { return a * i; }
+    OffP& operator+=(int v) { a += v; return *this; }
+    int operator++(int) { return a++; }
+    operator double() const { return a; }
+    int applyA(IntCtxFn fn, void* userData) const { return fn(userData, a); }
+};
+struct OffPoly {
+    int p;
+    OffPoly() : p(3) {}
+    virtual ~OffPoly() {}
+    virtual int vid() const { return -1; }
+    virtual int getP() const { return p; }
+    virtual void setP(int v) { p = v; }
+};
+class OffHidden {
+    int hidden;
+public:
+    OffHidden() : hidden(13) {}
+    int getHidden() const { return hidden; }
+};
+
+// The derived class adds the vtable.
+struct OffVtable : OffP {
+    int own;
+    OffVtable() : own(5) {}
+    virtual ~OffVtable() {}
+    virtual int vid() const { return 71; }
+};
+// A virtual base with data, and one whose methods are virtual too.
+struct OffVirtual : virtual OffP {
+    int own;
+    OffVirtual() : own(5) {}
+    virtual ~OffVirtual() {}
+    virtual int vid() const { return 72; }
+};
+struct OffVirtualPoly : virtual OffPoly {
+    int own;
+    OffVirtualPoly() : own(5) {}
+    int vid() const override { return 73; }
+};
+// A non-polymorphic first base before a polymorphic one.
+struct OffBeforePoly : OffP, OffPoly {
+    int own;
+    OffBeforePoly() : own(5) {}
+    int vid() const override { return 74; }
+};
+// A public base after a private one, with no vtable anywhere.
+struct OffAfterPrivate : private OffHidden, public OffP {
+    int own;
+    OffAfterPrivate() : own(5) {}
+    int hiddenSeen() const { return getHidden(); }
+};
+// Chains: displaced below the top, displaced at both levels, and a virtual base that lies
+// elsewhere in the further derived class.
+struct OffLeaf : OffVtable {
+    int leaf;
+    OffLeaf() : leaf(6) {}
+    int vid() const override { return 75; }
+};
+struct OffTwice : OffAfterPrivate {
+    int leaf;
+    OffTwice() : leaf(6) {}
+    virtual ~OffTwice() {}
+    virtual int vid() const { return 76; }
+};
+struct OffVirtualLeaf : OffVirtual {
+    int leaf[5];
+    OffVirtualLeaf() { leaf[0] = 6; }
+    int leaf0() const { return leaf[0]; }
+    int vid() const override { return 77; }
+};
+// OffVtable as a second base.
+struct OffSecond : OffPoly, OffVtable {
+    int leaf;
+    OffSecond() : leaf(6) {}
+    int vid() const override { return 78; }
+};
+// Through a class template specialization, and a specialization itself displaced. Namespaced, as
+// a global template gets a facade interface, which a derived class does not implement (#511).
+namespace offt {
+template<class T> struct OffT : OffP {
+    T t;
+    OffT() : t(4) {}
+    virtual ~OffT() {}
+    virtual int vid() const { return -2; }
+};
+template<class T> struct OffPlainT {
+    T t;
+    OffPlainT() : t(4) {}
+    T plainT() const { return t; }
+    void setPlainT(T v) { t = v; }
+};
+inline int readFree(const OffP* p) { return p ? p->a : -1; }
+}
+struct OffViaT : offt::OffT<int> {
+    int own;
+    OffViaT() : own(5) {}
+    int vid() const override { return 79; }
+};
+struct OffOverT : offt::OffPlainT<int> {
+    int own;
+    OffOverT() : own(5) {}
+    virtual ~OffOverT() {}
+    virtual int vid() const { return 80; }
+};
+
+struct OffProbe {
+    int seen;
+    OffProbe() : seen(-1) {}
+    OffProbe(const OffP& p) : seen(p.a) {}
+    int readMember(const OffP& p) const { return p.a; }
+    static int read(const OffP* p) { return p ? p->a : -1; }
+    static void write(OffP* p, int v) { if (p) p->a = v; }
+    static int readRef(const OffP& p) { return p.a; }
+    static void writeRef(OffP& p, int v) { p.a = v; }
+    static OffP* same(OffP* p) { return p; }
+    static OffP* virtualBase(OffVirtual* v) { return v; }
+    static int readValue(OffP p) { return p.a; }
+    static int readPoly(const OffPoly* p) { return p ? p->getP() : -1; }
+    static int vidPoly(const OffPoly* p) { return p ? p->vid() : -1; }
+    static int readVtable(const OffVtable* p) { return p ? p->a * 100 + p->own : -1; }
+    static int readT(const offt::OffPlainT<int>& p) { return p.t; }
+    static void writeT(offt::OffPlainT<int>* p, int v) { p->t = v; }
+    static int apply(IntCtxFn fn, void* userData, const OffP* p) { return fn(userData, read(p)); }
+};
+
 #endif

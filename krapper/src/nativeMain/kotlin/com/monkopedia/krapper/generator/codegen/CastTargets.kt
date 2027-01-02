@@ -53,17 +53,31 @@ data class CastTarget(val cls: ResolvedClass, val base: ResolvedClass) {
     }
 }
 
-// Every (D, B) upcast helper to generate for [cls]: each public, non-virtual base in the
-// FULL transitive superclass set (primary + secondary). A virtual base (diamond) is
-// skipped (no vbase-offset support); a base whose binding wasn't generated is skipped
-// (no wrapper type to return). [lookup] resolves a base's C++ type string to its binding.
+// Every (D, B) upcast helper to generate for [cls]: [nonVirtualCastTargets], then each direct
+// virtual base (#520), whose offset the static_cast reads from the object. What lies beyond a
+// virtual base is reached by casting again from it: a cast past it may be ambiguous where no
+// one-step cast is.
 fun castTargetsFor(cls: ResolvedClass, lookup: (String) -> ResolvedClass?): List<CastTarget> {
+    val targets = nonVirtualCastTargets(cls, lookup)
+    val virtual = cls.allBaseClasses.filter { it.isVirtualBase && it.isPublic }
+        .mapNotNull { lookup(it.type.toString()) }
+        .filter { base -> targets.none { it.base === base } }
+    return targets + virtual.map { CastTarget(cls, it) }
+}
+
+// Each public, non-virtual base in the FULL transitive superclass set (primary + secondary):
+// the bases a down-cast can start from, as none can from a virtual base. A base whose binding
+// wasn't generated is skipped (no wrapper type to return). [lookup] resolves a base's C++ type
+// string to its binding.
+private fun nonVirtualCastTargets(
+    cls: ResolvedClass,
+    lookup: (String) -> ResolvedClass?
+): List<CastTarget> {
     val result = mutableListOf<CastTarget>()
     val seen = mutableSetOf<String>()
     // BFS over direct bases, then their bases, etc. A virtual base on this path is
-    // skipped (no vbase-offset support); we stop exploring that path's sub-tree. If
-    // those same ancestors are reachable via another non-virtual path, `seen` lets
-    // them through normally.
+    // skipped; we stop exploring that path's sub-tree. If those same ancestors are
+    // reachable via another non-virtual path, `seen` lets them through normally.
     val queue = ArrayDeque(cls.allBaseClasses)
     while (queue.isNotEmpty()) {
         val multiBase = queue.removeFirst()
@@ -165,7 +179,7 @@ private fun dynCastFromBaseIsWellFormed(
     if (roots.isEmpty()) return false
     if (base.type.toString() in roots) return true
     // `base *` -> `Root *` is valid when Root is a (transitive, public) base of base.
-    return castTargetsFor(base, lookup).any { it.base.type.toString() in roots }
+    return nonVirtualCastTargets(base, lookup).any { it.base.type.toString() in roots }
 }
 
 // True when [cls] itself declares a virtual member (method or destructor) — i.e. it has
@@ -181,12 +195,12 @@ private fun dynCastFromBaseIsWellFormed(
 private fun declaresVirtual(cls: ResolvedClass): Boolean =
     cls.children.any { (it as? ResolvedMethod)?.isVirtual == true }
 
-// Every (B, D) DOWN-cast helper to generate for base [base]: the inverse of castTargetsFor.
-// We scan ALL bound classes [allClasses] and, for each, reuse castTargetsFor to ask "which
+// Every (B, D) DOWN-cast helper to generate for base [base]: the inverse of
+// nonVirtualCastTargets. We scan ALL bound classes [allClasses] and, for each, ask it "which
 // (transitive, non-virtual, public) bases does it reach"; whenever that set contains [base],
 // `base.as<Derived>()` is a valid down-cast. Mechanism per pair: LLVM `dyn_cast` if the
 // derived has a static `classof`, else generic `dynamic_cast`. [lookup] resolves a base's
-// C++ type string to its binding (shared with castTargetsFor's BFS).
+// C++ type string to its binding (shared with nonVirtualCastTargets' BFS).
 fun downCastTargetsFor(
     base: ResolvedClass,
     allClasses: List<ResolvedClass>,
@@ -197,7 +211,7 @@ fun downCastTargetsFor(
     val result = mutableListOf<DownCastTarget>()
     for (derived in allClasses) {
         if (derived.type.toString() == baseTypeStr) continue
-        val reachesBase = castTargetsFor(derived, lookup).any {
+        val reachesBase = nonVirtualCastTargets(derived, lookup).any {
             it.base.type.toString() == baseTypeStr
         }
         if (!reachesBase) continue
