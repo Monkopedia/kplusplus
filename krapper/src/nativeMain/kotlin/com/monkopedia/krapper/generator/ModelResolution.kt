@@ -458,6 +458,13 @@ suspend fun determineReturnStyle(
     else -> VOIDP
 }
 
+// The type of the slot a return of [type] is constructed into. An ARG_CAST placement-news into
+// it, which is ill-formed through a `const T*`; the const means nothing on a fresh buffer, and
+// copy-constructing from a const lvalue into a non-const one is well-formed. Every level goes:
+// `const T` with `T = const D` is const twice.
+private tailrec fun ReturnStyle.slotType(type: WrappedType): WrappedType =
+    if (this == ARG_CAST && type.isConst) slotType(type.unconst) else type
+
 suspend fun WrappedMethod.resolve(resolverContext: ResolveContext): ResolvedMethod? = when (this) {
     is WrappedConstructor -> resolveConstructor(resolverContext)
     is WrappedDestructor -> resolveDestructor(resolverContext)
@@ -626,28 +633,17 @@ private suspend fun WrappedMethod.resolvePlainMethod(
     //  * T-skip: if the element type `= delete`s its copy constructor, the
     //    placement-new `new (buf) T(expr)` calls a deleted ctor — drop the whole
     //    method (skip-not-crash), its siblings still bind.
-    //  * T-constholder: a `const`-qualified by-value return makes the Holder
-    //    target buffer `const T*`, and placement-new into a const pointer is
-    //    ill-formed. The const is meaningless on a fresh Holder buffer, so strip
-    //    top-level const from the type used to build the Holder pointer (the
-    //    Kotlin-facing kotlinType, carried separately via rawResolved, is
-    //    untouched). A copy-construct from a const lvalue into a non-const buffer
-    //    is well-formed.
-    if (returnStyle == ARG_CAST && !resolverContext.canCopyConstruct(rawMapping)) {
+    //  * T-constholder: a `const`-qualified by-value return needs a Holder target of
+    //    its unqualified type (slotType). The Kotlin-facing kotlinType, carried
+    //    separately via rawResolved, is untouched.
+    val holderMapping = returnStyle.slotType(rawMapping)
+    if (returnStyle == ARG_CAST && !resolverContext.canCopyConstruct(holderMapping)) {
         return resolverContext.notifyFailed(
             this@resolvePlainMethod,
             rawMapping,
             "By-value return of a non-copy-constructible type (deleted copy ctor)"
         )
     }
-    val holderMapping =
-        if (returnStyle == ARG_CAST &&
-            rawMapping.isConst
-        ) {
-            rawMapping.unconst
-        } else {
-            rawMapping
-        }
     val type =
         if (!holderMapping.isPointer && !holderMapping.isReturnable) {
             pointerTo(holderMapping)
@@ -883,12 +879,13 @@ suspend fun WrappedField.resolve(resolverContext: ResolveContext): ResolvedField
                 // (`TranslationUnitKindCompanionfromValue`) and the type emitted as a wrapper.
                 !type.isEnum
         val getterStyle = determineReturnStyle(type, resolverContext)
+        val slotType = getterStyle.slotType(type)
         // T-skip: a by-value (ARG_CAST/Holder) field getter copy-constructs the member
         // into a Holder buffer (`new (buf) T(thiz->field)`). If T `= delete`s its copy
         // constructor that call won't compile, so the getter is unmodelable. A field
         // with no usable getter is useless, so DROP the whole field (skip-not-crash);
         // sibling fields/methods still bind.
-        if (getterStyle == ReturnStyle.ARG_CAST && !resolverContext.canCopyConstruct(type)) {
+        if (getterStyle == ReturnStyle.ARG_CAST && !resolverContext.canCopyConstruct(slotType)) {
             return resolverContext.notifyFailed(
                 this@resolve,
                 type,
@@ -900,7 +897,7 @@ suspend fun WrappedField.resolve(resolverContext: ResolveContext): ResolvedField
         // setter); the getter is unaffected. canAssign returns true for pointer/native/
         // implicitly-assignable types, so only genuinely non-assignable members drop.
         val setterUnassignable = !resolverContext.canAssign(type)
-        val wrappedArgType = if (needsDereference) WrappedType.pointerTo(type) else type
+        val wrappedArgType = if (needsDereference) WrappedType.pointerTo(slotType) else slotType
         val argType = resolverContext.resolve(wrappedArgType)
             ?: return resolverContext.notifyFailed(
                 this@resolve,
