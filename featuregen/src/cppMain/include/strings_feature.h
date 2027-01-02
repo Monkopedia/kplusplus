@@ -1009,6 +1009,7 @@ struct OffP {
     OffP& operator+=(int v) { a += v; return *this; }
     int operator++(int) { return a++; }
     operator double() const { return a; }
+    bool operator==(const OffP& o) const { return a == o.a; }
     int applyA(IntCtxFn fn, void* userData) const { return fn(userData, a); }
 };
 struct OffPoly {
@@ -1028,9 +1029,12 @@ public:
 
 // The derived class adds the vtable.
 struct OffVtable : OffP {
+    inline static int lastDestroyed = 0;
     int own;
     OffVtable() : own(5) {}
-    virtual ~OffVtable() {}
+    virtual ~OffVtable() { lastDestroyed = own; }
+    static int destroyedOwn() { return lastDestroyed; }
+    static OffVtable* make(int own) { OffVtable* v = new OffVtable(); v->own = own; return v; }
     virtual int vid() const { return 71; }
 };
 // A virtual base with data, and one whose methods are virtual too.

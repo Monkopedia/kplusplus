@@ -2,6 +2,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNotEquals
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
 import kotlinx.cinterop.MemScope
 import kotlinx.cinterop.memScoped
 import offt.readFree
@@ -226,6 +227,9 @@ class IhBaseOffsetTest {
         assertEquals(15, d.asOffP().a)
         assertEquals(15, d.postIncrement())
         assertEquals(16, d.asOffP().a)
+        val other = with(OffP) { OffP() }
+        other.a = 16
+        assertTrue(d.valueEquals(other))
         d._at(with(Point) { Point__int_int(3, 4) })
         assertEquals(listOf(3, 4), d.asOffP().where().let { listOf(it.x, it.y) })
         assertEquals(listOf(3, 4), d.at()!!.let { listOf(it.x, it.y) })
@@ -269,12 +273,11 @@ class IhBaseOffsetTest {
         assertEquals(listOf(42, 71), listOf(d.a, d.vid()))
     }
 
-    // `ptr` stays the object's own address, which is what deletes it and compares it.
-    @Test fun ptr_is_the_objects_own() = memScoped {
-        val d = with(OffVtable) { OffVtable() }
-        val api: OffPApi = d
-        assertEquals(d.ptr, api.ptr)
-        val p = with(OffP) { OffP() }
-        assertEquals(p.ptr, (p as OffPApi).ptr)
+    // `ptr` stays the object's own address, which is what deletes it.
+    @Test fun a_delete_gets_the_objects_own_address() = with(OffVtable) {
+        memScoped { OffVtable().own = 55 }
+        assertEquals(55, destroyedOwn())
+        (make(56) as OffVtable).dispose()
+        assertEquals(56, destroyedOwn())
     }
 }
