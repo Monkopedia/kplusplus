@@ -1131,7 +1131,7 @@ struct VecLeaf : Vec_int {
     VecLeaf() : own(5) {}
 };
 }
-struct off_B : virtual OffP {
+struct off_B : OffP {
     int x;
     off_B() : x(1) {}
     virtual ~off_B() {}

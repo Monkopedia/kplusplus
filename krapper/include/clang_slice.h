@@ -504,11 +504,11 @@ inline bool leftIllFormed(const clang::Decl *decl) {
 // clang reports while instantiating or defining a declaration of the headers is one a template's
 // arguments can explain ([instantiating]); any other, such as one in the wrapper's own text, is
 // a defect of the generated code and reaches no wrapper function, so it fails the run. Except a
-// cast to a base that is ambiguous or inaccessible ([refusedUpcast]): the hierarchy explains it,
-// and the model lacks the private bases that would tell beforehand (#520). (Not
-// caught: a wrapper passing a header function template that deduces its arguments a wrong type
-// fails instantiating it, as an ill-formed member would, so that defect would drop the
-// function rather than fail the run. See #389.)
+// cast to an ambiguous base ([ambiguousUpcast]): the hierarchy explains it, and the model lacks
+// the private bases that would tell beforehand (#520). (Not caught: a wrapper passing a header
+// function template that deduces its arguments a wrong type fails instantiating it, as an
+// ill-formed member would, so that defect would drop the function rather than fail the run. See
+// #389.)
 class InstantiationErrorCollector : public clang::DiagnosticConsumer {
   public:
     struct Error {
@@ -516,7 +516,7 @@ class InstantiationErrorCollector : public clang::DiagnosticConsumer {
         std::vector<clang::SourceLocation> locations;
         std::vector<const clang::Decl *> entities;
         bool instantiating = false;
-        bool refusedUpcast = false;
+        bool ambiguousUpcast = false;
     };
     std::vector<Error> errors;
     clang::Sema *sema = nullptr;
@@ -549,8 +549,7 @@ class InstantiationErrorCollector : public clang::DiagnosticConsumer {
         info.FormatDiagnostic(message);
         error.message = message.str().str();
         error.locations.push_back(info.getLocation());
-        error.refusedUpcast = info.getID() == clang::diag::err_ambiguous_derived_to_base_conv ||
-                              info.getID() == clang::diag::err_upcast_to_inaccessible_base;
+        error.ambiguousUpcast = info.getID() == clang::diag::err_ambiguous_derived_to_base_conv;
         if (sema && !sema->CodeSynthesisContexts.empty()) {
             for (const auto &active : sema->CodeSynthesisContexts) {
                 error.locations.push_back(active.PointOfInstantiation);
@@ -569,7 +568,7 @@ class InstantiationErrorCollector : public clang::DiagnosticConsumer {
 
     // With the whole translation unit: one record per error and wrapper function (a function of
     // the main file) it is attributed to; an error that is neither
-    // [Error.instantiating] nor [Error.refusedUpcast] is attributed to none. Clang instantiates a function a wrapper uses at the end of the
+    // [Error.instantiating] nor [Error.ambiguousUpcast] is attributed to none. Clang instantiates a function a wrapper uses at the end of the
     // translation unit, from where the use is, which need not be in the wrapper (the destructor
     // of a member, used where the destructor of its class is implicitly defined), so an error is
     // attributed to the wrapper functions that hold a location of it, and to those that use an
@@ -631,7 +630,7 @@ class InstantiationErrorCollector : public clang::DiagnosticConsumer {
         std::set<std::string> failed;
         for (const Error &error : errors) {
             std::set<std::string> attributed;
-            if (error.instantiating || error.refusedUpcast) {
+            if (error.instantiating || error.ambiguousUpcast) {
                 attributed = usersOf(error.entities);
                 for (clang::SourceLocation location : error.locations)
                     if (const clang::FunctionDecl *wrapper = wrappers.enclosing(location))

@@ -28,8 +28,8 @@ import kotlin.test.assertTrue
 import kotlinx.coroutines.runBlocking
 
 /**
- * #520, #522: an upcast clang refuses, to an ambiguous base or an inaccessible one. It costs that
- * cast alone, or when it is the cast to the first base, that base: the class stays either way.
+ * #520, #522: an upcast clang refuses, as the base is ambiguous. It costs that cast alone, or when
+ * it is the cast to the first base, that base: the class stays either way.
  */
 class RefusedUpcastTest {
 

@@ -61,8 +61,8 @@ data class ResolvedClass(
     // paths; this carries all of them so multi-inheritance codegen can flatten 2nd+
     // bases with an offset-aware C wrapper. Empty list for a class with no bases.
     val allBaseClasses: List<ResolvedMultiBase> = emptyList(),
-    // The C++ types of the bases, direct or not, clang refuses to cast this class to: an
-    // ambiguous base, or one only reached through a non-public one (#520, #522).
+    // The C++ types of the bases, direct or not, clang refuses to cast this class to, as it has
+    // more than one of each, a private one perhaps (#520, #522).
     val refusedUpcasts: Set<String> = emptySet()
 ) : ResolvedElement() {
 

@@ -284,7 +284,7 @@ class BaseInterfaceTypesTest {
     // `a_B` and `a::B` again, each now cast from and to, and a class whose name spells the infix.
     @Test
     fun the_cast_helpers_have_their_own_names() {
-        compile(
+        val out = compile(
             "struct P { int p; virtual ~P() {} };\n" +
                 "struct a_B : P { virtual int f() { return 0; } };\n" +
                 "namespace a { struct B : P { virtual int g() { return 0; } }; }\n" +
@@ -295,6 +295,11 @@ class BaseInterfaceTypesTest {
                 "    l.asP().p + r.asP().p + (p.asA_B()?.p ?: 0) + (p.asB()?.p ?: 0) +\n" +
                 "        (x.asY()?.y ?: 0)"
         )
+        // The second of a name was once defined as `_a_B_as_P`, while both classes called the first.
+        out.assertIn("root_A_B.kt", "P(a_1B_as_P(ptr)!!)")
+        out.assertIn("a_B.kt", "P(a_B_as_P(ptr)!!)")
+        out.assertIn("root_X.kt", "X_0dyncast_dyncast_Y(ptr)")
+        out.assertIn("x_Dyncast.kt", "X_dyncast_0dyncast_Y(ptr)")
     }
 
     // The methods' C functions are `d_as_t` and `d_dyncast_e`, as the casts' would be.

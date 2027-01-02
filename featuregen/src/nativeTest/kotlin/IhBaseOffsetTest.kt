@@ -300,8 +300,10 @@ class IhBaseOffsetTest {
         d.asOff_B().a = 24
         assertEquals(
             listOf(21, 22, 23, 24, 5),
-            listOf(d.p, d.y, d.asB().asOff_B().x, d.asOff_B().asOffP().getA(), d.own)
+            listOf(d.p, d.y, d.asB().asOff_B().x, d.asOff_B().a, d.own)
         )
+        // `off_B` and `off::B` hold their OffP at different offsets.
+        assertEquals(listOf(24, 24), listOf(d.asOff_B().asOffP().a, d.asB().asOffP().a))
     }
 
     @Test fun a_refused_cast_leaves_the_first_base() = memScoped {
