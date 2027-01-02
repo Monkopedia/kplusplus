@@ -567,12 +567,12 @@ class InstantiationErrorCollector : public clang::DiagnosticConsumer {
     }
 
     // With the whole translation unit: one record per error and wrapper function (a function of
-    // the main file) it is attributed to; an error that is neither
-    // [Error.instantiating] nor [Error.ambiguousUpcast] is attributed to none. Clang instantiates a function a wrapper uses at the end of the
-    // translation unit, from where the use is, which need not be in the wrapper (the destructor
-    // of a member, used where the destructor of its class is implicitly defined), so an error is
-    // attributed to the wrapper functions that hold a location of it, and to those that use an
-    // entity of it, directly or through what that uses (DirectUses).
+    // the main file) it is attributed to; an error that is neither [Error.instantiating] nor
+    // [Error.ambiguousUpcast] is attributed to none. Clang instantiates a function a wrapper
+    // uses at the end of the translation unit, from where the use is, which need not be in the
+    // wrapper (the destructor of a member, used where the destructor of its class is implicitly
+    // defined), so an error is attributed to the wrapper functions that hold a location of it,
+    // and to those that use an entity of it, directly or through what that uses (DirectUses).
     //
     // Clang reports a declaration's failure once: a later use of it (a second member sizing the
     // same failed specialization) reports nothing, and is left ill-formed (leftIllFormed). So,
