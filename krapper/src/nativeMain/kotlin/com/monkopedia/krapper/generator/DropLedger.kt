@@ -87,6 +87,9 @@ const val NO_BINDING_HINT = "no Kotlin binding is generated for this symbol"
  */
 const val NO_FACADE_HINT = "the binding is generated without its template facade supertype"
 
+/** The hint of a base class's drop: the derived class's binding IS generated, without it. */
+const val NO_BASE_HINT = "the binding is generated without this base class"
+
 /**
  * Run-scoped collector for skip-not-crash binding drops.
  *

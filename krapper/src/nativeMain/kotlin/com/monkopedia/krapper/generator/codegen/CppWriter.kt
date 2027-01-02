@@ -82,6 +82,7 @@ class CppWriter(
 ) : CodeGenerator<CppCodeBuilder>(codeBuilder, policy) {
 
     private var lookup: ClassLookup = ClassLookup(emptyList())
+    private var castHelperNames = CastHelperNames(emptyList())
 
     // True when any emitted down-cast helper uses LLVM-style `llvm::dyn_cast` (a derived
     // with a static `classof`). Gates the `<llvm/Support/Casting.h>` include, which must
@@ -115,6 +116,7 @@ class CppWriter(
         classes: List<ResolvedElement>
     ) {
         lookup = ClassLookup(classes.filterIsInstance<ResolvedClass>())
+        castHelperNames = CastHelperNames(classes)
         functions.clear()
         needsLlvmCasting = lookup.allClasses.any { base ->
             downCastTargetsFor(base, lookup.allClasses) { lookup[it] }.any { it.useLlvmDynCast }
@@ -140,22 +142,22 @@ class CppWriter(
         appendLine()
     }
 
-    // For every (transitive) public, non-virtual base B of D, emit the upcast helper
+    // For every upcast target B of D (see castTargetsFor), emit the upcast helper
     //   void* D_as_B(void* p) { return static_cast<B*>(reinterpret_cast<D*>(p)); }
     // The reinterpret_cast recovers the real `D*` from the opaque pointer; the
     // static_cast applies the base subobject's (possibly non-zero) offset. The plain
     // reinterpret_cast the wrappers normally use is only correct when that offset is 0,
     // which fails for a 2nd base and even for a single non-polymorphic base under a
     // vtable-adding derived. (HeaderWriter emits the matching declaration; KotlinWriter
-    // calls these as `D.asB()`.)
+    // calls these for `D.asB()` and for each `ptr_as_B`.)
     private fun CppCodeBuilder.generateCastHelpers(cls: ResolvedClass) {
         for (target in castTargetsFor(cls) { lookup[it] }) {
             val derivedPtr = "${target.cls.type}*"
             val basePtr = "${target.base.type}*"
             function {
                 retType = type(VOID_PTR)
-                name = target.cHelperName
-                wraps(name, WrappedBy(null, cls))
+                name = castHelperNames[target]
+                wraps(name, WrappedBy(null, cls, target))
                 val p = define("p", VOID_PTR)
                 body {
                     +Return(
@@ -184,7 +186,7 @@ class CppWriter(
             val derivedType = "${target.derived.type}"
             function {
                 retType = type(VOID_PTR)
-                name = target.cHelperName
+                name = castHelperNames[target]
                 wraps(name, WrappedBy(null, cls))
                 val p = define("p", VOID_PTR)
                 body {
@@ -724,5 +726,12 @@ private fun String.removeTemplate(): String {
     return substring(0, indexOf('<'))
 }
 
-/** The element a wrapper function was generated for, and the class it is a member of. */
-class WrappedBy(val cls: ResolvedClass?, val element: ResolvedElement)
+/**
+ * The element a wrapper function was generated for, and the class it is a member of; for a cast to
+ * a base, the class it casts and the [upcast].
+ */
+class WrappedBy(
+    val cls: ResolvedClass?,
+    val element: ResolvedElement,
+    val upcast: CastTarget? = null
+)

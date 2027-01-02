@@ -75,7 +75,7 @@ class WrappedClass(
         get() = children.filterIsInstance<WrappedBase>().firstOrNull()?.type
 
     // Every base specifier of this class (primary + secondary), in declaration order.
-    // `baseClass` above is the FIRST (offset-0) base used by the existing single-
+    // `baseClass` above is the FIRST base (not always at offset 0) used by the existing single-
     // inheritance paths; multi-inheritance codegen uses this full list so 2nd+ bases
     // (which are NOT at offset 0) can be flattened with an offset-aware C wrapper.
     val baseClasses: List<WrappedBase>

@@ -41,6 +41,7 @@ class HeaderWriter(codeBuilder: CppCodeBuilder, policy: CodeGenerationPolicy = T
     CodeGenerator<CppCodeBuilder>(codeBuilder, policy) {
 
     private var lookup: ClassLookup = ClassLookup(emptyList())
+    private var castHelperNames = CastHelperNames(emptyList())
 
     // C function-pointer typedefs used by any wrapped method, deduped by name. The
     // typedef name lives only in the user's C++ header (which this C interop header
@@ -53,6 +54,7 @@ class HeaderWriter(codeBuilder: CppCodeBuilder, policy: CodeGenerationPolicy = T
         classes: List<ResolvedElement>
     ) {
         lookup = ClassLookup(classes.filterIsInstance<ResolvedClass>())
+        castHelperNames = CastHelperNames(classes)
         functionPointers = collectFunctionPointers(classes)
         super.generate(moduleName, headers, classes)
     }
@@ -92,12 +94,12 @@ class HeaderWriter(codeBuilder: CppCodeBuilder, policy: CodeGenerationPolicy = T
 
     // Declarations matching the upcast helpers CppWriter defines (`void* D_as_B(void*)`),
     // so cinterop surfaces each one as a callable Kotlin external. The helper name is
-    // derived identically in both writers (see CastTarget.cHelperName).
+    // derived identically in both writers (see CastHelperNames).
     private fun CppCodeBuilder.generateCastHelperDeclarations(cls: ResolvedClass) {
         for (target in castTargetsFor(cls) { lookup[it] }) {
             functionDeclaration {
                 retType = type(VOID_PTR)
-                name = target.cHelperName
+                name = castHelperNames[target]
                 define("p", VOID_PTR)
             }
             appendLine()
@@ -106,14 +108,14 @@ class HeaderWriter(codeBuilder: CppCodeBuilder, policy: CodeGenerationPolicy = T
 
     // Declarations matching the down-cast helpers CppWriter defines (`void* B_dyncast_D(void*)`),
     // so cinterop surfaces each one as a callable Kotlin external. The helper name is derived
-    // identically in both writers (see DownCastTarget.cHelperName). The cast MECHANISM
+    // identically in both writers (see CastHelperNames). The cast MECHANISM
     // (`llvm::dyn_cast` vs `dynamic_cast`) is purely a body concern, so the void*/void*
     // signature here is the same for both.
     private fun CppCodeBuilder.generateDownCastHelperDeclarations(cls: ResolvedClass) {
         for (target in downCastTargetsFor(cls, lookup.allClasses) { lookup[it] }) {
             functionDeclaration {
                 retType = type(VOID_PTR)
-                name = target.cHelperName
+                name = castHelperNames[target]
                 define("p", VOID_PTR)
             }
             appendLine()

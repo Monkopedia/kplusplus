@@ -76,7 +76,7 @@ class BaseInterfaceTypesTest {
             "fun use(b: BApi, d: D): BApi? { d.me(1)?.clone(); return b.me(1)?.clone() }"
         )
         out.assertIn("root_BApi.kt", "fun me(x: kotlin.Int): root.BApi?", "fun clone(): root.BApi?")
-        out.assertIn("root_D.kt", "B_me(ptr, x)", "D_clone(ptr)")
+        out.assertIn("root_D.kt", "B_me(ptr_as_B, x)", "D_clone(ptr)")
     }
 
     @Test
@@ -138,7 +138,7 @@ class BaseInterfaceTypesTest {
             "override fun me(a: root.AApi?): root.BApi?",
             "    fun own("
         )
-        out.assertIn("root_C.kt", "C_me(ptr", "B_own(ptr")
+        out.assertIn("root_C.kt", "C_me(ptr,", "B_own(ptr_as_B,")
     }
 
     @Test
@@ -244,7 +244,114 @@ class BaseInterfaceTypesTest {
                 "    return n2.me(viaL)\n" +
                 "}"
         )
-        out.assertIn("root_N2.kt", "N2_me(ptr")
+        out.assertIn("root_N2.kt", "N2_me(ptr,")
+    }
+
+    @Test
+    fun each_interface_casts_one_base_further() {
+        // `a::B` and `b::B` share a Kotlin name, and the field `ptr_as_a_B` the name of a pointer.
+        val out = compile(
+            "namespace a { struct B { int x; virtual ~B() {} }; }\n" +
+                "namespace b { struct B : virtual a::B { int ptr_as_a_B; }; }\n" +
+                "struct D : b::B {};\n" +
+                "struct S { static int f(const a::B *p) { return p->x; } };",
+            "fun use(d: D): Int = S.f(d) + S.f(null) + d.x + d.asB().x"
+        )
+        out.assertIn("a_BApi.kt", "val ptr_as_a_B: COpaquePointer get() = ptr\n")
+        out.assertIn(
+            "b_BApi.kt",
+            "val ptr_as_b_B: COpaquePointer get() = ptr\n",
+            "override val ptr_as_a_B: COpaquePointer get() = b_B_as_a_B(ptr_as_b_B)!!"
+        )
+        out.assertIn("root_D.kt", "D_as_b_B(ptr)", "a_B_x_get(ptr_as_a_B)")
+    }
+
+    // `Vec<int>` and `Vec_int`, or `a::B` and `a_B`, read alike once their symbols are dropped.
+    @Test
+    fun the_pointers_of_one_chain_have_their_own_names() {
+        compile(
+            "template<class T> struct Vec { T t; virtual ~Vec() {} };\n" +
+                "struct Vec_int : Vec<int> { int q; };\n" +
+                "struct D : Vec_int { int d; };\n" +
+                "struct a_B { int x; virtual ~a_B() {} };\n" +
+                "namespace a { struct B : a_B { int y; }; }\n" +
+                "struct E : a::B { int e; };\n" +
+                "struct S { static int f(const Vec<int> *v, const a_B *b) { return 0; } };",
+            "fun use(d: D, e: E): Int = S.f(d, e) + d.t + d.q + d.d + e.x + e.y + e.e"
+        )
+    }
+
+    // `a_B` and `a::B` again, each now cast from and to, and a class whose name spells the infix.
+    @Test
+    fun the_cast_helpers_have_their_own_names() {
+        val out = compile(
+            "struct P { int p; virtual ~P() {} };\n" +
+                "struct a_B : P { virtual int f() { return 0; } };\n" +
+                "namespace a { struct B : P { virtual int g() { return 0; } }; }\n" +
+                "struct X { virtual ~X() {} struct dyncast { virtual ~dyncast() {} }; };\n" +
+                "struct Y : X::dyncast { int y; };\n" +
+                "namespace dyncast { struct Y : X { int y; }; }",
+            "fun use(l: A_B, r: a.B, p: P, x: X): Int =\n" +
+                "    l.asP().p + r.asP().p + (p.asA_B()?.p ?: 0) + (p.asB()?.p ?: 0) +\n" +
+                "        (x.asY()?.y ?: 0)"
+        )
+        // The second of a name was once defined as `_a_B_as_P`, while both classes called the first.
+        out.assertIn("root_A_B.kt", "P(a_1B_as_P(ptr)!!)")
+        out.assertIn("a_B.kt", "P(a_B_as_P(ptr)!!)")
+        out.assertIn("root_X.kt", "X_0dyncast_dyncast_Y(ptr)")
+        out.assertIn("x_Dyncast.kt", "X_dyncast_0dyncast_Y(ptr)")
+    }
+
+    // The methods' C functions are `d_as_t` and `d_dyncast_e`, as the casts' would be.
+    @Test
+    fun a_cast_helper_gives_way_to_a_method_of_its_name() {
+        val out = compile(
+            "struct t { int x; virtual ~t() {} };\n" +
+                "struct d : virtual t { int as_t() const { return 1; }\n" +
+                "  virtual int dyncast_e() const { return 2; } };\n" +
+                "struct e : d {};",
+            "fun use(v: D): Int = v.as_t() + v.dyncast_e() + v.asT().x + (v.asE()?.x ?: 0)"
+        )
+        out.assertIn("root_D.kt", "return T(_d_as_t(ptr)!!)", "(_d_dyncast_e(ptr) ?: return null)")
+    }
+
+    // The second of a name, here to a base of the same Kotlin name or beside an inherited method.
+    @Test
+    fun a_cast_gives_way_to_another_member_of_its_name() {
+        compile(
+            "namespace a { struct B { int x; virtual ~B() {} }; }\n" +
+                "namespace b { struct B { int y; virtual ~B() {} }; }\n" +
+                "struct T { int t; };\n" +
+                "struct P { int asT() const { return 1; } };\n" +
+                "struct D : P, a::B, virtual b::B, virtual T {};",
+            "fun use(d: D): Int = d.asB().x + d._asB().y + d.asT() + d._asT().t"
+        )
+    }
+
+    // `b_D.kt` imports `a.D` under an alias, which once renamed the cast in files after it.
+    @Test
+    fun a_cast_is_named_as_its_class_is_declared() {
+        val out = compile(
+            "struct P { int p; virtual ~P() {} };\n" +
+                "namespace b { struct D; }\n" +
+                "namespace a { struct D : P { b::D *other(); }; }\n" +
+                "namespace b { struct D : virtual a::D { int own; }; }\n" +
+                "struct Z : a::D {};",
+            "fun use(d: b.D, z: Z): Int = d.asD().p + z.asD().p"
+        )
+        out.assertIn("b_D.kt", "import a.D as AD")
+    }
+
+    @Test
+    fun a_virtual_base_has_an_upcast_and_no_downcast() {
+        val out = compile(
+            "struct V { int x; virtual ~V() {} };\n" +
+                "struct D : virtual V { virtual int v() { return 0; } };\n" +
+                "struct E : D {};",
+            "fun use(d: D, e: E): Int = d.asV().x + e.asD().asV().x + (d.asE()?.x ?: 0)"
+        )
+        val text = out.values.joinToString("\n")
+        assertTrue("V_dyncast_" !in text, text)
     }
 
     @Test
@@ -262,6 +369,6 @@ class BaseInterfaceTypesTest {
                 "    return if (viaQ == null) r.me(up.me(t)) else r1.me(r)\n" +
                 "}"
         )
-        out.assertIn("root_R1.kt", "R_me(ptr", "R_q(ptr")
+        out.assertIn("root_R1.kt", "R_me(ptr_as_R,", "R_q(ptr_as_R,")
     }
 }
