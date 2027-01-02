@@ -18,9 +18,12 @@ package com.monkopedia.krapper.generator.codegen
 import com.monkopedia.krapper.generator.GenerationContext
 import com.monkopedia.krapper.generator.resolvedmodel.MethodType
 import com.monkopedia.krapper.generator.resolvedmodel.ResolvedClass
+import com.monkopedia.krapper.generator.resolvedmodel.ResolvedElement
+import com.monkopedia.krapper.generator.resolvedmodel.ResolvedField
 import com.monkopedia.krapper.generator.resolvedmodel.ResolvedMethod
+import com.monkopedia.krapper.generator.resolvedmodel.recursiveSequence
 import com.monkopedia.krapper.generator.resolvedmodel.type.ResolvedCType
-import com.monkopedia.krapper.generator.resolvedmodel.type.plainName
+import com.monkopedia.krapper.generator.resolvedmodel.type.plainDeclaredName
 
 // The opaque-pointer C type the upcast helpers take and return (`void* D_as_B(void*)`).
 // Shared by CppWriter (definition) and HeaderWriter (declaration).
@@ -29,40 +32,81 @@ internal val VOID_PTR = ResolvedCType("void*")
 // One generated upcast: derived class [cls] -> a (transitive) public base [base].
 // Backs `D.asB()` in Kotlin and the `D_as_B` static_cast helper in C.
 data class CastTarget(val cls: ResolvedClass, val base: ResolvedClass) {
-    // The base's plain Kotlin name (no nullable suffix), e.g. "Drawable2". Both the
-    // Kotlin method name (`as<KotlinName>`) and the C helper name are derived from it,
-    // so the name is stable across the Kotlin / C / header writers.
+    // The base's plain declared Kotlin name (no nullable suffix), e.g. "Drawable2": not the
+    // alias a file importing another class of that name gives it, which outlives the file.
     val baseKotlinName: String
-        get() = base.type.kotlinType.plainName
+        get() = base.type.kotlinType.plainDeclaredName
 
     // The Kotlin upcast member name, e.g. `asDrawable2`.
     val kotlinMethodName: String
         get() = "as$baseKotlinName"
 
-    // The synthetic C helper name, e.g. `Widget2_as_Drawable2`. Built identically in
-    // CppWriter (emits the body), HeaderWriter (emits the declaration) and KotlinWriter
-    // (calls it) — like a SIZE_OF uniqueCName, it must be derivable the same way in each.
-    val cHelperName: String
-        get() = "${cName(cls)}_as_${cName(base)}"
+    val isRefused: Boolean
+        get() = base.type.toString() in cls.refusedUpcasts
+}
 
-    companion object {
-        // Same transform as NameHandler.NamerImpl.cName (type.toString().cleanupName()).
-        // No global-dedup step needed here: two distinct classes can't share a type
-        // string, so D_as_B is collision-free by construction.
-        private fun cName(cls: ResolvedClass): String = cls.type.toString().cleanupName()
+/**
+ * The names of the C cast helpers of a model of [elements], e.g. `Widget2_as_Drawable2`. Built
+ * from the same model in CppWriter (emits the body), HeaderWriter (emits the declaration) and
+ * KotlinWriter (calls it), so each gives a helper the same name.
+ */
+internal class CastHelperNames(elements: List<ResolvedElement>) {
+    // A class `D` with a method `as_b` already has a `D_as_b`.
+    private val taken = elements.recursiveSequence().flatMapTo(mutableSetOf()) {
+        when (it) {
+            is ResolvedMethod -> listOfNotNull(it.uniqueCName)
+            is ResolvedField -> listOfNotNull(it.getter.uniqueCName, it.setter.uniqueCName)
+            else -> emptyList()
+        }
     }
+
+    operator fun get(target: CastTarget) = name(target.cls, "as", target.base)
+
+    // `_dyncast_` rather than `_as_`, so a bidirectionally-cast B/D pair can't collide.
+    operator fun get(target: DownCastTarget) = name(target.base, "dyncast", target.derived)
+
+    private fun name(from: ResolvedClass, cast: String, to: ResolvedClass): String {
+        val (fromName, toName) = from.type.toString().exactName() to to.type.toString().exactName()
+        // A name of either class may spell the separator itself (`X::as`).
+        val distinct = listOf(fromName, toName).none { "_${cast}_" in "_${it}_" }
+        var name = fromName + (if (distinct) "_${cast}_" else "_0${cast}_") + toName
+        // No other helper's name starts so: `exactName` follows a leading `_` with a digit.
+        while (name in taken) name = "_$name"
+        return name
+    }
+}
+
+private const val ESCAPED = "_<>, *&"
+
+/**
+ * This C++ type as an identifier no other type has (`a::B` is `a_B`, `a_B` is `a_1B`), unlike
+ * [cleanupName]. It depends on the type alone, so that separately generated modules agree on it
+ * (#520). `::` is `_`, which no digit can follow in C++, so `_` and a digit stands for any other
+ * character an identifier cannot have, and for `_`.
+ */
+internal fun String.exactName(): String = split("::").joinToString("_") { part ->
+    part.map { c ->
+        val code = ESCAPED.indexOf(c) + 1
+        when {
+            code > 0 -> "_$code"
+            c in '0'..'9' || c in 'a'..'z' || c in 'A'..'Z' -> "$c"
+            else -> "_0" + c.code.toString(16).padStart(4, '0')
+        }
+    }.joinToString("")
 }
 
 // Every (D, B) upcast helper to generate for [cls]: [nonVirtualCastTargets], then each direct
 // virtual base (#520), whose offset the static_cast reads from the object. What lies beyond a
 // virtual base is reached by casting again from it: a cast past it may be ambiguous where no
-// one-step cast is.
+// one-step cast is. None clang refuses ([ResolvedClass.refusedUpcasts]).
 fun castTargetsFor(cls: ResolvedClass, lookup: (String) -> ResolvedClass?): List<CastTarget> {
     val targets = nonVirtualCastTargets(cls, lookup)
     val virtual = cls.allBaseClasses.filter { it.isVirtualBase && it.isPublic }
         .mapNotNull { lookup(it.type.toString()) }
         .filter { base -> targets.none { it.base === base } }
-    return targets + virtual.map { CastTarget(cls, it) }
+        .map { CastTarget(cls, it) }
+        .filterNot { it.isRefused }
+    return targets + virtual
 }
 
 // Each public, non-virtual base in the FULL transitive superclass set (primary + secondary):
@@ -88,7 +132,7 @@ private fun nonVirtualCastTargets(
         result.add(CastTarget(cls, baseCls))
         queue.addAll(baseCls.allBaseClasses)
     }
-    return result
+    return result.filterNot { it.isRefused }
 }
 
 // One generated DOWN-cast: base class [base] -> a (transitive) bound derived [derived].
@@ -106,21 +150,11 @@ data class DownCastTarget(
 ) {
     // The derived's plain Kotlin name (no nullable suffix), e.g. "Derived1".
     val derivedKotlinName: String
-        get() = derived.type.kotlinType.plainName
+        get() = derived.type.kotlinType.plainDeclaredName
 
     // The Kotlin down-cast member name, e.g. `asDerived1` (returns a nullable `Derived1?`).
     val kotlinMethodName: String
         get() = "as$derivedKotlinName"
-
-    // The synthetic C helper name, e.g. `Base_dyncast_Derived1`. Distinct `_dyncast_`
-    // infix (vs the up-cast's `_as_`) so a bidirectionally-cast B/D pair can't collide.
-    // Derived identically in CppWriter / HeaderWriter / KotlinWriter (like cName above).
-    val cHelperName: String
-        get() = "${cName(base)}_dyncast_${cName(derived)}"
-
-    companion object {
-        private fun cName(cls: ResolvedClass): String = cls.type.toString().cleanupName()
-    }
 }
 
 // The static `classof` member(s) of [cls] — the LLVM-style-RTTI signal. LLVM's

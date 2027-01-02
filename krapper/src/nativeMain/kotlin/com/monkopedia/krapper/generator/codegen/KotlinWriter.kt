@@ -174,6 +174,7 @@ class KotlinWriter(
     // C++ template base ("Box") -> its facade, carrying the Kotlin name the facade declares.
     // Built once in generate(), claiming each name; see claimName.
     private var templateFacades = mapOf<String, TemplateFacade>()
+    private var castHelperNames = CastHelperNames(emptyList())
 
     /**
      * C++ template base -> why it got no facade (#422), for the caller to ledger: [generate]
@@ -224,6 +225,7 @@ class KotlinWriter(
         needsDisposals = false
         currentClasses =
             classes.filterIsInstance<ResolvedClass>().associateBy { it.type.toString() }
+        castHelperNames = CastHelperNames(classes)
         currentKotlinFqTypes =
             currentClasses.values.mapTo(mutableSetOf()) { it.type.kotlinType.fullyQualified }
         val enums = collectEnums(classes)
@@ -701,7 +703,7 @@ class KotlinWriter(
         // No member may take the name of an inherited one.
         (implemented - setOfNotNull(overridden)).forEach { scope.allocateName(it.ptrName) }
         if (overridden == null) return
-        val helper = CastTarget(cls, overridden.baseClass).cHelperName
+        val helper = castHelperNames[CastTarget(cls, overridden.baseClass)]
         +override(
             property(define(overridden.ptrName, fullyQualifiedType(C_OPAQUE_POINTER))) {
                 getter = getter {
@@ -732,7 +734,7 @@ class KotlinWriter(
                         +Return(
                             generateConstructorCall(
                                 target.base.type.kotlinType,
-                                asserting(Call(extensionMethod(pkg, target.cHelperName), ptr))
+                                asserting(Call(extensionMethod(pkg, castHelperNames[target]), ptr))
                             )
                         )
                     }
@@ -769,7 +771,7 @@ class KotlinWriter(
                         val raw = +define(
                             "raw",
                             fullyQualifiedType(C_OPAQUE_POINTER),
-                            initializer = Call(extensionMethod(pkg, target.cHelperName), ptr)
+                            initializer = Call(extensionMethod(pkg, castHelperNames[target]), ptr)
                                 elvis Return(Raw("null"))
                         )
                         raw.isVal = true
@@ -915,7 +917,7 @@ class KotlinWriter(
     // Derived::label -> derivedLabel. Lowercases the class initial so the result is
     // a conventional Kotlin member name.
     private fun classPrefixedName(cls: ResolvedClass, method: ResolvedMethod): String {
-        val clsName = cls.type.kotlinType.plainName
+        val clsName = cls.type.kotlinType.plainDeclaredName
         val prefix = clsName.replaceFirstChar { it.lowercase() }
         val suffix = method.name.replaceFirstChar { it.uppercase() }
         return prefix + suffix
@@ -1525,7 +1527,7 @@ class KotlinWriter(
         val methods: List<BaseInterfaceMethod> = emptyList()
     ) {
         // From the C++ name, as the interfaces of one chain may share a Kotlin one.
-        val ptrName = "ptr_as_${baseClass.type.toString().cleanupName()}"
+        val ptrName = "ptr_as_${baseClass.type.toString().exactName()}"
 
         // Whether [method], of an interface extending this one, overrides a method of this one.
         fun declares(method: BaseInterfaceMethod): Boolean = methods.any {
@@ -1759,7 +1761,7 @@ class KotlinWriter(
             val inherited = baseInterfacesImplementedBy(bi.baseClass).drop(1)
             val parent = inherited.firstOrNull()
             val superType = parent?.let { " : ${it.interfaceFqType}" }.orEmpty()
-            val upcast = parent?.let { CastTarget(bi.baseClass, it.baseClass).cHelperName }
+            val upcast = parent?.let { castHelperNames[CastTarget(bi.baseClass, it.baseClass)] }
             val clsFile = sourceFile(outputDir, stemOf(bi.pkg, bi.interfaceName))
             clsFile.writeText(
                 buildString {
@@ -2164,7 +2166,7 @@ class KotlinWriter(
         method.name.startsWith("operator ") &&
             method.name.substring("operator ".length)
                 .firstOrNull()?.let { it.isLetter() || it == '_' } == true ->
-            method.copy(name = "to" + method.returnType.kotlinType.plainName)
+            method.copy(name = "to" + method.returnType.kotlinType.plainDeclaredName)
 
         else -> method
     }

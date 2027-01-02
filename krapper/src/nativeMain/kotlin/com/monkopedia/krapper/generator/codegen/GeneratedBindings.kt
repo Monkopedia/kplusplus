@@ -18,6 +18,7 @@ package com.monkopedia.krapper.generator.codegen
 import com.monkopedia.krapper.ReferencePolicy
 import com.monkopedia.krapper.Severity
 import com.monkopedia.krapper.generator.DropPhase
+import com.monkopedia.krapper.generator.NO_BASE_HINT
 import com.monkopedia.krapper.generator.NO_FACADE_HINT
 import com.monkopedia.krapper.generator.builders.CodeGenerationPolicy
 import com.monkopedia.krapper.generator.builders.CppCodeBuilder
@@ -99,7 +100,8 @@ class GeneratedBindings(val header: String, val wrapper: String, val emitted: Li
  * arguments it is bound with. Each error is traced, through clang's own record of what it was
  * instantiating and why, to the wrapper functions it is reached from, and [CppWriter.functions]
  * says which element each was generated for. What fails is ledgered with the error, and the
- * outputs are generated again and recompiled. An error that reaches no wrapper function (one
+ * outputs are generated again and recompiled. A cast to a base clang refuses drops that cast
+ * alone, or the base when it is the first (#520). An error that reaches no wrapper function (one
  * outside any instantiation of the headers' declarations: a defect of the generated code) fails
  * the run, as does a wrapper still failing after [maxFailedCompiles] rounds. A use of what an
  * error left ill-formed is dropped with it, so one round normally finds them all; the bound is a
@@ -149,6 +151,16 @@ suspend fun generateBindings(
                         failure.errors.joinToString("; ")
                 )
             }
+            // On their own: an `llvm::dyn_cast` back from such a base fails too, and goes with the
+            // upcast rather than dropping the base.
+            val refused = failure.errors.mapNotNull { error ->
+                writer.functions[error.function]?.upcast?.let { it to error }
+            }.distinctBy { (upcast, _) -> upcast }
+            if (refused.isNotEmpty()) {
+                refused.forEach { (upcast, error) -> upcast.ledgerRefused(error) }
+                model = model.withoutUpcasts(refused.map { (upcast, _) -> upcast })
+                continue
+            }
             failure.dropFailedIn(writer.functions, failures)
         }
         var remaining = model
@@ -165,6 +177,49 @@ suspend fun generateBindings(
         }
         model = remaining
     }
+}
+
+/** Whether [CastTarget.base] is the one whose interface and members its class inherits. */
+private val CastTarget.isToFirstBase: Boolean
+    get() = base.type.toString() == cls.baseClass?.toString()
+
+/**
+ * Ledgers the upcast clang refuses with [error] (#520, #522). It is one C++ refuses its callers
+ * too, so losing `asB()` alone is INFO.
+ */
+private fun CastTarget.ledgerRefused(error: WrapperError) {
+    // Clang lists the paths to an ambiguous base on lines of their own.
+    val reason = "clang refuses the cast to it: ${error.message.replace(Regex(" +"), " ")}"
+    if (isToFirstBase) {
+        dropLedger.record(
+            "${cls.type}",
+            "Base class ${base.type} dropped (its inherited members and upcast are not bound, " +
+                "here or in a class derived from this one): $reason",
+            DropPhase.GENERATE,
+            hint = NO_BASE_HINT
+        )
+    } else {
+        dropLedger.record(
+            "${cls.type}::$kotlinMethodName",
+            "Upcast to ${base.type} dropped: $reason",
+            DropPhase.GENERATE,
+            severity = Severity.INFO
+        )
+    }
+}
+
+/**
+ * This model with each class in [refused] losing those upcasts, and with the one to its first
+ * base, that base: its members are reached at the address the cast gives, and no other is right.
+ */
+private fun List<ResolvedElement>.withoutUpcasts(refused: List<CastTarget>) = map { element ->
+    val upcasts = refused.filter { it.cls === element }
+    if (upcasts.isEmpty()) return@map element
+    val cls = element as ResolvedClass
+    cls.copy(
+        baseClass = cls.baseClass.takeIf { upcasts.none { it.isToFirstBase } },
+        refusedUpcasts = cls.refusedUpcasts + upcasts.map { it.base.type.toString() }
+    ).also { clone -> clone.addAllChildren(cls.children.map { it.clone() }) }
 }
 
 /** How many failing wrapper compiles [generateBindings] recovers from before giving up. */
