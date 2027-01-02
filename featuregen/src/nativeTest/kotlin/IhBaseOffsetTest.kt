@@ -252,6 +252,20 @@ class IhBaseOffsetTest {
         }
     }
 
+    // A hand-written implementor gives its `ptr` only; the bases' addresses follow from it.
+    @Test fun a_hand_written_implementor() = memScoped {
+        val d = with(OffVtable) { OffVtable() }
+        val borrowed = object : OffVtableApi {
+            override val ptr = d.ptr
+            override fun vid(): Int = 0
+        }
+        with(OffProbe) {
+            write(borrowed, 42)
+            assertEquals(4205, readVtable(borrowed))
+        }
+        assertEquals(listOf(42, 71), listOf(d.a, d.vid()))
+    }
+
     // `ptr` stays the object's own address, which is what deletes it and compares it.
     @Test fun ptr_is_the_objects_own() = memScoped {
         val d = with(OffVtable) { OffVtable() }

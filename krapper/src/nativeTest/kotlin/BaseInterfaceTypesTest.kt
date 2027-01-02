@@ -270,7 +270,7 @@ class BaseInterfaceTypesTest {
     fun a_virtual_base_has_an_upcast_and_no_downcast() {
         val out = compile(
             "struct V { int x; virtual ~V() {} };\n" +
-                "struct D : virtual V {};\n" +
+                "struct D : virtual V { virtual int v() { return 0; } };\n" +
                 "struct E : D {};",
             "fun use(d: D, e: E): Int = d.asV().x + e.asD().asV().x + (d.asE()?.x ?: 0)"
         )
