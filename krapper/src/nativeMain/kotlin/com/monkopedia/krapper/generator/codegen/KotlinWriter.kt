@@ -788,9 +788,9 @@ class KotlinWriter(
     // Single (one-base) public-inheritance flattening (decision A): re-emit a derived
     // class's inherited public methods + fields onto its binding so `derived.move(...)`
     // / base fields work with no upcast: the base member's wrapper runs on the base's own
-    // address, `ptr_as_<Base>` (#520). Naming details — bare name
-    // owned by the base-most decl, virtual overrides emitted once, non-virtual shadows
-    // class-prefixed — are inline below and in `shadowsInheritedNonVirtual`. See the
+    // address, `ptr_as_<Base>` (#520). Naming details — bare name owned by the base-most
+    // decl, virtual overrides emitted once, non-virtual shadows class-prefixed — are inline
+    // below and in `shadowsInheritedNonVirtual`. See the
     // matrix "Inheritance & virtual dispatch" section. Emits only the member function template
     // [specializations], or all else.
     private fun KotlinCodeBuilder.handleSuperClassesRecursive(
@@ -1504,10 +1504,10 @@ class KotlinWriter(
     /**
      * The generated `interface <Name>Api` for a class used as a base in single public
      * inheritance. It carries the object's `ptr` and the base's own address in it, [ptrName] (so
-     * a base-typed value can reach the C boundary), plus its virtual instance-method surface; the base's own binding and
-     * every derived binding implement it. [methods] are the virtual methods that go on
-     * the interface (by their EMITTED Kotlin name, so a concrete method matches by
-     * name + user-arg count and is emitted with `override`).
+     * a base-typed value can reach the C boundary), plus its virtual instance-method surface;
+     * the base's own binding and every derived binding implement it. [methods] are the virtual
+     * methods that go on the interface (by their EMITTED Kotlin name, so a concrete method
+     * matches by name + user-arg count and is emitted with `override`).
      *
      * @param baseClass the base's ResolvedClass
      * @param interfaceName the Kotlin interface name (`<KotlinName>Api`, `_`-suffixed when a
@@ -2192,7 +2192,7 @@ class KotlinWriter(
         method: ResolvedMethod,
         uniqueCName: Symbol,
         methodName: String = method.name,
-        startArgs: List<Symbol> = listOf(ptr),
+        startArgs: List<Symbol>,
         skipFirstArg: Boolean = true,
         keepConcreteElement: Boolean = false,
         // Force `context(scope: MemScope)` even when this method doesn't itself allocate —

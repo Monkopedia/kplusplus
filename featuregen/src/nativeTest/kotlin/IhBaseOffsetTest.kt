@@ -172,7 +172,10 @@ class IhBaseOffsetTest {
                 listOf(d.vid(), second.vid(), second.own, d.p, d.leaf)
             }
         )
-        assertEquals(listOf(78, 78, 5, 3, 6), listOf(d.vid(), second.vid(), second.own, d.p, d.leaf))
+        assertEquals(
+            listOf(78, 78, 5, 3, 6),
+            listOf(d.vid(), second.vid(), second.own, d.p, d.leaf)
+        )
     }
 
     @Test fun through_a_template_specialization() = memScoped {
