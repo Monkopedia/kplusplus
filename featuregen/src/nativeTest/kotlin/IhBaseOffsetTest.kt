@@ -5,10 +5,16 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlinx.cinterop.MemScope
 import kotlinx.cinterop.memScoped
+import offt.VecLeaf
 import offt.readFree
 import root.OffAfterPrivate
+import root.OffAlike
 import root.OffBeforePoly
+import root.OffDiamond
+import root.OffKeeps
 import root.OffLeaf
+import root.OffLosesLeaf
+import root.OffLosesPrivate
 import root.OffOverT
 import root.OffP
 import root.OffPApi
@@ -279,5 +285,69 @@ class IhBaseOffsetTest {
         assertEquals(55, destroyedOwn())
         (make(56) as OffVtable).dispose()
         assertEquals(56, destroyedOwn())
+    }
+
+    @Test fun names_that_read_alike() = memScoped {
+        val v = with(VecLeaf) { VecLeaf() }
+        v.t = 11
+        v.q = 12
+        assertEquals(listOf(11, 12, 5), listOf(v.t, v.q, v.own))
+        assertEquals(listOf(11, 12), listOf(v.asVec__Int().t, v.asVec_int().q))
+        val d = with(OffAlike) { OffAlike() }
+        d.setP(21)
+        d.y = 22
+        d.asOff_B().x = 23
+        d.asOff_B().a = 24
+        assertEquals(
+            listOf(21, 22, 23, 24, 5),
+            listOf(d.p, d.y, d.asB().asOff_B().x, d.asOff_B().asOffP().getA(), d.own)
+        )
+    }
+
+    @Test fun a_refused_cast_leaves_the_first_base() = memScoped {
+        val d = with(OffKeeps) { OffKeeps() }
+        d.setP(21)
+        d.own = 22
+        assertEquals(listOf(21, 21, 22, 81), listOf(d.p, d.getP(), d.own, d.vid()))
+        // The other OffP, which no ambiguity hides from here.
+        val repeat = d.asOffBeyond().asOffRepeat()
+        repeat.setA(23)
+        assertEquals(listOf(23, 9, 8), listOf(repeat.a, repeat.getR(), d.asOffBeyond().b))
+        val p: OffPolyApi = d
+        assertEquals(81, p.vid())
+        assertEquals(listOf(21, 22), listOf(d.p, d.own))
+    }
+
+    @Test fun a_repeated_base_is_the_one_in_the_first_base() = memScoped {
+        val d = with(OffDiamond) { OffDiamond() }
+        check(
+            Row(
+                d,
+                d.asOffVtable().asOffP(),
+                { d.a },
+                { d.a = it },
+                { d.getA() },
+                { d.setA(it) }
+            ) { listOf(d.vid(), d.own, d.own2, d.asOffOther().o, d.asOffOther().a) }
+        )
+        assertEquals(
+            listOf(82, 5, 4, 7, 6),
+            listOf(d.vid(), d.own, d.own2, d.asOffOther().o, d.asOffOther().a)
+        )
+    }
+
+    @Test fun a_refused_first_base_leaves_the_class() = memScoped {
+        val hidden = with(OffLosesPrivate) { OffLosesPrivate() }
+        hidden.own = 31
+        assertEquals(listOf(31, 83), listOf(hidden.own, hidden.vid()))
+        assertTrue((hidden as Any) !is OffPApi)
+        val leaf = with(OffLosesLeaf) { OffLosesLeaf() }
+        leaf.own = 32
+        leaf.leaf = 33
+        leaf.asOffLosesBeyond().asOffBeyond().b = 34
+        assertEquals(
+            listOf(32, 33, 34, 85),
+            listOf(leaf.own, leaf.leaf, leaf.asOffLosesBeyond().asOffBeyond().b, leaf.vid())
+        )
     }
 }

@@ -1115,6 +1115,82 @@ struct OffOverT : offt::OffPlainT<int> {
     virtual int vid() const { return 80; }
 };
 
+// Names that read alike without their symbols: `Vec<int>` and `Vec_int`, `off_B` and `off::B`.
+namespace offt {
+template<class T> struct Vec {
+    T t;
+    Vec() : t(1) {}
+    virtual ~Vec() {}
+};
+struct Vec_int : Vec<int> {
+    int q;
+    Vec_int() : q(2) {}
+};
+struct VecLeaf : Vec_int {
+    int own;
+    VecLeaf() : own(5) {}
+};
+}
+struct off_B : virtual OffP {
+    int x;
+    off_B() : x(1) {}
+    virtual ~off_B() {}
+};
+namespace off {
+struct B : OffPoly, off_B {
+    int y;
+    B() : y(2) {}
+};
+}
+struct OffAlike : off::B {
+    int own;
+    OffAlike() : own(5) {}
+};
+// Casts to OffP clang refuses: it is repeated by a base, here out of the model's sight when
+// private. The first two keep their first base and lose only `asOffP()`; for the others OffP is
+// the first base, and they lose it.
+struct OffRepeat : OffP {
+    int r;
+    OffRepeat() : r(9) {}
+    int getR() const { return r; }
+};
+struct OffBeyond : virtual OffRepeat {
+    int b;
+    OffBeyond() : b(8) {}
+};
+struct OffKeeps : OffPoly, virtual OffP, OffBeyond {
+    int own;
+    OffKeeps() : own(5) { OffRepeat::a = 6; }
+    int vid() const override { return 81; }
+};
+// A diamond with no virtual base (#522): its OffP is the one in its first base.
+struct OffOther : OffP {
+    int o;
+    OffOther() : o(7) {}
+};
+struct OffDiamond : OffVtable, OffOther {
+    int own2;
+    OffDiamond() : own2(4) { OffOther::a = 6; }
+    int vid() const override { return 82; }
+};
+struct OffLosesPrivate : virtual OffP, private OffRepeat {
+    int own;
+    OffLosesPrivate() : own(5) {}
+    virtual ~OffLosesPrivate() {}
+    virtual int vid() const { return 83; }
+};
+struct OffLosesBeyond : virtual OffP, OffBeyond {
+    int own;
+    OffLosesBeyond() : own(5) {}
+    virtual ~OffLosesBeyond() {}
+    virtual int vid() const { return 84; }
+};
+struct OffLosesLeaf : OffLosesBeyond {
+    int leaf;
+    OffLosesLeaf() : leaf(6) {}
+    int vid() const override { return 85; }
+};
+
 struct OffProbe {
     int seen;
     OffProbe() : seen(-1) {}
